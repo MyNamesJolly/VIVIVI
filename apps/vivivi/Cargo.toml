@@ -1,0 +1,54 @@
+[package]
+name = "vivivi"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vivivi-core.workspace = true
+vivivi-pe.workspace = true
+vivivi-loader.workspace = true
+vivivi-hle.workspace = true
+vivivi-shader = { workspace = true, features = ["host"] }
+vivivi-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+vivivi-gpu.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+vivivi-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+
+[features]
+# mimalloc for the shader translations (`VIVIVI_MIMALLOC`, `vivivi_gpu::heap`).
+default = ["mimalloc"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "vivivi-core/diagnostics",
+    "vivivi-gpu/diagnostics",
+    "vivivi-hle/diagnostics",
+    "vivivi-loader/diagnostics",
+    "vivivi-shader/diagnostics",
+]
+# A Tracy profiler client (`vivivi-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["vivivi-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`vivivi-gpu` `aftermath.rs`, `VIVIVI_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["vivivi-hle/aftermath"]
+# mimalloc as the process's Rust global allocator (`main.rs` `HEAP`,
+# `vivivi_gpu::Heap`), from larpcity/larp feb3edc: per-thread heaps for the
+# translation workers in place of the system heap's locks; `VIVIVI_MIMALLOC`
+# says for which blocks (all, the translations' only, or none).
+mimalloc = ["vivivi-gpu/mimalloc"]
+
+[lints]
+workspace = true

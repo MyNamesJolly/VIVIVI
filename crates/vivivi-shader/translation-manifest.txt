@@ -1,0 +1,8 @@
+# The shader cache's translation manifest (vivivi-shader emit::key). Written by the check tool
+# (cargo test -p vivivi-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture),
+# never by hand: an edit makes the cache key on the sources again.
+sources 96aaee47f4a01bbee61ae22dd8bd9d6c5bfc2b13f50518917752793ec9447c85
+cache_source 2e0f372cfd708444ed7e00fccfcc0823323ad12a6cd555ec0b11def183ec8fe9
+corpus ab974efad0916cf35d3db37ca5f44e61 19064
+table 85685f4aa2b506aee0589d0794d184543e52408706306aab044166c1e143a1ce
+profile rdna2-wave64 signature b999cfa3c8ac73e6b2ec3d244d7a9ed8bf8a66d3a081eb724c57a60ec6468579 revisions 8a5f2ff98abb709a766ecce7cb0c96bd01dfd5d8c9e24b0fde0b8e9b12663643 outputs 33d3b9a4cd616c8a661c605c3347e0bb4df1cad72398230f60ced6b0e16c8295

@@ -1,0 +1,6 @@
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/vivivi-shader/src/**/*.rs text eol=lf
+crates/vivivi-gpu/src/shader_cache.rs text eol=lf
+# The check tool's corpus table (vivivi-shader emit::key::TABLE): bytes, never converted.
+crates/vivivi-shader/translation-corpus.bin binary
