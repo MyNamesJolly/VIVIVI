@@ -788,12 +788,18 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
 }
 
 fn is_uav_write_inst(inst: &Inst) -> bool {
-    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. })
+    matches!(
+        inst.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+    ) && !inst.name().starts_with("scratch_")
         && (inst.name().contains("store") || inst.name().contains("atomic"))
 }
 
 fn is_mem_load_inst(inst: &Inst) -> bool {
-    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. })
+    matches!(
+        inst.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+    ) && !inst.name().starts_with("scratch_")
         && inst.name().contains("load")
 }
 
@@ -906,6 +912,76 @@ fn fast_div_chains(p: &Program, st: &Structured) -> (HashSet<Site>, HashSet<Site
                 continue;
             };
             if fb != b || p.blocks[fb].insts[fi].name() != "v_div_fmas_f32" {
+                continue;
+            }
+            // Reject `v_div_fmas_f32` with modifiers/DPP/SDWA/clamp/omod.
+            let Fields::Valu(fv) = &p.blocks[fb].insts[fi].fields else {
+                continue;
+            };
+            if fv.dpp.is_some()
+                || fv.sdwa.is_some()
+                || fv.abs != 0
+                || fv.neg != 0
+                || fv.omod != 0
+                || fv.clamp
+            {
+                continue;
+            }
+            // Verify the chain feeding `v_div_fmas_f32` actually contains a `v_div_scale_f32`
+            // matching `v_div_fixup_f32`'s `(den = src1, num = src2)` operands so we never
+            // collapse a non-standard, scaled, or negated quotient passed to `v_div_fixup_f32`.
+            let op_val = |site_inst: &Inst, op: &Operand| -> Option<Value> {
+                match *op {
+                    Operand::Vector { reg, .. } => site_inst.read(Reg::V(reg)),
+                    Operand::Scalar { code, .. } if code < 106 => site_inst.read(Reg::S(code)),
+                    _ => None,
+                }
+            };
+            let den_val = v.src.get(1).and_then(|op| op_val(inst, op));
+            let num_val = v.src.get(2).and_then(|op| op_val(inst, op));
+            let mut visited_chain: HashSet<usize> = HashSet::default();
+            let mut stack = vec![fi];
+            let mut saw_matching_scale = false;
+            while let Some(ci) = stack.pop() {
+                if !visited_chain.insert(ci) || visited_chain.len() > 24 {
+                    continue;
+                }
+                let cinst = &p.blocks[b].insts[ci];
+                if cinst.name() == "v_div_scale_f32"
+                    && let Fields::Valu(sv) = &cinst.fields
+                {
+                    let s1 = sv.src.get(1).and_then(|op| op_val(cinst, op));
+                    let s2 = sv.src.get(2).and_then(|op| op_val(cinst, op));
+                    let s0 = sv.src.first().and_then(|op| op_val(cinst, op));
+                    let den_ok = den_val.is_none() || s1 == den_val || s0 == den_val;
+                    let num_ok = num_val.is_none() || s2 == num_val || s0 == num_val;
+                    if den_ok && num_ok {
+                        saw_matching_scale = true;
+                        break;
+                    }
+                }
+                if !matches!(
+                    cinst.name(),
+                    "v_div_fmas_f32"
+                        | "v_div_scale_f32"
+                        | "v_rcp_f32"
+                        | "v_fma_f32"
+                        | "v_fmac_f32"
+                        | "v_fmaak_f32"
+                        | "v_fmamk_f32"
+                        | "v_mul_f32"
+                ) {
+                    continue;
+                }
+                for &(_, rv) in &cinst.reads {
+                    if let Some(&(db, di)) = def_site.get(&rv)
+                        && db == b
+                    {
+                        stack.push(di);
+                    }
+                }
+            }
+            if !saw_matching_scale {
                 continue;
             }
             // Confirm `q_val` is not also read as `den` (src1) or `num` (src2).
@@ -15544,7 +15620,6 @@ mod int_image_load_tests {
         for (what, body) in [
             ("v_add_f16", vop3(0x132, 0, V + 1, V + 2, 0)),
             ("v_mul_f16", vop3(0x135, 0, V + 1, V + 2, 0)),
-            ("v_max_f16", vop3(0x139, 0, V + 1, V + 2, 0)),
             ("v_add_f16 clamp", clamp(vop3(0x132, 0, V + 1, V + 2, 0))),
             ("v_fma_f16", vop3(0x34B, 0, V + 1, V + 2, V + 3)),
             ("v_fma_f16 clamp", clamp(vop3(0x34B, 0, V + 1, V + 2, V + 3))),
@@ -15555,6 +15630,29 @@ mod int_image_load_tests {
             assert_ne!(on, off, "{what}: the switch changed nothing");
             assert!(on.len() < off.len(), "{what}: {} >= {} bytes", on.len(), off.len());
         }
+        // max/min/med3 of halves must stay exact unless `VIVIVI_SHADER_SEM=max` is set
+        for (what, body) in [
+            ("v_max_f16", vop3(0x139, 0, V + 1, V + 2, 0)),
+        ] {
+            let (_, _, off) = selects_compares(force, false, &body);
+            let (_, _, on) = selects_compares(force, true, &body);
+            assert_eq!(on, off, "{what}: the switch changed it without shader_sem=max");
+        }
+    }
+
+    #[test]
+    fn flat_global_store_marks_uav_write_reachability() {
+        // global_store_dword (FLAT seg=2 op=0x1C): word0 = 0xDC72_0000, word1 = 0x0001_0000
+        // followed by s_barrier (0xBF8A_0000), s_endpgm (0xBF81_0000).
+        let words = [0xDC72_0000u32, 0x0001_0000, 0xBF8A_0000, S_ENDPGM];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, false, 8).expect("build global_store_dword");
+        assert!(
+            p.blocks[0].insts.iter().any(super::is_uav_write_inst),
+            "global_store_dword must be classified as a UAV write"
+        );
+        let (_, _, any_write) = super::uav_write_reachability(&p);
+        assert!(any_write, "global_store_dword must set any_write=true");
     }
 
     /// A pixel program that writes its lane's own number to its target, as a

@@ -98,6 +98,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    #[allow(dead_code)]
     FpTrunc = 7,
     #[allow(dead_code)]
     FpExt = 8,

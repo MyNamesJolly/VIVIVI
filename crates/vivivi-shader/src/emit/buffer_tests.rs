@@ -2974,8 +2974,8 @@ mod gpu {
         };
 
         // 1. All new native f16 operations under f16_half_ops + shader_sem
-        let f16_cases: [(&str, Vec<u32>, [u32; 4]); 19] = [
-            ("v_cvt_f16_f32", vec![vop1(0x0A, 0, vgpr(1))], [0x3FC0_0000, 0, 0, 0]),
+        // (v_cvt_f16_f32 is intentionally excluded: f16_bits stays on upstream f16_short/f16_native)
+        let f16_cases: [(&str, Vec<u32>, [u32; 4]); 18] = [
             ("v_add_f16 clamp", vop3_2(0x132, 0, vgpr(1), vgpr(2), true).to_vec(), [0x3C00, 0x3C00, 0, 0]),
             ("v_max_f16", vop3_2(0x139, 0, vgpr(1), vgpr(2), false).to_vec(), [0x3C00, 0x4000, 0, 0]),
             ("v_min_f16", vop3_2(0x13A, 0, vgpr(1), vgpr(2), false).to_vec(), [0x3C00, 0x4000, 0, 0]),

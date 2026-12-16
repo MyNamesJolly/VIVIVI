@@ -1286,8 +1286,12 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if p.written {
         return None;
     }
+    let off = at.saturating_sub(*a);
+    if off.saturating_add(len) > p.len {
+        return None;
+    }
     add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    Some(p.system as u64 + off)
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece

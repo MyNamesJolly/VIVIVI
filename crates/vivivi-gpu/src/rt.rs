@@ -2252,7 +2252,7 @@ mod rehydrate_cache {
 
     use super::{ALLOW_COMPACTION, Job, Lease, Range, describe, header, pool_bytes};
 
-    const MAX_CACHE_MB: u64 = 1024;
+    const MAX_CACHE_MB: u64 = 2048;
     /// Individual BLASes above 2 MiB are usually unique terrain/world chunks that would
     /// evict dozens of reusable city props, vehicles, and trees; bypass cache for them.
     pub(super) const MAX_CACHED_BLAS_BYTES: u64 = 2 << 20;
@@ -2339,6 +2339,7 @@ mod rehydrate_cache {
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(|m| m.min(MAX_CACHE_MB))
                 .unwrap_or_else(|| match crate::cardmem::figures() {
+                    Some(f) if f.budget >= 14 << 30 => 2048,
                     Some(f) if f.budget >= 12 << 30 => 1024,
                     Some(f) if f.budget >= 9 << 30 => 512,
                     Some(_) => 128,
@@ -2412,7 +2413,7 @@ mod rehydrate_cache {
             return None;
         }
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"vivivi-rt-rehydrate-v2");
+        hasher.update(b"vivivi-rt-rehydrate-v3");
         hasher.update(&(job.flags & !0x20).to_le_bytes());
         hasher.update(&job.count.to_le_bytes());
         for (i, g) in job.geometries.iter().enumerate() {
@@ -2426,6 +2427,11 @@ mod rehydrate_cache {
             hasher.update(&t.VertexBuffer.StrideInBytes.to_le_bytes());
 
             let d = describe(h.descs + i as u64 * 56, 0).ok()?;
+            hasher.update(&d.vertex_format.to_le_bytes());
+            hasher.update(&d.stride.to_le_bytes());
+            hasher.update(&d.vertices.to_le_bytes());
+            hasher.update(&d.index_format.to_le_bytes());
+            hasher.update(&d.indices.to_le_bytes());
             hasher.update(&[u8::from(d.swap)]);
             if d.vertices > 0 {
                 let len = u64::from(d.vertices - 1) * d.stride + super::vertex_bytes(d.vertex_format);
@@ -2442,15 +2448,20 @@ mod rehydrate_cache {
                     UNREAD.fetch_add(1, Relaxed);
                     return None;
                 };
+                hasher.update(&total.to_le_bytes());
                 if crate::regions::touches_taken(readable as usize, total as usize)
                     || !hash_title_range(&mut hasher, readable, total)
                 {
                     UNREAD.fetch_add(1, Relaxed);
                     return None;
                 }
+            } else {
+                hasher.update(&0u64.to_le_bytes());
             }
             match d.index_format {
-                0 => {}
+                0 => {
+                    hasher.update(&0u64.to_le_bytes());
+                }
                 57 | 42 => {
                     let elem = if d.index_format == 57 { 2 } else { 4 };
                     let total = u64::from(d.indices) * elem;
@@ -2462,6 +2473,7 @@ mod rehydrate_cache {
                         UNREAD.fetch_add(1, Relaxed);
                         return None;
                     };
+                    hasher.update(&total.to_le_bytes());
                     if crate::regions::touches_taken(readable as usize, total as usize)
                         || !hash_title_range(&mut hasher, readable, total)
                     {
@@ -2479,6 +2491,7 @@ mod rehydrate_cache {
                         UNREAD.fetch_add(1, Relaxed);
                         return None;
                     };
+                    hasher.update(&total.to_le_bytes());
                     if crate::regions::touches_taken(readable as usize, total as usize)
                         || !hash_title_range(&mut hasher, readable, total)
                     {
@@ -2779,6 +2792,8 @@ fn job_triangles(job: &Job) -> u64 {
 /// One structure of a call, as the host builds it.
 struct Job {
     dest: u64,
+    /// Optional explicit `SourceAccelerationStructureData` (`d + 0x20`) for out-of-place updates.
+    source: Option<u64>,
     top: bool,
     flags: u32,
     count: u32,
@@ -2844,17 +2859,20 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+        let source = read::<u64>(d + 0x20).filter(|&a| a != 0);
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
+            job.source = source;
             job.posts = posts;
             size_job(ready, &mut job);
-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
-            // memory requirement for the output acceleration structure is the same as in the
-            // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
+            // An update writes where its source stands (or from an explicit `SourceAccelerationStructureData`
+            // at `d + 0x20`) and needs the source's bytes (D3D12: "the memory requirement for the output
+            // acceleration structure is the same as in the input"), not a full build's: the title updates a
+            // compacted structure in the range it allocated at the compacted size. An update with no structure
+            // to update is made a full build ([`record_jobs`]) and needs a full build's.
+            let src_addr = source.unwrap_or(dest);
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| map().as_ref().and_then(|m| m.get(&src_addr)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -3095,7 +3113,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // new one.
         let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
         let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+            let own = m.get(&dest).filter(|s| s.top == top && !s.shared && fits(s)).and_then(|s| s.range.clone());
             own.or_else(|| allocate(f.len, f.triangles, f.array))
         });
         if top && from_range.is_some() && range.is_none() {
@@ -3194,6 +3212,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     };
     let mut job = Job {
         dest,
+        source: None,
         top,
         flags,
         count,
@@ -3768,6 +3787,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
+        // Flush any compute writes earlier on this list (e.g. skinned/animated vertices for
+        // fish, animals, and peds) before `DECODE` or `POSITIONS` read their source buffers.
+        l.noted_barrier();
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         crate::cardzones::own(l, "layer: index and position decodes for the builds");
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -3923,16 +3947,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 map().as_mut().and_then(|m| gone(m, job.dest));
                 continue;
             }
-            // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab, whether shared/cached): the map is not
-            // locked over the host's calls below.
-            let mapped = map()
-                .as_ref()
-                .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.shared));
+            // The structure mapped at `dest` (for in-place slab reuse) and at `src_addr`
+            // (for `PERFORM_UPDATE` source validation, including out-of-place refits where
+            // `SourceAccelerationStructureData != DestAccelerationStructureData`).
+            let src_addr = job.source.unwrap_or(job.dest);
+            let (mapped, src_mapped) = {
+                let guard = map();
+                let m_ref = guard.as_ref();
+                let d_map = m_ref
+                    .and_then(|m| m.get(&job.dest))
+                    .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.shared));
+                let s_map = m_ref.and_then(|m| m.get(&src_addr)).map(|s| {
+                    (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.span.clone())
+                });
+                (d_map, s_map)
+            };
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            if update && !src_mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -3980,7 +4012,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // larger than its range.
             if let Some((_, spanned)) = &job.span {
                 let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
+                let writes = if updating { src_mapped.as_ref().map_or(full, |s| s.2) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
@@ -4003,10 +4035,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_len += aligned;
                 }
             }
-            // (a range of a slab keeps its size; an update keeps the structure's)
+            // (a range of a slab keeps its size; an update keeps its source structure's)
             let size = match &lease {
                 Some(l) => l.len,
-                None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
+                None if updating => src_mapped.as_ref().map_or(info.ResultDataMaxSizeInBytes, |s| s.2),
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
@@ -4017,6 +4049,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if let Some(lease) = &lease {
                 l.hold(Box::new(lease.clone()));
             }
+            let source_gpu = if updating {
+                if let Some(src) = &src_mapped {
+                    if src_addr != job.dest {
+                        l.keep(&src.3);
+                        keep_span(l, &src.6);
+                        if let Some(src_lease) = &src.5 {
+                            l.hold(Box::new(src_lease.clone()));
+                        }
+                    }
+                    src.4
+                } else {
+                    gpu
+                }
+            } else {
+                0
+            };
             let holds = instances.map(|t| t.2.clone());
             if let Some(h) = &holds {
                 keep_holds(l, h);
@@ -4089,11 +4137,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
-            if updating && m.get(&job.dest).is_some_and(Structure::resized) {
+            if updating && m.get(&src_addr).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+                if updating { (m.get(&src_addr).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
             put(
                 m,
                 job.dest,
@@ -4118,7 +4166,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
                     Inputs: inputs,
-                    SourceAccelerationStructureData: if updating { gpu } else { 0 },
+                    SourceAccelerationStructureData: source_gpu,
                     ScratchAccelerationStructureData: 0,
                 },
                 k,

@@ -584,15 +584,6 @@ impl Sem<'_> {
         self.s.m.bin(c, op, t, right)
     }
     pub(super) fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if !rtz && super::lower::f16_half_ops() && super::lower::sem_here() {
-            let c = self.c;
-            let halft = self.s.m.half();
-            let i16t = self.s.m.int(16);
-            let i32t = self.s.t.i32;
-            let h = self.s.m.cast(c, Cast::FpTrunc, f, halft);
-            let b = self.s.m.cast(c, Cast::Bitcast, h, i16t);
-            return self.s.m.cast(c, Cast::ZExt, b, i32t);
-        }
         if super::lower::f16_native() {
             return self.f16_bits_native(f, rtz);
         }
@@ -1488,10 +1479,6 @@ impl Sem<'_> {
                 | "v_sub_f16"
                 | "v_subrev_f16"
                 | "v_mul_f16"
-                | "v_max_f16"
-                | "v_min_f16"
-                | "v_max3_f16"
-                | "v_min3_f16"
                 | "v_fma_f16"
                 | "v_fmac_f16"
                 | "v_trunc_f16"
@@ -1499,12 +1486,17 @@ impl Sem<'_> {
                 | "v_ceil_f16"
                 | "v_rndne_f16"
         );
+        let native_max = super::lower::sem_max_here()
+            && matches!(
+                name,
+                "v_max_f16" | "v_min_f16" | "v_max3_f16" | "v_min3_f16" | "v_med3_f16"
+            );
         let native_sem = super::lower::sem_here()
             && matches!(
                 name,
-                "v_med3_f16" | "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16"
+                "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16"
             );
-        if (native_core || native_sem)
+        if (native_core || native_max || native_sem)
             && o.half_ops_here(v.omod, v.clamp)
             && (!fused || super::lower::f16_half_fma())
         {
@@ -1786,7 +1778,8 @@ impl Sem<'_> {
         let mut halves = Vec::new();
         // The host's own half operations ([`super::lower::f16_half_ops`]).
         let native = float
-            && (matches!(op, "add_f16" | "mul_f16" | "min_f16" | "max_f16")
+            && (matches!(op, "add_f16" | "mul_f16")
+                || (matches!(op, "min_f16" | "max_f16") && super::lower::sem_max_here())
                 || op == "fma_f16" && super::lower::f16_half_fma())
             && o.half_ops_here(v.omod, v.clamp);
         for high in [false, true] {
