@@ -49,26 +49,23 @@ extern std::atomic<int> vivivi_d3d12ma_flags;
 // device's own inside CreatePlacedResource: a thread of low priority that loses the processor there
 // (the title's streaming threads run as low as idle priority) keeps every other placement waiting,
 // the submit thread's among them, until it runs again.
+extern "C" UINT32 vivivi_floor_tex_enter();
+extern "C" void vivivi_floor_tex_leave(UINT32 token);
 static std::atomic<int> g_floor{0};
 static std::atomic<UINT64> g_raised{0};
 extern "C" void vivivi_d3d12ma_floor(int level) { g_floor.store(level, std::memory_order_relaxed); }
 struct Floor {
-    HANDLE thread = nullptr;
-    int was = 0;
+    UINT32 token = 0;
     Floor() {
         const int floor = g_floor.load(std::memory_order_relaxed);
         if (floor == 0) return;
-        const HANDLE current = GetCurrentThread();
-        const int now = GetThreadPriority(current);
-        if (now == THREAD_PRIORITY_ERROR_RETURN || now >= floor) return;
-        if (SetThreadPriority(current, floor)) {
-            thread = current;
-            was = now;
+        token = vivivi_floor_tex_enter();
+        if (token != 0) {
             g_raised.fetch_add(1, std::memory_order_relaxed);
         }
     }
     ~Floor() {
-        if (thread) SetThreadPriority(thread, was);
+        if (token != 0) vivivi_floor_tex_leave(token);
     }
 };
 

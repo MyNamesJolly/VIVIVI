@@ -238,6 +238,7 @@ struct Piece {
 }
 
 impl Piece {
+    #[allow(dead_code)]
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
     }
@@ -264,8 +265,44 @@ enum Rest {
     Own(u32),
 }
 
+struct RawUpload {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+// SAFETY: D3D12 upload buffers are free-threaded; exclusive ownership while pooled.
+unsafe impl Send for RawUpload {}
+
+pub(crate) struct PooledUpload {
+    raw: Option<RawUpload>,
+}
+// SAFETY: `raw` is only taken in `Drop` when the last `Arc` is released.
+unsafe impl Send for PooledUpload {}
+unsafe impl Sync for PooledUpload {}
+
+pub(crate) type UploadKeep = Arc<PooledUpload>;
+
+const MAX_FREE_UPLOADS: usize = 2;
+static FREE_UPLOADS: Mutex<Vec<RawUpload>> = Mutex::new(Vec::new());
+
+impl Drop for PooledUpload {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            let mut free = FREE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+            let overflow = if free.len() < MAX_FREE_UPLOADS {
+                free.push(raw);
+                None
+            } else {
+                Some(raw)
+            };
+            drop(free);
+            drop(overflow);
+        }
+    }
+}
+
 struct Upload {
     buffer: ID3D12Resource,
+    keep: UploadKeep,
     data: *mut u8,
     used: u64,
 }
@@ -289,8 +326,9 @@ struct State {
     /// By address.
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
-    /// system ranges may meet each other's).
-    by_system: crate::host::FastMap<usize, Vec<u64>>,
+    /// system ranges may meet each other's): stores `(address, system, used)`
+    /// inline so [`State::meeting`] never chases `self.pieces` BTreeMap nodes.
+    by_system: crate::host::FastMap<usize, Vec<(u64, usize, usize)>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
@@ -381,12 +419,19 @@ impl State {
     /// Live pieces whose system range meets `[a, b)`, by address.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
         let mut found = Vec::new();
-        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
+        let b_eff = b.max(a + 1);
+        for part in a / REACH..=(b_eff - 1) / REACH {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            for &(address, sys, used) in there {
+                if sys < b_eff && a < sys + used.max(1) {
+                    found.push(address);
+                }
+            }
         }
-        found.sort_unstable();
-        found.dedup();
+        if found.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
         found
     }
 
@@ -554,15 +599,15 @@ impl State {
     }
 
     /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
-    /// (`crate::descriptor::stage::left`).
-    fn release(&mut self, address: u64) {
-        let Some(p) = self.pieces.remove(&address) else { return };
-        crate::descriptor::stage::left(address, address + p.len.max(1));
+    /// submissions started now have finished, and returns its `(address, end)`
+    /// range so the caller notifies `crate::descriptor::stage::left` outside
+    /// `STATE`.
+    fn release(&mut self, address: u64) -> Option<(u64, u64)> {
+        let p = self.pieces.remove(&address)?;
+        let left_range = (address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
-                there.retain(|&a| a != address);
+                there.retain(|&(a, _, _)| a != address);
                 if there.is_empty() {
                     self.by_system.remove(&part);
                 }
@@ -576,6 +621,7 @@ impl State {
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        Some(left_range)
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -587,7 +633,7 @@ impl State {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => Ok(((buffer, None, 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
@@ -604,7 +650,7 @@ impl State {
         let at = a.used;
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        Ok(((a.buffer.clone(), Some(a.keep.clone()), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
 
@@ -621,9 +667,9 @@ enum Made {
     Upload(Upload),
 }
 
-/// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+/// A cut of upload memory: the buffer, optional pooled arena keep, offset in it,
+/// and where the CPU writes the bytes.
+type Cut = (ID3D12Resource, Option<UploadKeep>, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -635,9 +681,19 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
-            crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            let raw = FREE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let raw = match raw {
+                Some(raw) => raw,
+                None => {
+                    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+                    crate::host::name(&buffer, || "the pieces' upload memory".into());
+                    RawUpload { buffer, data }
+                }
+            };
+            let data = raw.data;
+            let buffer = raw.buffer.clone();
+            let keep = Arc::new(PooledUpload { raw: Some(raw) });
+            Made::Upload(Upload { buffer, keep, data, used: 0 })
         }
     })
 }
@@ -763,11 +819,18 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
-            && let Some(old) = s.by_object.get(&object).copied()
-        {
-            s.release(old);
-            add(REMADE, 1);
+        let left = {
+            if let Some(s) = state().as_mut()
+                && let Some(old) = s.by_object.get(&object).copied()
+            {
+                add(REMADE, 1);
+                s.release(old)
+            } else {
+                None
+            }
+        };
+        if let Some((s, e)) = left {
+            crate::descriptor::stage::left(s, e);
         }
         return None;
     }
@@ -777,16 +840,23 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
-    let (address, id) = {
+    let remade_left;
+    let pre_cut;
+    if len > 0 {
+        wait_for_room(len as u64);
+    }
+    let made_res = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         settled_drop = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
-        if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+        remade_left = if let Some(&old) = s.by_object.get(&object) {
             add(REMADE, 1);
-        }
+            s.release(old)
+        } else {
+            None
+        };
         // Pieces this one is made over: counted (and named) in diagnostics builds only, where the
         // counts are kept; elsewhere the lookup is skipped (15 December: ~3% of the title's
         // streaming thread in the user's city drive, under this lock).
@@ -809,44 +879,58 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
             }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        if let Some((slot, offset, span)) = s.room(plen) {
+            let address = slot_address(slot) + offset;
+            s.next_id += 1;
+            let id = s.next_id;
+            s.pieces.insert(
+                address,
+                Piece {
+                    id,
+                    slot,
+                    offset,
+                    len: plen,
+                    system,
+                    used: len,
+                    object,
+                    bind,
+                    kind,
+                    written: false,
+                    span,
+                    #[cfg(feature = "diagnostics")]
+                    bound: false,
+                },
+            );
+            for part in system / REACH..=(system + len.max(1) - 1) / REACH {
+                s.by_system.entry(part).or_default().push((address, system, len));
+            }
+            s.by_object.insert(object, address);
+            pre_cut = if len > 0 { s.cut(len as u64, None).ok().map(|(c, _)| c) } else { None };
+            Some((address, id))
+        } else {
             add(REFUSED, 1);
-            return None;
-        };
-        let address = slot_address(slot) + offset;
-        s.next_id += 1;
-        let id = s.next_id;
-        s.pieces.insert(
-            address,
-            Piece {
-                id,
-                slot,
-                offset,
-                len: plen,
-                system,
-                used: len,
-                object,
-                bind,
-                kind,
-                written: false,
-                span,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
-            },
-        );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
+            pre_cut = None;
+            None
         }
-        s.by_object.insert(object, address);
-        (address, id)
     };
+    if let Some((s, e)) = remade_left {
+        crate::descriptor::stage::left(s, e);
+    }
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
+    let Some((address, id)) = made_res else {
+        if len > 0 {
+            release_room(len as u64);
+        }
+        return None;
+    };
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    if len > 0 {
+        go_up_reserved(address, id, system, len, 0, pre_cut);
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -858,9 +942,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 pub fn unmade(address: u64) {
     // One raise for the whole call (`VIVIVI_FLOOR_ONCE`; nothing otherwise): `crate::floor`.
     let _floor = crate::floor::call();
-    let mut g = state();
-    if let Some(s) = g.as_mut() {
-        s.release(address);
+    let left = {
+        let mut g = state();
+        g.as_mut().and_then(|s| s.release(address))
+    };
+    if let Some((s, e)) = left {
+        crate::descriptor::stage::left(s, e);
     }
 }
 
@@ -874,15 +961,23 @@ pub fn ended(object: usize, system: usize) {
     }
     // One raise for the whole call (`VIVIVI_FLOOR_ONCE`; nothing otherwise): `crate::floor`.
     let _floor = crate::floor::call();
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    match s.by_object.get(&object).copied() {
-        Some(address) => {
-            s.release(address);
-            add(ENDED, 1);
+    let left = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        match s.by_object.get(&object).copied() {
+            Some(address) => {
+                add(ENDED, 1);
+                s.release(address)
+            }
+            None if crate::pager::in_arena(system, 1) => {
+                add(ENDED_NO_PIECE, 1);
+                None
+            }
+            None => None,
         }
-        None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
-        None => {}
+    };
+    if let Some((s, e)) = left {
+        crate::descriptor::stage::left(s, e);
     }
 }
 
@@ -894,8 +989,12 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         return;
     }
     wait_for_room(len as u64);
-    let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    go_up_reserved(address, id, system, len, at, None);
+}
+
+fn go_up_reserved(address: u64, id: u64, system: usize, len: usize, at: u64, pre_cut: Option<Cut>) {
+    let upload = pre_cut.or_else(|| upload(len as u64));
+    let Some((buffer, keep, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(len as u64);
@@ -921,6 +1020,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
+        keep,
         offset,
         at: offset_in + at,
         len: len as u64,
@@ -1034,17 +1134,56 @@ pub(crate) fn filled(system: usize, len: usize) {
 }
 
 /// The streaming allocator takes the memory `[system, system + len)` back
-/// (`crate::pager`): the pieces whose system copies meet it are released.
+/// (`crate::pager`): the pieces whose system copies meet it are released in
+/// one linear pass (avoiding O(K^2) `by_system` bucket scans) and their staged
+/// views ended outside `STATE`.
 pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
-        s.release(address);
-        add(RELEASED, 1);
-    }
+    let left_ranges: Vec<(u64, u64)> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let meeting = s.meeting(system, system + len.max(1));
+        if meeting.is_empty() {
+            return;
+        }
+        let started = crate::host::submissions().0;
+        let mut removed = crate::host::FastSet::default();
+        removed.reserve(meeting.len());
+        let mut touched_parts = crate::host::FastSet::default();
+        let mut left = Vec::with_capacity(meeting.len());
+        for address in meeting {
+            let Some(p) = s.pieces.remove(&address) else { continue };
+            removed.insert(address);
+            left.push((address, address + p.len.max(1)));
+            for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
+                touched_parts.insert(part);
+            }
+            if s.by_object.get(&p.object) == Some(&address) {
+                s.by_object.remove(&p.object);
+            }
+            let own = s.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
+            let rest = if own {
+                Rest::Own(p.slot)
+            } else {
+                Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span)
+            };
+            s.resting.push_back((started, rest));
+            add(RELEASED, 1);
+        }
+        for part in touched_parts {
+            if let Some(there) = s.by_system.get_mut(&part) {
+                there.retain(|&(a, _, _)| !removed.contains(&a));
+                if there.is_empty() {
+                    s.by_system.remove(&part);
+                }
+            }
+        }
+        NEXT_REST.store(s.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        left
+    };
+    crate::descriptor::stage::left_batch(&left_ranges);
 }
 
 /// The host copy object of the buffer that holds `address`, a piece's

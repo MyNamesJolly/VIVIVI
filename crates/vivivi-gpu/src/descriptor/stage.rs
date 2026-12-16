@@ -1034,6 +1034,35 @@ struct Named {
     next: u32,
 }
 static NAMED: Mutex<Option<Named>> = Mutex::new(None);
+/// Lock-free 64 KiB-page refcount filter over `Named::by_place` keys so
+/// [`left`] skips acquiring [`NAMED`] for buffer pieces / chunks that never
+/// had a placed view registered.
+const NAMED_HASH_LEN: usize = 8192;
+static NAMED_HASH: [AtomicU32; NAMED_HASH_LEN] = [const { AtomicU32::new(0) }; NAMED_HASH_LEN];
+
+#[inline]
+fn named_bucket(place: u64) -> usize {
+    ((place >> 16) as usize) & (NAMED_HASH_LEN - 1)
+}
+
+#[inline]
+fn named_may_meet(start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
+    let first = start >> 16;
+    let last = (end - 1) >> 16;
+    // Cap fast-path probe at 64 buckets (4 MiB); larger ranges go straight to the map.
+    if last.saturating_sub(first) >= 64 {
+        return true;
+    }
+    for b in first..=last {
+        if NAMED_HASH[(b as usize) & (NAMED_HASH_LEN - 1)].load(Acquire) != 0 {
+            return true;
+        }
+    }
+    false
+}
 
 /// The entry of [`PLACED_TABLE`] for the record words `key` of a view of
 /// what lies at `place` (a placed texture, a mip handle, a piece of a
@@ -1061,9 +1090,53 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
     named.by_record.insert(key, (i, generation));
-    named.by_place.entry(place).or_default().push((i, key));
+    let entry = named.by_place.entry(place);
+    if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+        NAMED_HASH[named_bucket(place)].fetch_add(1, Release);
+    }
+    entry.or_default().push((i, key));
     count(N::Named);
     Some((i, generation))
+}
+
+fn left_in(named: &mut Named, start: u64, end: u64) {
+    let Some((&first_place, _)) = named.by_place.range(start..end).next() else {
+        return;
+    };
+    let mut second = named.by_place.range((std::ops::Bound::Excluded(first_place), std::ops::Bound::Excluded(end)));
+    if second.next().is_none() {
+        // Common 1-entry fast path: zero heap allocation.
+        if let Some(entries) = named.by_place.remove(&first_place) {
+            NAMED_HASH[named_bucket(first_place)].fetch_sub(1, Release);
+            retire_named_entries(named, entries);
+        }
+        return;
+    }
+    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
+    for place in places {
+        if let Some(entries) = named.by_place.remove(&place) {
+            NAMED_HASH[named_bucket(place)].fetch_sub(1, Release);
+            retire_named_entries(named, entries);
+        }
+    }
+}
+
+fn retire_named_entries(named: &mut Named, entries: Vec<(u32, u64)>) {
+    for (i, key) in entries {
+        named.by_record.remove(&key);
+        if let Some(e) = PLACED_TABLE.made(i) {
+            // The generation first: a making that stores its view after
+            // this looks at it again and clears what it stored
+            // ([`take_entry`]).
+            let generation = e.generation.load(Acquire);
+            e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+            if e.key.swap(0, AcqRel) != 0 {
+                moved_now();
+            }
+        }
+        named.free.push(i);
+        count(N::NamedEnded);
+    }
 }
 
 /// What lay in `[start, end)` lies there no more (`crate::texevents`: the
@@ -1075,24 +1148,25 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
+    if !named_may_meet(start, end) {
+        return;
+    }
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
-                }
-            }
-            named.free.push(i);
-            count(N::NamedEnded);
+    left_in(named, start, end);
+}
+
+/// Batched version of [`left`]: acquires [`NAMED`] at most once for all ranges
+/// that pass the lock-free page filter.
+pub(crate) fn left_batch(ranges: &[(u64, u64)]) {
+    if !ranges.iter().any(|&(s, e)| named_may_meet(s, e)) {
+        return;
+    }
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(named) = named.as_mut() else { return };
+    for &(start, end) in ranges {
+        if named_may_meet(start, end) {
+            left_in(named, start, end);
         }
     }
 }

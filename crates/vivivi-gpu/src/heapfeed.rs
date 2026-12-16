@@ -2468,6 +2468,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             class: CopyClass::Heap,
             to: buffer.clone(),
             from: q.buffer.clone(),
+            keep: None,
             offset: q.offset,
             at: q.at,
             len: q.len,

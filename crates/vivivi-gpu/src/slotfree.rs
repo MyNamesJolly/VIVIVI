@@ -97,8 +97,8 @@ impl Queue {
     }
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+    /// entries whose wait is over (or that exceed `LIMIT`), up to `cap`.
+    fn take_ready_capped(&mut self, frame: u64, started: u64, finished: u64, cap: usize) -> (Vec<u64>, u64, u64) {
         if self.entries.is_empty() {
             return (Vec::new(), 0, 0);
         }
@@ -116,6 +116,9 @@ impl Queue {
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
+            if !over && ready.len() >= cap {
+                break;
+            }
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
@@ -129,6 +132,11 @@ impl Queue {
             }
         }
         (ready, early, waited_frames)
+    }
+
+    #[cfg(test)]
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        self.take_ready_capped(frame, started, finished, usize::MAX)
     }
 }
 
@@ -195,24 +203,29 @@ pub fn defer(slot: u64) {
         let frame = crate::frame::current();
         q.push(slot, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        let out = if push != 0 {
+        // Normal returns are drained on the submit thread (`send()`), keeping
+        // expensive D3D12 null-SRV / REGISTRY / FREED batch work off the
+        // title's streaming loader thread. Drain inline only as a safety valve
+        // when the queue grows past half capacity (e.g. loading screens with
+        // no submissions).
+        let out = if push != 0 && q.entries.len() >= LIMIT / 2 {
             let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
+            q.take_ready_capped(frame, started, finished, 512)
         } else {
             (Vec::new(), 0, 0)
         };
         HAS_WAITING.store(!q.entries.is_empty(), Release);
         out
     };
-    if push != 0 {
+    if push != 0 && !ready.is_empty() {
         finish_send(push, ready, early, waited_frames);
     }
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
+/// layer's hold on its host slot is ended; once a submission (`Host::submit`).
+/// Capped per submission (unless the queue is past half capacity) so a large
+/// streaming wave does not stall `z_begin` for 15+ ms in a single frame.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
     if push == 0 || !HAS_WAITING.load(Acquire) {
@@ -226,7 +239,8 @@ pub(crate) fn send() {
         }
         let frame = crate::frame::current();
         let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready(frame, started, finished);
+        let cap = if q.entries.len() >= LIMIT / 2 { usize::MAX } else { 512 };
+        let out = q.take_ready_capped(frame, started, finished, cap);
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
@@ -251,6 +265,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     if ready.is_empty() {
         return;
     }
+    let _floor = crate::floor::call();
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
     #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -258,6 +273,9 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
             w.remove(&slot);
         }
     }
+    // Batch-end `texevents::FREED` holds under one mutex acquisition instead
+    // of locking `FREED` per slot.
+    let freed_drops = crate::texevents::slots_returning(&ready);
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
@@ -265,10 +283,10 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     for slot in ready {
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+    drop(freed_drops);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;

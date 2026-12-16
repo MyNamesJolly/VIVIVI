@@ -119,17 +119,15 @@ pub(crate) struct HostHeap {
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
     shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
-    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
-    /// views skip locking `buffers` and `changed`.
+    /// Lock-free 1-bit-per-slot membership of title slots holding buffer views.
+    /// Such a view gets its host slot (and its memory a host copy) only when
+    /// something reads it: a draw through a table, or [`HostHeap::buffer_slots`].
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
-    /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    /// Lock-free 1-bit-per-slot dirty set of buffer slots written or freed
+    /// since [`HostHeap::buffer_changes`] last took them.
+    changed_bits: Box<[std::sync::atomic::AtomicU64]>,
+    /// Fast check for [`HostHeap::buffer_changes`] when no bit is set.
+    has_changed: std::sync::atomic::AtomicBool,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -565,11 +563,13 @@ impl HostHeap {
             },
             strides,
             shifts,
-            buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            changed: Mutex::default(),
+            changed_bits: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            has_changed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1312,36 +1312,93 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        let mut out = Vec::new();
+        for (wi, w) in self.is_buffer.iter().enumerate() {
+            let mut bits = w.load(std::sync::atomic::Ordering::Acquire);
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                out.push(((wi as u32) << 6) | tz);
+                bits &= bits - 1;
+            }
+        }
+        out
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        let mut out = Vec::new();
+        if most == 0 {
+            return out;
+        }
+        let start_w = (from as usize) >> 6;
+        for (wi, w) in self.is_buffer.iter().enumerate().skip(start_w) {
+            let mut bits = w.load(std::sync::atomic::Ordering::Acquire);
+            if wi == start_w {
+                bits &= !0u64 << (from & 63);
+            }
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                out.push(((wi as u32) << 6) | tz);
+                if out.len() >= most {
+                    return out;
+                }
+                bits &= bits - 1;
+            }
+        }
+        out
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.is_buffer
+            .iter()
+            .map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones() as usize)
+            .sum()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        if !self.has_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (wi, w) in self.changed_bits.iter().enumerate() {
+            if w.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut bits = w.swap(0, std::sync::atomic::Ordering::AcqRel);
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                out.push(((wi as u32) << 6) | tz);
+                bits &= bits - 1;
+            }
+        }
+        out
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        self.changed_bits
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    #[inline]
+    fn mark_changed(&self, word: usize, bit: u64) {
+        if let Some(w) = self.changed_bits.get(word) {
+            if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            }
+            self.has_changed.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1352,9 +1409,11 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if self.is_buffer.get(word).is_some_and(|w| w.load(Relaxed) & bit != 0) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            self.mark_changed(word, bit);
         }
     }
 
@@ -1390,7 +1449,11 @@ impl HostHeap {
             let write_wc = if opt
                 && let Some(held) = self.strides_held.get(index as usize)
             {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+                if held.load(std::sync::atomic::Ordering::Relaxed) == stride_val {
+                    false
+                } else {
+                    held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+                }
             } else {
                 true
             };
@@ -1402,33 +1465,17 @@ impl HostHeap {
         }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
-        if opt
-            && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
-        {
-            return;
-        }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        let Some(w) = self.is_buffer.get(word) else { return };
+        if stride.is_some() {
+            if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
             }
-            buffers.insert(index);
-            true
-        } else {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+            self.mark_changed(word, bit);
+        } else if w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0 {
+            let prev = w.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+            if prev & bit != 0 {
+                self.mark_changed(word, bit);
             }
-            buffers.remove(&index)
-        };
-        if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
         }
     }
 
@@ -1774,7 +1821,12 @@ impl HostHeap {
             if prev_made != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let word = (index as usize) >> 6;
+                    let bit = 1u64 << (index & 63);
+                    let buffer = self
+                        .is_buffer
+                        .get(word)
+                        .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
                     let was = prev_made;
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),

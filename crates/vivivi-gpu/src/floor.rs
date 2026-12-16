@@ -1,35 +1,22 @@
 //! A priority floor for the holders of three of the layer's locks: the table of the streamed
 //! geometry's pieces (`crate::pieces`), the texture registry's lock (`crate::texevents`) and
-//! the mip handles' (`crate::mips`).
+//! the mip handles' (`crate::mips`), plus D3D12MA texture placement (`d3d12ma/shim.cpp`).
 //!
-//! The title's streaming threads (priorities down to idle) and the layer's storage workers
-//! (normal priority) take those locks for every piece and every texture event. On a processor
-//! the frame's threads keep full they lose it while they hold one, and whoever needs the lock
-//! next waits for a thread that is not running: the recording threads at their draws, the
-//! submitting thread at its sends. In a drive of the user's (12 December, s12) the pieces'
-//! table was held for a millisecond or more 2,197 times in four minutes, up to 32 ms, most of
-//! it with little work under the lock, and 8 of the 14 longest mip sends were a wait of 15 to
-//! 27 ms for the registry's or the handles' lock with 1 to 13 uploads to send.
+//! `VIVIVI_FLOOR_ONCE=1`: one raise for a whole call into the layer ([`call`]) instead of one
+//! per lock hold; nested holds cost a thread-local counter increment.
 //!
-//! So a thread below highest priority is raised to it from before it asks for one of these
-//! locks until it has let it go. The same drive with the floors (s13): 15 such holds, none
-//! over 7 ms, the waits gone from the sends' longest; frames over 40 ms 34 in 1,000 against
-//! 72, 1% low 19.1 against 17.0 fps (one drive each). About 660 raises a frame for the pieces
-//! on those threads. A thread at highest or above pays one thread-local load.
+//! `VIVIVI_FLOOR_BASE_CACHE` (default ON when `VIVIVI_FLOOR_ONCE=1`, `=0` off): caches the
+//! thread's base priority for 64 raises instead of calling `GetThreadPriority` on every raise.
 //!
-//! On unless `VIVIVI_PIECES_FLOOR=0` (the pieces' table) or `VIVIVI_LOCK_FLOOR=0` (the two
-//! texture locks).
-//!
-//! `VIVIVI_FLOOR_ONCE=1` (14 December; off unless set): one raise for a whole call into the
-//! layer ([`call`], at the pieces' and the texture events' entry points) instead of one for each
-//! hold of a lock in it; holds inside it cost a thread-local add. The user's city drive (s26,
-//! sampled): the title's streaming loop thread (the one that plans a texture batch a pass) spent
-//! about a fifth of its samples in these raises and the lowerings after them (a lowered thread
-//! gives the processor up at once on a full processor), several a piece, and planned two to four
-//! batches a second where the boat gets one a frame.
+//! `VIVIVI_FLOOR_LINGER_US` (default 150 µs when `VIVIVI_FLOOR_ONCE=1`, `=0` off): keeps a
+//! raised thread at `THREAD_PRIORITY_HIGHEST` across back-to-back calls so a burst pays one
+//! raise and one lowering instead of thousands of `SetThreadPriority` kernel transitions and
+//! immediate preemptions. A watcher thread lowers threads idle for `> linger_us`, and
+//! `VIVIVI_FLOOR_LINGER_MAX_US` (default 4000 µs) bounds any continuous burst.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
 
@@ -54,78 +41,234 @@ fn locks_on() -> bool {
     *ON.get_or_init(|| switch("VIVIVI_LOCK_FLOOR", "the texture registry's or the mip handles' lock"))
 }
 
-fn once_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VIVIVI_FLOOR_ONCE").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("perf: one priority raise for a whole call into the layer (VIVIVI_FLOOR_ONCE)");
+#[derive(Clone, Copy, Debug)]
+struct Policy {
+    once: bool,
+    cache: bool,
+    linger: u64,
+    most: u64,
+    period_us: u64,
+}
+
+impl Policy {
+    fn new(once: bool, cache: bool, linger_us: u64, most_us: u64) -> Policy {
+        let f = qpf();
+        Policy {
+            once: once || cache || linger_us > 0,
+            cache,
+            linger: linger_us * f / 1_000_000,
+            most: most_us * f / 1_000_000,
+            period_us: (linger_us / 2).max(250),
         }
-        on
+    }
+}
+
+fn policy() -> &'static Policy {
+    static P: OnceLock<Policy> = OnceLock::new();
+    P.get_or_init(|| {
+        let once = std::env::var("VIVIVI_FLOOR_ONCE").is_ok_and(|v| v.trim() == "1");
+        let cache = match std::env::var("VIVIVI_FLOOR_BASE_CACHE").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => false,
+            Some("1" | "on" | "true") => true,
+            _ => once,
+        };
+        let us = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let linger_us = match us("VIVIVI_FLOOR_LINGER_US") {
+            Some(v) => v.min(100_000),
+            None => if once { 150 } else { 0 },
+        };
+        let most_us = us("VIVIVI_FLOOR_LINGER_MAX_US")
+            .unwrap_or(4_000)
+            .clamp(linger_us.max(1), 1_000_000);
+        let p = Policy::new(once, cache, linger_us, most_us);
+        if p.once {
+            tracing::info!(
+                cache = p.cache,
+                linger_us,
+                most_us,
+                "perf: priority floor policy (VIVIVI_FLOOR_ONCE / VIVIVI_FLOOR_LINGER_US / VIVIVI_FLOOR_BASE_CACHE)"
+            );
+        }
+        p
     })
 }
 
-thread_local! {
-    /// Raises alive on this thread ([`VIVIVI_FLOOR_ONCE`](once_on)): one inside another costs
-    /// nothing but this count.
-    static DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// 0: not looked at yet; 1: at the floor or above when first looked at (never raised);
-    /// 2: below it then (its priority is read again at every raise).
-    static KIND: Cell<u8> = const { Cell::new(0) };
-    /// A thread pinned below the floor ([`pin`]): the priority it goes back to, known without
-    /// asking the host (UNKNOWN: asked at every raise).
-    static BASE: Cell<i32> = const { Cell::new(UNKNOWN) };
+fn qpf() -> u64 {
+    static F: OnceLock<u64> = OnceLock::new();
+    *F.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: writes the frequency.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+        f.max(1) as u64
+    })
 }
 
-/// What a raise gives: the thread goes back to its priority when it drops (and, with
-/// `VIVIVI_FLOOR_ONCE`, whether it counts in [`DEPTH`]).
-pub struct Raised(Option<i32>, bool);
+#[inline(always)]
+fn qpc() -> u64 {
+    let mut t = 0i64;
+    // SAFETY: writes the counter.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
+    t as u64
+}
+
+thread_local! {
+    /// Raises alive on this thread: one inside another costs nothing but this count.
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// 0: not looked at yet; 1: at the floor or above when first looked at (never raised);
+    /// 2: below it then.
+    static KIND: Cell<u8> = const { Cell::new(0) };
+    /// A thread pinned below the floor ([`pin`]): the priority it goes back to.
+    static BASE: Cell<i32> = const { Cell::new(UNKNOWN) };
+    /// Cached base priority and raises since last read (`Policy::cache`).
+    static CACHED: Cell<(i32, u32)> = const { Cell::new((UNKNOWN, 0)) };
+    /// Lingering floor slot for this thread (`Policy::linger`).
+    static SLOT: Cell<Option<&'static Slot>> = const { Cell::new(None) };
+}
+
+/// What a raise gives: the thread goes back to its priority (or enters idle
+/// linger) when it drops.
+pub struct Raised {
+    was: Option<i32>,
+    counted: bool,
+    linger: Option<&'static Policy>,
+}
+
+impl Raised {
+    const NONE: Raised = Raised { was: None, counted: false, linger: None };
+}
 
 /// For a holder of the pieces' table: declare it before the lock's guard, so that it drops
 /// after it.
 pub(crate) fn pieces() -> Raised {
-    raise_if(pieces_on())
+    raise_if(policy(), pieces_on())
 }
 
 /// For a holder of the texture registry's or the mip handles' lock; as [`pieces`].
 pub(crate) fn locks() -> Raised {
-    raise_if(locks_on())
+    raise_if(policy(), locks_on())
 }
 
 /// For a whole call into the layer that takes these locks (`VIVIVI_FLOOR_ONCE=1`; nothing
-/// otherwise): the holds inside it find the thread raised. Also at the title hooks that reach
-/// several of them in one call (the view writers, the pager's map hand-outs and releases), so
-/// that such a call pays one raise, not one per hold.
+/// otherwise): the holds inside it find the thread raised.
 pub fn call() -> Raised {
-    if !once_on() {
-        return Raised(None, false);
+    let p = policy();
+    if !p.once {
+        return Raised::NONE;
     }
-    raise_if(pieces_on() || locks_on())
+    raise_if(p, pieces_on() || locks_on())
 }
 
-/// The calling thread is at the floor at least until the guard drops. A raise inside another
-/// finds the thread at the floor and does nothing, so the outer one alone lowers it.
-fn raise_if(on: bool) -> Raised {
-    if !on {
-        return Raised(None, false);
+/// FFI entry for `d3d12ma/shim.cpp` (`struct Floor`): participates in the
+/// same once/linger floor as Rust callers instead of issuing raw
+/// `GetThreadPriority`/`SetThreadPriority` syscalls per texture placement.
+///
+/// Returned token encoding:
+/// - `0`: no-op (already at/above floor or nested inside `DEPTH > 0`)
+/// - `1`: counted nested (`DEPTH` only)
+/// - `2`: counted + linger
+/// - `0x10000 | (was as i16 as u16 as u32)` (+ `0x20000` if counted): restore `was` on leave
+#[unsafe(no_mangle)]
+pub extern "C" fn vivivi_floor_tex_enter() -> u32 {
+    let p = policy();
+    let r = raise_if(p, true);
+    let token = if let Some(was) = r.was {
+        let base = 0x1_0000u32 | ((was as i16) as u16 as u32);
+        if r.counted { base | 0x2_0000 } else { base }
+    } else if r.linger.is_some() {
+        2
+    } else if r.counted {
+        1
+    } else {
+        0
+    };
+    // Prevent Drop; `vivivi_floor_tex_leave` performs the matching drop.
+    std::mem::forget(r);
+    token
+}
+
+/// FFI exit paired with [`vivivi_floor_tex_enter`].
+#[unsafe(no_mangle)]
+pub extern "C" fn vivivi_floor_tex_leave(token: u32) {
+    if token == 0 {
+        return;
     }
-    if once_on() {
+    if token == 1 {
+        let depth = DEPTH.get().saturating_sub(1);
+        DEPTH.set(depth);
+        return;
+    }
+    if token == 2 {
+        let depth = DEPTH.get().saturating_sub(1);
+        DEPTH.set(depth);
+        if depth == 0 {
+            linger_leave(policy());
+        }
+        return;
+    }
+    if token & 0x2_0000 != 0 {
+        let depth = DEPTH.get().saturating_sub(1);
+        DEPTH.set(depth);
+    }
+    if token & 0x1_0000 != 0 {
+        let was = (token as u16 as i16) as i32;
+        // SAFETY: the calling thread's pseudo handle; restoring prior priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), was) };
+    }
+}
+
+fn raise_if(p: &'static Policy, on: bool) -> Raised {
+    if !on {
+        return Raised::NONE;
+    }
+    if p.once {
         let depth = DEPTH.get();
         DEPTH.set(depth + 1);
         if depth > 0 {
-            return Raised(None, true);
+            return Raised { counted: true, ..Raised::NONE };
         }
-        let Raised(was, _) = raise_now();
-        return Raised(was, true);
+        if p.linger > 0 {
+            let linger = linger_enter(p).then_some(p);
+            return Raised { counted: true, linger, ..Raised::NONE };
+        }
+        return Raised { was: raise_now(p), counted: true, ..Raised::NONE };
     }
-    raise_now()
+    Raised { was: raise_now(p), ..Raised::NONE }
 }
 
-/// `VIVIVI_STREAM_PRIORITY` (15 December; off unless set): the calling thread (the title's
-/// streaming loop thread, `apps/vivivi` `model_times`) goes to `level` for good. At highest every
-/// floor on it costs one thread-local load and it is never lowered; below it its raises go back to
-/// `level` without asking the host for its priority first. False if the host refused (the thread
-/// keeps its priority and its floors as they were).
+#[inline]
+fn kind() -> u8 {
+    let k = KIND.get();
+    if k != 0 {
+        return k;
+    }
+    // SAFETY: the calling thread's pseudo handle; its own priority only.
+    let now = unsafe { GetThreadPriority(GetCurrentThread()) };
+    let k = if now != UNKNOWN && now < FLOOR { 2 } else { 1 };
+    KIND.set(k);
+    k
+}
+
+fn base_now(p: &Policy) -> i32 {
+    let b = BASE.get();
+    if b != UNKNOWN {
+        return b;
+    }
+    if p.cache {
+        let (v, n) = CACHED.get();
+        if v != UNKNOWN && n % 64 != 0 {
+            CACHED.set((v, n + 1));
+            return v;
+        }
+        // SAFETY: the calling thread's pseudo handle.
+        let v = unsafe { GetThreadPriority(GetCurrentThread()) };
+        CACHED.set((v, 1));
+        return v;
+    }
+    // SAFETY: the calling thread's pseudo handle.
+    unsafe { GetThreadPriority(GetCurrentThread()) }
+}
+
+/// `VIVIVI_STREAM_PRIORITY` (15 December; off unless set): pins the calling thread to `level`.
 pub fn pin(level: i32) -> bool {
     // SAFETY: the calling thread's pseudo handle; its own priority only.
     let done = unsafe { SetThreadPriority(GetCurrentThread(), level) } != 0;
@@ -141,35 +284,216 @@ pub fn pin(level: i32) -> bool {
     done
 }
 
-fn raise_now() -> Raised {
-    let mut kind = KIND.get();
-    // SAFETY (both blocks): the calling thread's pseudo handle; its own priority only.
-    if kind == 0 {
-        let now = unsafe { GetThreadPriority(GetCurrentThread()) };
-        kind = if now != UNKNOWN && now < FLOOR { 2 } else { 1 };
-        KIND.set(kind);
+fn raise_now(p: &Policy) -> Option<i32> {
+    if kind() != 2 {
+        return None;
     }
-    if kind != 2 {
-        return Raised(None, false);
+    let now = base_now(p);
+    // SAFETY: the calling thread's pseudo handle; its own priority only.
+    if now == UNKNOWN || now >= FLOOR || unsafe { SetThreadPriority(GetCurrentThread(), FLOOR) } == 0 {
+        return None;
     }
-    unsafe {
-        let base = BASE.get();
-        let now = if base != UNKNOWN { base } else { GetThreadPriority(GetCurrentThread()) };
-        if now == UNKNOWN || now >= FLOOR || SetThreadPriority(GetCurrentThread(), FLOOR) == 0 {
-            return Raised(None, false);
-        }
-        Raised(Some(now), false)
-    }
+    Some(now)
 }
 
 impl Drop for Raised {
+    #[inline]
     fn drop(&mut self) {
-        if self.1 {
-            DEPTH.set(DEPTH.get().saturating_sub(1));
+        if self.counted {
+            let depth = DEPTH.get().saturating_sub(1);
+            DEPTH.set(depth);
+            if depth == 0
+                && let Some(p) = self.linger
+            {
+                linger_leave(p);
+            }
         }
-        if let Some(was) = self.0 {
+        if let Some(was) = self.was {
             // SAFETY: the calling thread's pseudo handle; back to what it was at the raise.
             unsafe { SetThreadPriority(GetCurrentThread(), was) };
+        }
+    }
+}
+
+// ---- the lingering floor (`VIVIVI_FLOOR_LINGER_US`)
+
+const LOW: u8 = 0;
+const BUSY: u8 = 1;
+const IDLE: u8 = 2;
+const LOWERING: u8 = 3;
+
+#[repr(align(64))]
+struct Slot {
+    state: AtomicU8,
+    since: AtomicU64,
+    raised_at: AtomicU64,
+    base: AtomicI32,
+    handle: usize,
+}
+
+static SLOTS: Mutex<Vec<&'static Slot>> = Mutex::new(Vec::new());
+static SLOTS_LEN: AtomicUsize = AtomicUsize::new(0);
+static RAISED: AtomicU32 = AtomicU32::new(0);
+static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+fn slot(p: &'static Policy) -> Option<&'static Slot> {
+    if let Some(s) = SLOT.get() {
+        return Some(s);
+    }
+    use windows_sys::Win32::Foundation::DuplicateHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: a handle of the calling thread for this process, kept for the run.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut handle,
+            THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+        )
+    } != 0;
+    if !ok {
+        return None;
+    }
+    let s: &'static Slot = Box::leak(Box::new(Slot {
+        state: AtomicU8::new(LOW),
+        since: AtomicU64::new(0),
+        raised_at: AtomicU64::new(0),
+        base: AtomicI32::new(UNKNOWN),
+        handle: handle as usize,
+    }));
+    {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.push(s);
+        SLOTS_LEN.store(slots.len(), Ordering::Release);
+    }
+    SLOT.set(Some(s));
+    start_watcher(p);
+    Some(s)
+}
+
+fn linger_enter(p: &'static Policy) -> bool {
+    if kind() != 2 {
+        return false;
+    }
+    let Some(s) = slot(p) else { return false };
+    loop {
+        match s.state.compare_exchange(IDLE, BUSY, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) | Err(BUSY) => return true,
+            Err(LOWERING) => std::hint::spin_loop(),
+            Err(_) => break,
+        }
+    }
+    let base = base_now(p);
+    // SAFETY: calling thread's pseudo handle.
+    if base == UNKNOWN || base >= FLOOR || unsafe { SetThreadPriority(GetCurrentThread(), FLOOR) } == 0 {
+        return false;
+    }
+    s.base.store(base, Ordering::Relaxed);
+    s.raised_at.store(qpc(), Ordering::Relaxed);
+    s.state.store(BUSY, Ordering::Release);
+    if RAISED.fetch_add(1, Ordering::AcqRel) == 0
+        && let Some(w) = WATCHER.get()
+    {
+        w.unpark();
+    }
+    true
+}
+
+fn linger_leave(p: &Policy) {
+    let Some(s) = SLOT.get() else { return };
+    if s.state.load(Ordering::Relaxed) != BUSY {
+        return;
+    }
+    let now = qpc();
+    if now.saturating_sub(s.raised_at.load(Ordering::Relaxed)) > p.most {
+        // SAFETY: calling thread's pseudo handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), s.base.load(Ordering::Relaxed)) };
+        s.state.store(LOW, Ordering::Release);
+        RAISED.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    s.since.store(now, Ordering::Relaxed);
+    s.state.store(IDLE, Ordering::Release);
+}
+
+fn start_watcher(p: &'static Policy) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let made = std::thread::Builder::new()
+            .name("vivivi-floor-watch".to_owned())
+            .spawn(move || watch(p));
+        match made {
+            Ok(h) => {
+                let _ = WATCHER.set(h.thread().clone());
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "floor: no watcher thread; lingering threads lower themselves at their next call's end"
+            ),
+        }
+    });
+}
+
+fn watch(p: &'static Policy) {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        THREAD_PRIORITY_TIME_CRITICAL, WaitForSingleObject,
+    };
+    // SAFETY: this thread's own priority; a timer of its own.
+    let timer = unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            0x001F_0003,
+        )
+    };
+    let period_100ns = (p.period_us * 10) as i64;
+    let mut seen: Vec<&'static Slot> = Vec::new();
+    loop {
+        if RAISED.load(Ordering::Acquire) == 0 {
+            std::thread::park_timeout(std::time::Duration::from_millis(100));
+            continue;
+        }
+        if timer.is_null() {
+            std::thread::sleep(std::time::Duration::from_micros(p.period_us));
+        } else {
+            let due = -period_100ns;
+            // SAFETY: the timer made above; a relative due time, no routine.
+            unsafe {
+                SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0);
+                WaitForSingleObject(timer, INFINITE);
+            }
+        }
+        if SLOTS_LEN.load(Ordering::Acquire) != seen.len() {
+            let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            seen.clone_from(&slots);
+        }
+        let now = qpc();
+        for s in &seen {
+            if s.state.load(Ordering::Acquire) != IDLE
+                || now.saturating_sub(s.since.load(Ordering::Relaxed)) <= p.linger
+            {
+                continue;
+            }
+            if s.state
+                .compare_exchange(IDLE, LOWERING, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+            // SAFETY: the lingering thread's handle, kept for the run; IDLE was claimed so it is
+            // outside any floor call.
+            unsafe { SetThreadPriority(s.handle as _, s.base.load(Ordering::Relaxed)) };
+            s.state.store(LOW, Ordering::Release);
+            RAISED.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
