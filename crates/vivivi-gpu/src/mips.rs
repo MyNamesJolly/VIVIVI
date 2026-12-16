@@ -454,7 +454,7 @@ struct MemPool {
 impl MemPool {
     const MIN_SHIFT: u32 = 16;
     const MAX_SHIFT: u32 = 24;
-    const CAP_BYTES: usize = 64 << 20;
+    const CAP_BYTES: usize = 192 << 20;
 
     const fn new() -> Self {
         Self {

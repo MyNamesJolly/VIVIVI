@@ -106,12 +106,12 @@ fn fingerprint() -> Option<String> {
 /// streaming, storage, telemetry, windowing, or run-specific paths (none of
 /// which alter pipeline blob keys or shader translations).
 fn counted_switch(name: &str) -> bool {
-    const RUN_ONLY: [&str; 57] = [
+    const RUN_ONLY: [&str; 58] = [
         "LOG", "DIR", "CSV", "RECT", "CAPTURE", "INPUT", "OUT", "FILE", "PATH", "SAVE", "DUMP",
         "PHASE_", "MODEL_", "MIP_", "MIPS_", "DSTORAGE_", "FLOOR_", "STREAM_", "SAMPLE",
         "TICK_GAPS", "DISPLAY_GAPS", "QUAD_LATER", "PAGER_", "HEAP_HOLD", "PACE_",
         "SLOW_FRAMES", "FRAME_RATE", "CARD_TIMES", "FEED_", "GLOBAL_TABLE", "TRANSIENT_",
-        "KEEP_ONCE", "RENDER_PRIORITY", "TEX_", "PIECES_", "LOCK_", "SUBRENDER",
+        "KEEP_ONCE", "KEEP_STREAMED_RAM", "RENDER_PRIORITY", "TEX_", "PIECES_", "LOCK_", "SUBRENDER",
         "RECORD_PRIORITY", "XMA_", "APU_", "OPUS", "DISCORD", "CORES",
         "COPIES_FIRST", "COPY_SIGNAL_EARLY", "RT_SCRATCH", "RT_MARKS", "RT_CACHE", "FED_GPU_UPLOAD",
         "MEMO_SLOTS", "CARRY_MOVED",

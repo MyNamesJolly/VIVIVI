@@ -43,8 +43,98 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Maximum committed-but-freed pages kept warm in the write-combined heap
+/// before decommitting, avoiding VirtualAlloc(MEM_COMMIT)/VirtualFree(MEM_DECOMMIT)
+/// + demand-zero fault churn on recycled allocations.
+const WARM_CAP: usize = 64 << 20;
+
+struct State {
+    live: BTreeMap<usize, usize>,
+    /// Disjoint, coalesced `[from, to)` committed ranges recently freed.
+    warm: BTreeMap<usize, usize>,
+    warm_bytes: usize,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self { live: BTreeMap::new(), warm: BTreeMap::new(), warm_bytes: 0 }
+    }
+
+    /// Removes `[from, to)` from `warm`, returning `true` if the entire range
+    /// was already covered by warm committed pages.
+    fn take_warm(&mut self, from: usize, to: usize) -> bool {
+        if self.warm.is_empty() {
+            return false;
+        }
+        // Fast path: single warm interval covers `[from, to)`.
+        if let Some((&ws, &we)) = self.warm.range(..=from).next_back()
+            && we >= to
+        {
+            self.warm.remove(&ws);
+            self.warm_bytes -= we - ws;
+            if ws < from {
+                self.warm.insert(ws, from);
+                self.warm_bytes += from - ws;
+            }
+            if to < we {
+                self.warm.insert(to, we);
+                self.warm_bytes += we - to;
+            }
+            return true;
+        }
+        // Partial overlap: trim any warm intervals intersecting `[from, to)`.
+        let start_key = self.warm.range(..from).next_back().map_or(from, |(&s, _)| s);
+        let overlaps: Vec<(usize, usize)> = self
+            .warm
+            .range(start_key..to)
+            .filter(|&(&s, &e)| e > from && s < to)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (ws, we) in overlaps {
+            self.warm.remove(&ws);
+            self.warm_bytes -= we - ws;
+            if ws < from {
+                self.warm.insert(ws, from);
+                self.warm_bytes += from - ws;
+            }
+            if we > to {
+                self.warm.insert(to, we);
+                self.warm_bytes += we - to;
+            }
+        }
+        false
+    }
+
+    /// Inserts `[from, to)` into `warm`, coalescing adjacent intervals, and
+    /// returns any excess intervals to decommit when `warm_bytes > WARM_CAP`.
+    fn put_warm(&mut self, mut from: usize, mut to: usize) -> Vec<(usize, usize)> {
+        if let Some((&ps, &pe)) = self.warm.range(..=from).next_back()
+            && pe >= from
+        {
+            self.warm.remove(&ps);
+            self.warm_bytes -= pe - ps;
+            from = ps.min(from);
+            to = pe.max(to);
+        }
+        while let Some((&ns, &ne)) = self.warm.range(from..=to).next() {
+            self.warm.remove(&ns);
+            self.warm_bytes -= ne - ns;
+            to = to.max(ne);
+        }
+        self.warm.insert(from, to);
+        self.warm_bytes += to - from;
+        let mut evict = Vec::new();
+        while self.warm_bytes > WARM_CAP {
+            let Some((es, ee)) = self.warm.pop_first() else { break };
+            self.warm_bytes -= ee - es;
+            evict.push((es, ee));
+        }
+        evict
+    }
+}
+
+/// Live allocations and warm committed ranges.
+static LIVE: Mutex<State> = Mutex::new(State::new());
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
@@ -85,7 +175,7 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn live() -> std::sync::MutexGuard<'static, State> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -97,36 +187,39 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
-    let mut live = live();
-    live.insert(at, len);
-    let started = std::time::Instant::now();
-    // SAFETY: pages of the heap's reservation; committing a committed page
-    // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    COUNTS[COMMITS].fetch_add(1, Relaxed);
-    if done.is_null() {
-        let error = std::io::Error::last_os_error();
-        COUNTS[3].fetch_add(1, Relaxed);
-        tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
-        return;
+    let mut state = live();
+    state.live.insert(at, len);
+    if !state.take_warm(from, to) {
+        let started = std::time::Instant::now();
+        // SAFETY: pages of the heap's reservation; committing a committed page
+        // leaves it as it is.
+        let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+        COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[COMMITS].fetch_add(1, Relaxed);
+        if done.is_null() {
+            let error = std::io::Error::last_os_error();
+            COUNTS[3].fetch_add(1, Relaxed);
+            tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+            return;
+        }
     }
     let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
     COUNTS[1].fetch_max(now, Relaxed);
 }
 
 /// The allocator object `allocator` is about to free the allocation at
-/// `at`: the pages no live neighbour shares are given back.
+/// `at`: the pages no live neighbour shares are kept in the warm pool and
+/// decommitted only past [`WARM_CAP`].
 pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let mut state = live();
+    let Some(len) = state.live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
-    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
+    let below = state.live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let above = state.live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
     // What the commit counted and this does not give back stays counted
@@ -134,13 +227,15 @@ pub fn freeing(allocator: usize, at: usize) {
     // asked for, and a page two allocations share was counted by each.
     COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
     if from < to {
-        let started = std::time::Instant::now();
-        // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches; the allocator has not freed the range yet,
-        // so none is handed it meanwhile.
-        unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+        let evict = state.put_warm(from, to);
+        for (ef, et) in evict {
+            let started = std::time::Instant::now();
+            // SAFETY: whole pages of the heap's reservation that no live
+            // allocation reaches; held under `LIVE` before allocator reuse.
+            unsafe { VirtualFree(ef as *mut _, et - ef, MEM_DECOMMIT) };
+            COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+        }
     }
 }
 

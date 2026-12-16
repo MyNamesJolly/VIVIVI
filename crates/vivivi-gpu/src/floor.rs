@@ -66,7 +66,8 @@ impl Policy {
 fn policy() -> &'static Policy {
     static P: OnceLock<Policy> = OnceLock::new();
     P.get_or_init(|| {
-        let once = std::env::var("VIVIVI_FLOOR_ONCE").is_ok_and(|v| v.trim() == "1");
+        let once = !std::env::var("VIVIVI_FLOOR_ONCE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
         let cache = match std::env::var("VIVIVI_FLOOR_BASE_CACHE").ok().as_deref().map(str::trim) {
             Some("0" | "off" | "false") => false,
             Some("1" | "on" | "true") => true,

@@ -754,6 +754,16 @@ fn is_view(start: usize, end: usize) -> bool {
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
+/// Fast lock-free count of guarded blocks + aliases (`g.protected.len() + g.alias.len()`).
+/// Checked by `write_begins` so `dstorage` workers skip locking `GUARDS` when no blocks
+/// are currently write-protected (eliminating 50+ ms `guards_ours_ms` stalls).
+static GUARDED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn sync_guarded_count(g: &Guards) {
+    GUARDED_COUNT.store(g.protected.len() + g.alias.len(), std::sync::atomic::Ordering::Release);
+}
+
 fn protect(g: &mut Guards, from: usize, to: usize) {
     let _zone = vivivi_tracy::zone!("guards: protect blocks");
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
@@ -783,6 +793,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
         }
     }
     protect_aliases(g, from, to);
+    sync_guarded_count(g);
 }
 
 /// The runtime mapped a view at `[at, at + len)` of bytes that other views
@@ -1000,6 +1011,7 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
         // calls it saved were the cheap ones.
         opened |= release_aliases(g, block) > 0;
     }
+    sync_guarded_count(g);
     opened
 }
 
@@ -1070,8 +1082,10 @@ fn write_begins(at: usize, len: usize) {
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
+    if GUARDED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        let mut g = guards();
+        open(&mut g, at, end);
+    }
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
 }
@@ -1514,6 +1528,7 @@ fn unguarded(at: usize, len: usize) {
             }
         }
     }
+    sync_guarded_count(&g);
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead

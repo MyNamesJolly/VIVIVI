@@ -732,6 +732,19 @@ impl Read {
                 self.any_access += 1;
             }
         }
+        // Deduplicate identical global barriers within a single `Barrier` call:
+        // all entries execute at the same point in the command list.
+        if self.kept.len() > 1 {
+            let mut write = 0usize;
+            for read in 0..self.kept.len() {
+                let g = self.kept[read];
+                if !self.kept[..write].contains(&g) {
+                    self.kept[write] = g;
+                    write += 1;
+                }
+            }
+            self.kept.truncate(write);
+        }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }

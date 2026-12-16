@@ -228,17 +228,113 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
+// Direct-mapped cache of `GetResourceAllocationInfo` (both default alignment
+// and 4 KiB small alignment) keyed by device + D3D12_RESOURCE_DESC shape.
+// Almost all streamed textures share a few hundred distinct shapes, avoiding
+// hundreds of thousands of redundant driver calls on texture creation.
+struct AllocInfoKey {
+    ID3D12Device* device;
+    UINT64 width;
+    UINT32 height;
+    UINT16 depth_or_array;
+    UINT16 mip_levels;
+    UINT32 dimension;
+    UINT32 format;
+    UINT32 sample_count;
+    UINT32 sample_quality;
+    UINT32 layout;
+    UINT32 flags;
+    UINT64 alignment;
+};
+
+struct AllocInfoEntry {
+    bool valid;
+    AllocInfoKey key;
+    D3D12_RESOURCE_ALLOCATION_INFO whole;
+    bool has_4k;
+    D3D12_RESOURCE_ALLOCATION_INFO info_4k;
+};
+
+static const size_t ALLOC_CACHE_SLOTS = 4096;
+static SRWLOCK g_alloc_cache_lock = SRWLOCK_INIT;
+static AllocInfoEntry g_alloc_cache[ALLOC_CACHE_SLOTS] = {};
+
+static inline size_t alloc_info_hash(const AllocInfoKey& k) {
+    UINT64 h = (UINT64)(uintptr_t)k.device;
+    h ^= k.width * 0x9e3779b97f4a7c15ULL;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h ^= ((UINT64)k.height << 32) | ((UINT64)k.depth_or_array << 16) | k.mip_levels;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    h ^= ((UINT64)k.format << 32) | ((UINT64)k.flags << 8) | k.dimension;
+    h ^= ((UINT64)k.sample_count << 40) | ((UINT64)k.layout << 16) | k.alignment;
+    return (size_t)((h ^ (h >> 31)) & (ALLOC_CACHE_SLOTS - 1));
+}
+
+static inline bool alloc_info_eq(const AllocInfoKey& a, const AllocInfoKey& b) {
+    return a.device == b.device && a.width == b.width && a.height == b.height &&
+           a.depth_or_array == b.depth_or_array && a.mip_levels == b.mip_levels &&
+           a.dimension == b.dimension && a.format == b.format &&
+           a.sample_count == b.sample_count && a.sample_quality == b.sample_quality &&
+           a.layout == b.layout && a.flags == b.flags && a.alignment == b.alignment;
+}
+
+static void lookup_alloc_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                              D3D12_RESOURCE_ALLOCATION_INFO* whole_out, bool* has_4k_out,
+                              D3D12_RESOURCE_ALLOCATION_INFO* info_4k_out) {
+    AllocInfoKey key = {
+        device,
+        asked->Width,
+        asked->Height,
+        asked->DepthOrArraySize,
+        asked->MipLevels,
+        (UINT32)asked->Dimension,
+        (UINT32)asked->Format,
+        asked->SampleDesc.Count,
+        asked->SampleDesc.Quality,
+        (UINT32)asked->Layout,
+        (UINT32)asked->Flags,
+        asked->Alignment,
+    };
+    const size_t slot = alloc_info_hash(key);
+    AcquireSRWLockShared(&g_alloc_cache_lock);
+    const AllocInfoEntry& e = g_alloc_cache[slot];
+    if (e.valid && alloc_info_eq(e.key, key)) {
+        *whole_out = e.whole;
+        *has_4k_out = e.has_4k;
+        *info_4k_out = e.info_4k;
+        ReleaseSRWLockShared(&g_alloc_cache_lock);
+        return;
+    }
+    ReleaseSRWLockShared(&g_alloc_cache_lock);
+
+    D3D12_RESOURCE_DESC desc = *asked;
+    D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+    bool has_4k = (whole.SizeInBytes != UINT64_MAX) && on_4k(device, &desc, &info);
+    *whole_out = whole;
+    *has_4k_out = has_4k;
+    *info_4k_out = info;
+    if (whole.SizeInBytes != UINT64_MAX) {
+        AcquireSRWLockExclusive(&g_alloc_cache_lock);
+        g_alloc_cache[slot] = { true, key, whole, has_4k, info };
+        ReleaseSRWLockExclusive(&g_alloc_cache_lock);
+    }
+}
+
 extern "C" HRESULT vivivi_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                                            UINT64* bytes, UINT32* how, UINT64* saved) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
-    D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    D3D12_RESOURCE_ALLOCATION_INFO whole = {};
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    bool has_4k = false;
+    lookup_alloc_info(device, asked, &whole, &has_4k, &info);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
+    D3D12_RESOURCE_DESC desc = *asked;
+    if (has_4k) {
+        desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
             *how += 4;

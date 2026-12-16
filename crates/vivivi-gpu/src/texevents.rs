@@ -557,6 +557,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+#[allow(dead_code)]
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
@@ -649,27 +650,30 @@ impl Hosted {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain query on a live resource.
-                let made = unsafe { texture.GetDesc() };
                 let bytes = if bytes != 0 {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        // SAFETY: plain query on a live resource.
+                        let made = unsafe { texture.GetDesc() };
+                        let d = &self.desc;
+                        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+                            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+                            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+                        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                            tracing::error!(
+                                ?made,
+                                described = ?d,
+                                "texture events: a host texture was made with another description than the one its levels' \
+                                 footprints were worked out from (said once; counted)"
+                            );
+                        }
+                    }
                     bytes
                 } else {
                     // SAFETY: fallback only if allocator reported 0.
+                    let made = unsafe { texture.GetDesc() };
                     unsafe { host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes }
                 };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
                 ALIVE[0].fetch_add(1, Relaxed);
                 ALIVE[1].fetch_add(bytes, Relaxed);
                 let sized = &ALIVE_BY[size_class(bytes)];

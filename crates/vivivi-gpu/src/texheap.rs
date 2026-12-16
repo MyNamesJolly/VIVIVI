@@ -219,13 +219,20 @@ fn ahead_start(allocator: &Allocator) {
         }
         loop {
             for (pool, &want) in wants.iter().enumerate() {
-                // (At most `want` in one pass: a refusal is not asked again until the next.)
-                for _ in 0..want {
-                    if !crate::cardmem::may_grow(block()) {
-                        break;
-                    }
+                let target_want = if crate::cardmem::may_grow(block()) {
+                    want
+                } else if pool != 1 && crate::cardmem::figures().is_none_or(|f| f.used < f.budget) {
+                    // Keep 1 emergency spare heap even near VRAM target so
+                    // texture placements do not synchronously call CreateHeap
+                    // under the D3D12MA pool lock.
+                    1
+                } else {
+                    0
+                };
+                // (At most `target_want` in one pass: a refusal is not asked again until the next.)
+                for _ in 0..target_want {
                     // SAFETY: the allocator lives for the run and is made for use from any thread.
-                    let hr = unsafe { vivivi_d3d12ma_spare(heaps as *mut c_void, pool as i32, want) };
+                    let hr = unsafe { vivivi_d3d12ma_spare(heaps as *mut c_void, pool as i32, target_want) };
                     match hr.0 {
                         1 => {
                             AHEAD_MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

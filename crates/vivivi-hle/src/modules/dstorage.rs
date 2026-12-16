@@ -1404,8 +1404,8 @@ fn with_unpacked_source<R>(
 fn scratch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VIVIVI_DSTORAGE_SCRATCH")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        !std::env::var("VIVIVI_DSTORAGE_SCRATCH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
     })
 }
 

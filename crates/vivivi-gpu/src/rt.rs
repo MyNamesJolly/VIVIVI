@@ -123,7 +123,7 @@ fn pool_bytes() -> u64 {
 
 /// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
-const POOL_MB: u64 = 512;
+const POOL_MB: u64 = 1024;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -2339,8 +2339,8 @@ mod rehydrate_cache {
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(|m| m.min(MAX_CACHE_MB))
                 .unwrap_or_else(|| match crate::cardmem::figures() {
-                    Some(f) if f.budget >= 12 << 30 => 384,
-                    Some(f) if f.budget >= 9 << 30 => 256,
+                    Some(f) if f.budget >= 12 << 30 => 1024,
+                    Some(f) if f.budget >= 9 << 30 => 512,
                     Some(_) => 128,
                     None => 256,
                 });
@@ -2358,7 +2358,7 @@ mod rehydrate_cache {
         if base == 0 {
             return (0, 0);
         }
-        let max_pos_base = (pool_bytes() / 4).min(base);
+        let max_pos_base = (pool_bytes() / 2).min(base);
         match crate::cardmem::figures() {
             Some(f) if f.used > f.target() => (0, 0),
             Some(f) if f.used.saturating_add(256 << 20) > f.target() => (base / 2, max_pos_base / 2),
@@ -4314,11 +4314,12 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; the buffer was written by this list's builds
+        // (preceded by `uav_barrier()` in `record_jobs`, and transitioning
+        // `post.resource` out of UNORDERED_ACCESS drains its UAV writes).
         unsafe {
             l.list.ResourceBarrier(&[
                 transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
             ]);
         }
         l.keep(&post.resource);
@@ -4600,7 +4601,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
             0,
             &mut code,
             Some(&mut errors),

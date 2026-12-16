@@ -151,9 +151,40 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
+/// Whether plenty of physical RAM is available to keep placed texture pages
+/// hot in the working set instead of discarding them (avoids demand-zero page
+/// faults when `pager.rs` recycles the chunk). Re-checked every ~250 ms; opt
+/// out with `VIVIVI_KEEP_STREAMED_RAM=0`.
+fn keep_pages_warm() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !std::env::var("VIVIVI_KEEP_STREAMED_RAM")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    });
+    if !enabled {
+        return false;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static PLENTY: AtomicBool = AtomicBool::new(false);
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    let now_ms = ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let prev = LAST_MS.load(Relaxed);
+    if now_ms.saturating_sub(prev) >= 250 && LAST_MS.compare_exchange(prev, now_ms, Relaxed, Relaxed).is_ok() {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // Keep pages hot when at least 4 GiB of physical RAM is free.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullAvailPhys >= (4u64 << 30);
+        PLENTY.store(ok, Relaxed);
+    }
+    PLENTY.load(Relaxed)
+}
+
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
+    if pages.is_empty() || keep_pages_warm() {
         return;
     }
     let _zone = vivivi_tracy::zone!("streamed: loaded textures' pages given up");
