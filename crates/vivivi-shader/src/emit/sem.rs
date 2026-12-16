@@ -514,6 +514,50 @@ impl Sem<'_> {
     }
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.c;
+        // Constant-bound fast path: when two operands are non-NaN constants `lo <= hi`,
+        // `med3(x, lo, hi)` reduces to `Saturate(x)` (1 op, free RDNA 2 clamp modifier)
+        // for `[+0.0, 1.0]` under `sem_max_here()`, or 2-op `FMin(FMax(x, lo), hi)`
+        // whenever signed-zero ambiguity is absent or `sem_max_here()` holds.
+        let ops = [a, b, third];
+        let mut consts = [(0u32, V::Const(0)); 3];
+        let mut nc = 0usize;
+        let mut dyn_v = a;
+        for &v in &ops {
+            if let Some(bits) = self.s.m.float_bits(v)
+                && !f32::from_bits(bits).is_nan()
+            {
+                consts[nc] = (bits, v);
+                nc += 1;
+            } else {
+                dyn_v = v;
+            }
+        }
+        if nc == 2 {
+            let order_f32 = |bits: u32| -> (i32, u32) {
+                let f = f32::from_bits(bits);
+                if f == 0.0 {
+                    // Order -0.0 (0x8000_0000) before +0.0 (0x0000_0000).
+                    (0, if bits == 0x8000_0000 { 0 } else { 1 })
+                } else if f < 0.0 {
+                    (-1, !bits)
+                } else {
+                    (1, bits)
+                }
+            };
+            let ((lo_b, lo_v), (hi_b, hi_v)) = if order_f32(consts[0].0) <= order_f32(consts[1].0) {
+                (consts[0], consts[1])
+            } else {
+                (consts[1], consts[0])
+            };
+            let sem_max = super::lower::sem_max_here();
+            if sem_max && lo_b == 0x0000_0000 && hi_b == 0x3F80_0000 {
+                return self.unary(7, dyn_v);
+            }
+            if sem_max || (f32::from_bits(lo_b) != 0.0 && f32::from_bits(hi_b) != 0.0) {
+                let t = self.binary(35, dyn_v, lo_v);
+                return self.binary(36, t, hi_v);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -799,24 +843,27 @@ impl Sem<'_> {
             }
             "v_mul_u32_u24" | "v_mul_i32_i24" => {
                 let (a, b) = (s(o, 0)?, s(o, 1)?);
-                let (sh, op) = (
-                    k(o, 8),
-                    if name == "v_mul_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = o.shader().m.bin(c, Bin::Shl, a, sh);
-                let a = o.shader().m.bin(c, op, a, sh);
-                let b = o.shader().m.bin(c, Bin::Shl, b, sh);
-                let b = o.shader().m.bin(c, op, b, sh);
-                o.shader().m.bin(c, Bin::Mul, a, b)
+                if name == "v_mul_u32_u24" {
+                    let m = k(o, 0x00FF_FFFF);
+                    let a = o.shader().m.bin(c, Bin::And, a, m);
+                    let b = o.shader().m.bin(c, Bin::And, b, m);
+                    o.shader().m.bin(c, Bin::Mul, a, b)
+                } else {
+                    let sh = k(o, 8);
+                    let a = o.shader().m.bin(c, Bin::Shl, a, sh);
+                    let a = o.shader().m.bin(c, Bin::AShr, a, sh);
+                    let b = o.shader().m.bin(c, Bin::Shl, b, sh);
+                    let b = o.shader().m.bin(c, Bin::AShr, b, sh);
+                    o.shader().m.bin(c, Bin::Mul, a, b)
+                }
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(o, 0)?, s(o, 1)?, s(o, 2)?);
-                let w = m31(o, w);
-                o.sem().bfe(a, off, w, name == "v_bfe_i32")
+                // Native DXIL Ubfe (52) / Ibfe (51): masks `w` and `off` to low 5 bits,
+                // returns 0 for `w == 0`, shifts right by `off` when `w + off >= 32` —
+                // 100% bit-exact with RDNA 2 `v_bfe_u32`/`v_bfe_i32` in 1 op vs 10-17 ops.
+                let op = if name == "v_bfe_i32" { 51 } else { 52 };
+                o.shader().op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[w, off, a])
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(o, 0)?, s(o, 1)?, s(o, 2)?);
@@ -828,14 +875,13 @@ impl Sem<'_> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(o, 0)?, s(o, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                let op = match name {
+                    "v_max_i32" => 37,
+                    "v_min_i32" => 38,
+                    "v_max_u32" => 39,
+                    _ => 40,
                 };
-                let t = o.shader().m.cmp(c, p, a, b);
-                o.shader().m.select(c, t, a, b)
+                o.shader().op(c, "binary.i32", Attr::ReadNone, i32t, op, &[a, b])
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(o, 0)?, s(o, 1)?);
@@ -873,18 +919,20 @@ impl Sem<'_> {
             }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(o, 0)?, s(o, 1)?, s(o, 2)?);
-                let (sh, op) = (
-                    k(o, 8),
-                    if name == "v_mad_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = o.shader().m.bin(c, Bin::Shl, a, sh);
-                let a = o.shader().m.bin(c, op, a, sh);
-                let b = o.shader().m.bin(c, Bin::Shl, b, sh);
-                let b = o.shader().m.bin(c, op, b, sh);
+                let (a, b) = if name == "v_mad_u32_u24" {
+                    let m = k(o, 0x00FF_FFFF);
+                    (
+                        o.shader().m.bin(c, Bin::And, a, m),
+                        o.shader().m.bin(c, Bin::And, b, m),
+                    )
+                } else {
+                    let sh = k(o, 8);
+                    let a = o.shader().m.bin(c, Bin::Shl, a, sh);
+                    let a = o.shader().m.bin(c, Bin::AShr, a, sh);
+                    let b = o.shader().m.bin(c, Bin::Shl, b, sh);
+                    let b = o.shader().m.bin(c, Bin::AShr, b, sh);
+                    (a, b)
+                };
                 let m = o.shader().m.bin(c, Bin::Mul, a, b);
                 o.shader().m.bin(c, Bin::Add, m, d)
             }
@@ -892,29 +940,24 @@ impl Sem<'_> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(o, 0)?, s(o, 1)?, s(o, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut O, p, x, y| {
-                    let t = l.shader().m.cmp(c, p, x, y);
-                    l.shader().m.select(c, t, x, y)
+                let (min_op, max_op) = if signed { (38, 37) } else { (40, 39) };
+                let pick = |l: &mut O, op, x, y| {
+                    l.shader().op(c, "binary.i32", Attr::ReadNone, i32t, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(o, lt, a, b);
-                        pick(o, lt, t, d)
+                        let t = pick(o, min_op, a, b);
+                        pick(o, min_op, t, d)
                     }
                     "max3" => {
-                        let t = pick(o, gt, a, b);
-                        pick(o, gt, t, d)
+                        let t = pick(o, max_op, a, b);
+                        pick(o, max_op, t, d)
                     }
                     _ => {
-                        let lo = pick(o, lt, a, b);
-                        let hi = pick(o, gt, a, b);
-                        let t = pick(o, lt, hi, d);
-                        pick(o, gt, lo, t)
+                        let lo = pick(o, min_op, a, b);
+                        let hi = pick(o, max_op, a, b);
+                        let t = pick(o, min_op, hi, d);
+                        pick(o, max_op, lo, t)
                     }
                 }
             }
@@ -3331,9 +3374,8 @@ impl Sem<'_> {
     pub(super) fn in_heap<O: Ops>(o: &mut O, entry: V) -> (V, V, V) {
         let c = o.cur();
         let zero = o.shader().m.i32(0);
-        let top = o.shader().m.i32(31);
-        let flag = o.shader().m.bin(c, Bin::LShr, entry, top);
-        let in_heap = o.shader().m.cmp(c, pred::NE, flag, zero);
+        // Top bit set iff `entry < 0` as signed 32-bit integer (1 op vs LShr+Cmp).
+        let in_heap = o.shader().m.cmp(c, pred::SLT, entry, zero);
         let heap_view = o.shader().m.i32(super::shader::heap_view_slot());
         let slot = o.shader().m.select(c, in_heap, heap_view, entry);
         // (The shift drops the flag: offsets are below 2^32 bytes.)

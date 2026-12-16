@@ -73,7 +73,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -262,7 +262,10 @@ pub(super) fn effect(f: &Func) -> Effect {
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+            if name.starts_with("cbufferLoadLegacy")
+                || name.starts_with("getDimensions")
+                || name == "waveGetLaneIndex"
+                || name == "waveGetLaneCount" =>
         {
             Effect::Pure
         }
@@ -270,6 +273,7 @@ pub(super) fn effect(f: &Func) -> Effect {
         Some(Attr::ReadOnly) => Effect::Reads,
         // Declared with the attribute of calls that have effects, and have
         // none: they read the other lanes' values.
+        _ if name == "waveGetLaneIndex" || name == "waveGetLaneCount" => Effect::Pure,
         _ if name.starts_with("wave") || name.starts_with("quad") => Effect::Lanes,
         _ => Effect::Writes,
     }
@@ -300,8 +304,23 @@ impl Module {
         }
         // Last: a branch that goes one way and the instructions nothing
         // reads leave blocks that only pass control on.
-        if passes & BLOCKS != 0 {
-            self.join(passes & CARRIED != 0);
+        if passes & BLOCKS != 0 && self.join(passes & CARRIED != 0) {
+            // Joining sequential blocks exposes new intra-block CSE / folding
+            // opportunities and removes single-entry phis.
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CALLS) != 0
+                && self.merge(passes)
+            {
+                if passes & FOLD != 0 {
+                    self.prune();
+                }
+                if passes & LANES != 0 {
+                    self.unnegate_branches();
+                }
+                if passes & DEAD != 0 {
+                    self.drop_dead();
+                }
+                self.join(passes & CARRIED != 0);
+            }
         }
     }
 
@@ -799,19 +818,174 @@ impl Module {
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
                         _,
                         Some(0),
-                    ) => Some(a),
-                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => Some(b),
-                    (Bin::Mul | Bin::UDiv, _, Some(1)) => Some(a),
-                    (Bin::Mul, Some(1), _) => Some(b),
-                    (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
-                    (Bin::Mul | Bin::And, Some(0), _) => Some(a),
-                    (Bin::And, _, Some(m)) if m == all => Some(a),
-                    (Bin::And, Some(m), _) if m == all => Some(b),
-                    (Bin::Or, _, Some(m)) if m == all => Some(b),
-                    (Bin::Or, Some(m), _) if m == all => Some(a),
-                    (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
+                    ) => return Some(a),
+                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => return Some(b),
+                    (Bin::Mul | Bin::UDiv, _, Some(1)) => return Some(a),
+                    (Bin::Mul, Some(1), _) => return Some(b),
+                    (Bin::Mul | Bin::And, _, Some(0)) => return Some(b),
+                    (Bin::Mul | Bin::And, Some(0), _) => return Some(a),
+                    (Bin::And, _, Some(m)) if m == all => return Some(a),
+                    (Bin::And, Some(m), _) if m == all => return Some(b),
+                    (Bin::Or, _, Some(m)) if m == all => return Some(b),
+                    (Bin::Or, Some(m), _) if m == all => return Some(a),
+                    (Bin::And | Bin::Or, _, _) if a == b => return Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
+                    _ => {}
                 }
+                // Power-of-2 integer strength reduction: Mul -> Shl, UDiv -> LShr, URem -> And.
+                if let Some(y) = kb
+                    && y > 1
+                    && y.is_power_of_two()
+                {
+                    let shift = y.trailing_zeros();
+                    if shift < bits {
+                        match op {
+                            Bin::Mul => {
+                                let ksh = self.k(ty, bits, u64::from(shift));
+                                self.insts[i as usize].op = Op::Bin(Bin::Shl, a, ksh);
+                                *changed = true;
+                                return None;
+                            }
+                            Bin::UDiv => {
+                                let ksh = self.k(ty, bits, u64::from(shift));
+                                self.insts[i as usize].op = Op::Bin(Bin::LShr, a, ksh);
+                                *changed = true;
+                                return None;
+                            }
+                            Bin::URem => {
+                                let km = self.k(ty, bits, y - 1);
+                                self.insts[i as usize].op = Op::Bin(Bin::And, a, km);
+                                *changed = true;
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Constant reassociation: (x op c1) op c2 -> x op (c1 op c2) for Add/And/Or/Xor.
+                if let Some(c2) = kb
+                    && matches!(op, Bin::Add | Bin::And | Bin::Or | Bin::Xor)
+                    && let V::Inst(ai) = a
+                    && let Op::Bin(op1, x, y1) = self.insts[ai as usize].op
+                    && op1 == op
+                {
+                    let (inner_x, c1) = if let Some((_, k1)) = self.int_k(y1) {
+                        (x, Some(k1))
+                    } else if let Some((_, k1)) = self.int_k(x) {
+                        (y1, Some(k1))
+                    } else {
+                        (x, None)
+                    };
+                    if let Some(c1) = c1 {
+                        let comb = match op {
+                            Bin::Add => c1.wrapping_add(c2) & all,
+                            Bin::And => c1 & c2,
+                            Bin::Or => c1 | c2,
+                            Bin::Xor => c1 ^ c2,
+                            _ => unreachable!(),
+                        };
+                        if matches!(op, Bin::And) && comb == 0 {
+                            return Some(self.k(ty, bits, 0));
+                        }
+                        if matches!(op, Bin::Or) && comb == all {
+                            return Some(self.k(ty, bits, all));
+                        }
+                        if (matches!(op, Bin::Add | Bin::Or | Bin::Xor) && comb == 0)
+                            || (matches!(op, Bin::And) && comb == all)
+                        {
+                            return Some(inner_x);
+                        }
+                        let kc = self.k(ty, bits, comb);
+                        self.insts[i as usize].op = Op::Bin(op, inner_x, kc);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                // Shift-pair simplification:
+                // LShr(Shl(x, k), k) -> And(x, mask(bits - k));
+                // Shl(LShr(x, k), k) -> And(x, !mask(k)).
+                if let Some(k2) = kb
+                    && k2 > 0
+                    && k2 < u64::from(bits)
+                    && matches!(op, Bin::LShr | Bin::Shl)
+                    && let V::Inst(ai) = a
+                    && let Op::Bin(op1, x, y1) = self.insts[ai as usize].op
+                    && let Some((_, k1)) = self.int_k(y1)
+                {
+                    if op == Bin::LShr && op1 == Bin::Shl && k1 == k2 {
+                        let km = self.k(ty, bits, mask(bits - k2 as u32));
+                        self.insts[i as usize].op = Op::Bin(Bin::And, x, km);
+                        *changed = true;
+                        return None;
+                    }
+                    if op == Bin::Shl && op1 == Bin::LShr && k1 == k2 {
+                        let km = self.k(ty, bits, all & !mask(k2 as u32));
+                        self.insts[i as usize].op = Op::Bin(Bin::And, x, km);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                // Half pack/unpack elimination:
+                // `And(Or(a, b), m)` drops whichever operand has no bits inside `m`;
+                // `LShr(Or(a, b), k)` drops whichever operand is masked strictly below bit `k`.
+                let disjoint_from = |m_this: &Self, v: V, need_mask: u64| -> bool {
+                    if let Some((_, kv)) = m_this.int_k(v) {
+                        return (kv & need_mask) == 0;
+                    }
+                    let V::Inst(vi) = v else { return false };
+                    match m_this.insts[vi as usize].op {
+                        Op::Bin(Bin::And, x, y) => {
+                            m_this.int_k(y).is_some_and(|(_, m2)| (m2 & need_mask) == 0)
+                                || m_this.int_k(x).is_some_and(|(_, m2)| (m2 & need_mask) == 0)
+                        }
+                        Op::Bin(Bin::Shl, _, sh) => m_this
+                            .int_k(sh)
+                            .is_some_and(|(_, s)| s < u64::from(bits) && (((all << s) & all) & need_mask) == 0),
+                        Op::Bin(Bin::LShr, _, sh) => m_this
+                            .int_k(sh)
+                            .is_some_and(|(_, s)| s < u64::from(bits) && ((all >> s) & need_mask) == 0),
+                        Op::Cast(Cast::ZExt, src) => m_this
+                            .int_bits(m_this.type_of(src))
+                            .is_some_and(|sb| (mask(sb) & need_mask) == 0),
+                        _ => false,
+                    }
+                };
+                if op == Bin::And
+                    && let Some(m) = kb
+                    && let V::Inst(ai) = a
+                    && let Op::Bin(Bin::Or, oa, ob) = self.insts[ai as usize].op
+                {
+                    if disjoint_from(self, oa, m) {
+                        self.insts[i as usize].op = Op::Bin(Bin::And, ob, b);
+                        *changed = true;
+                        return None;
+                    }
+                    if disjoint_from(self, ob, m) {
+                        self.insts[i as usize].op = Op::Bin(Bin::And, oa, b);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                if op == Bin::LShr
+                    && let Some(sh) = kb
+                    && sh > 0
+                    && sh < u64::from(bits)
+                    && let V::Inst(ai) = a
+                    && let Op::Bin(Bin::Or, oa, ob) = self.insts[ai as usize].op
+                {
+                    let upper_mask = all & !mask(sh as u32);
+                    if disjoint_from(self, oa, upper_mask) {
+                        self.insts[i as usize].op = Op::Bin(Bin::LShr, ob, b);
+                        *changed = true;
+                        return None;
+                    }
+                    if disjoint_from(self, ob, upper_mask) {
+                        self.insts[i as usize].op = Op::Bin(Bin::LShr, oa, b);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
@@ -864,10 +1038,17 @@ impl Module {
                 if p == pred::NE
                     && self.int_k(b).is_some_and(|k| k.1 == 0)
                     && let V::Inst(z) = a
-                    && let Op::Cast(Cast::ZExt, x) = self.insts[z as usize].op
-                    && self.type_of(x) == ty
                 {
-                    return Some(x);
+                    match self.insts[z as usize].op {
+                        Op::Cast(Cast::ZExt, x) if self.type_of(x) == ty => return Some(x),
+                        Op::Select(cond, t_v, f_v)
+                            if self.int_k(t_v).is_some_and(|k| k.1 != 0)
+                                && self.int_k(f_v).is_some_and(|k| k.1 == 0) =>
+                        {
+                            return Some(cond);
+                        }
+                        _ => {}
+                    }
                 }
                 None
             }
@@ -953,6 +1134,56 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        // Half pack/unpack: `Trunc(And(y, m), iN)` drops mask if low N bits are all 1;
+                        // `Trunc(Or(a, b), iN)` drops whichever operand has low N bits zero.
+                        if op == Cast::Trunc
+                            && let V::Inst(xi) = x
+                        {
+                            let lo_mask = mask(to);
+                            match self.insts[xi as usize].op {
+                                Op::Bin(Bin::And, ya, yb) => {
+                                    if self.int_k(yb).is_some_and(|(_, m)| (m & lo_mask) == lo_mask) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, ya);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                    if self.int_k(ya).is_some_and(|(_, m)| (m & lo_mask) == lo_mask) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, yb);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                }
+                                Op::Bin(Bin::Or, oa, ob) => {
+                                    let low_zero = |m_this: &Self, v: V| -> bool {
+                                        if let Some((_, kv)) = m_this.int_k(v) {
+                                            return (kv & lo_mask) == 0;
+                                        }
+                                        let V::Inst(vi) = v else { return false };
+                                        match m_this.insts[vi as usize].op {
+                                            Op::Bin(Bin::Shl, _, sh) => m_this
+                                                .int_k(sh)
+                                                .is_some_and(|(_, s)| s >= u64::from(to)),
+                                            Op::Bin(Bin::And, xa, xb) => {
+                                                m_this.int_k(xb).is_some_and(|(_, m)| (m & lo_mask) == 0)
+                                                    || m_this.int_k(xa).is_some_and(|(_, m)| (m & lo_mask) == 0)
+                                            }
+                                            _ => false,
+                                        }
+                                    };
+                                    if low_zero(self, oa) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, ob);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                    if low_zero(self, ob) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, oa);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                         None
                     }
@@ -1042,7 +1273,7 @@ impl Module {
                 Const::Int(x) => Some(x as u64 & 0xffff_ffff),
                 _ => None,
             };
-            let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].map(u64::from);
+            let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, SLOT_MEMORY].map(u64::from);
             Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
         };
         binding().unwrap_or(false)
@@ -1125,8 +1356,12 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
-        // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        // Domain-separated intra-block reads (prevents unrelated stores/outputs
+        // from evicting LDS, buffer, texture, or wave CSE entries).
+        let mut lds_reads: HashMap<Key, V> = HashMap::new();
+        let mut buf_reads: HashMap<Key, V> = HashMap::new();
+        let mut tex_reads: HashMap<Key, V> = HashMap::new();
+        let mut lane_ops: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1166,7 +1401,10 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
-            read.clear();
+            lds_reads.clear();
+            buf_reads.clear();
+            tex_reads.clear();
+            lane_ops.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -1243,20 +1481,88 @@ impl Module {
                     added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
+                // the whole block): domain-separated CSE.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = read.get(&key) {
+                    let bucket = match &self.insts[i as usize].op {
+                        Op::Load(_) => &mut lds_reads,
+                        Op::Call(f, _) => {
+                            let cname = self.funcs[*f as usize].name.as_str();
+                            let cname = cname.strip_prefix("dx.op.").unwrap_or(cname);
+                            if class == Effect::Lanes
+                                || cname.starts_with("sample.")
+                                || cname.starts_with("sampleBias")
+                                || cname.starts_with("sampleCmp.")
+                                || cname.starts_with("calculateLOD")
+                            {
+                                &mut lane_ops
+                            } else if cname.starts_with("rawBufferLoad") || cname.starts_with("bufferLoad") {
+                                &mut buf_reads
+                            } else {
+                                &mut tex_reads
+                            }
+                        }
+                        _ => &mut lane_ops,
+                    };
+                    if let Some(&first) = bucket.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    read.insert(key, V::Inst(i));
+                    bucket.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
-                    read.clear();
+                    match &self.insts[i as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            lds_reads.clear();
+                        }
+                        Op::Call(f, args) => {
+                            let cname = self.funcs[*f as usize].name.as_str();
+                            let cname = cname.strip_prefix("dx.op.").unwrap_or(cname);
+                            if cname.starts_with("storeOutput")
+                                || cname.starts_with("emitIndices")
+                                || cname.starts_with("storePrimitiveOutput")
+                            {
+                                // Shader outputs do not alias LDS, buffers, textures, or lanes.
+                            } else if cname.starts_with("discard") {
+                                lane_ops.clear();
+                            } else if cname.starts_with("bufferStore")
+                                || cname.starts_with("rawBufferStore")
+                                || cname.starts_with("atomicBinOp")
+                                || cname.starts_with("atomicCompareExchange")
+                            {
+                                buf_reads.clear();
+                                if cname.starts_with("atomic") {
+                                    tex_reads.clear();
+                                }
+                            } else if cname.starts_with("textureStore") {
+                                tex_reads.clear();
+                            } else if cname == "barrier" {
+                                // DXIL barrier mode bits: 2=UAV_FENCE_GLOBAL, 4=UAV_FENCE_THREAD_GROUP, 8=TGSM_FENCE.
+                                let mode = args.get(1).and_then(|&v| self.int_k(v)).map(|(_, m)| m).unwrap_or(u64::MAX);
+                                if mode & 8 != 0 {
+                                    lds_reads.clear();
+                                }
+                                if mode & (2 | 4) != 0 {
+                                    buf_reads.clear();
+                                    tex_reads.clear();
+                                }
+                            } else {
+                                lds_reads.clear();
+                                buf_reads.clear();
+                                tex_reads.clear();
+                                lane_ops.clear();
+                            }
+                        }
+                        _ => {
+                            lds_reads.clear();
+                            buf_reads.clear();
+                            tex_reads.clear();
+                            lane_ops.clear();
+                        }
+                    }
                 }
                 kept.push(i);
             }

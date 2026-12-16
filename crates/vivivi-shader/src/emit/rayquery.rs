@@ -412,22 +412,36 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
-        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
-        values.extend(fields.iter().map(|&v| (v, zero)));
+        // Gate all committed getters behind `hit` so miss rays skip TLAS instance
+        // memory reads (`CommittedInstanceID`/`InstanceContributionToHitGroupIndex`).
+        let hit_gate = self.begin_guarded(Some(hit));
+        let hd = self.cur;
+        let t = self.s.op(hd, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let front = self.s.op(hd, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let bary = needs_bary.then(|| self.query_barycentrics(hd, rq, true));
+        let fields = self.query_fields(hd, rq, true);
+        // (for the samples: the geometry index itself)
+        let geometry = self.s.op(hd, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let mut hit_values = vec![(t, no_t), (front, fls), (geometry, zero)];
+        hit_values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+        hit_values.extend(fields.iter().map(|&v| (v, zero)));
+        let hit_out = self.end_guarded(hit_gate, &hit_values);
+        let mut values = Vec::with_capacity(1 + hit_out.len());
+        values.push((hit, fls));
+        values.push((hit_out[0], no_t));
+        values.push((hit_out[1], fls));
+        values.push((hit_out[2], zero));
+        for (idx, &v) in hit_out[3..].iter().enumerate() {
+            let def = if idx < 2 * usize::from(needs_bary) { no_t } else { zero };
+            values.push((v, def));
+        }
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].to_vec();
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
@@ -583,10 +597,13 @@ fn emit_ray_valid(
     } else {
         (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
     };
-    for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
-        valid = s.m.bin(c, Bin::And, valid, ordered);
-    }
+    // Pair `fcmp ord(a, b)` checks (true iff neither is NaN): 3 compares + 3 ANDs vs 6+6.
+    let o01 = s.m.cmp(c, pred::ORD, origin[0], origin[1]);
+    let o2d0 = s.m.cmp(c, pred::ORD, origin[2], direction[0]);
+    let d12 = s.m.cmp(c, pred::ORD, direction[1], direction[2]);
+    let p0 = s.m.bin(c, Bin::And, o01, o2d0);
+    let p1 = s.m.bin(c, Bin::And, p0, d12);
+    valid = s.m.bin(c, Bin::And, valid, p1);
     (valid, clamped_tmin)
 }
 

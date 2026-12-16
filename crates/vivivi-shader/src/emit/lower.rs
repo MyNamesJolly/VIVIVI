@@ -5642,18 +5642,21 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let mc = self.cur;
+        // Fault-slot modulo (`URem(page, 4095)` ~18-22 VALU ops on RDNA 2) only
+        // runs on the cold missing-page branch, never on resident-page accesses.
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(mc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(mc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(mc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            mc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -8797,13 +8800,25 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
+        // (out-of-bounds console accesses read 0 and drop writes). Because LDS
+        // is <= 64 KiB, `(a + 4*k) >> 2 == (a >> 2) + k` with no 32-bit wrap,
+        // letting amdxc64 coalesce `ds_read/write_b64/b96/b128` into vector LDS ops.
+        let base_dword = {
+            let c = self.cur;
+            let two = self.s.m.i32(2);
+            self.s.m.bin(c, Bin::LShr, a, two)
+        };
         let dword = |l: &mut Self, bytes: u32| -> V {
             let c = l.cur;
-            let o = l.s.m.i32(bytes);
-            let at = l.s.m.bin(c, Bin::Add, a, o);
-            let two = l.s.m.i32(2);
-            let mut index = l.s.m.bin(c, Bin::LShr, at, two);
+            let mut index = if bytes.is_multiple_of(4) {
+                let dwords = l.s.m.i32(bytes >> 2);
+                l.s.m.bin(c, Bin::Add, base_dword, dwords)
+            } else {
+                let o = l.s.m.i32(bytes);
+                let at = l.s.m.bin(c, Bin::Add, a, o);
+                let two = l.s.m.i32(2);
+                l.s.m.bin(c, Bin::LShr, at, two)
+            };
             if let Some(g) = idle {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
@@ -9535,16 +9550,18 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
+            let mut raw = Vec::with_capacity(count as usize);
+            let mut start = 0u32;
+            while start < count {
+                let n = (count - start).min(4);
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k);
+                let off = self.s.m.i32(4 * start);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     b,
@@ -9554,9 +9571,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for lane in 0..n {
+                    let x = self.s.m.extract(b, r, lane);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
+                start += n;
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -9581,14 +9601,16 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let c = self.cur;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
+            let mut start = 0u32;
+            while start < count {
+                let n = (count - start).min(4);
+                let off = self.s.m.i32(4 * start);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     c,
@@ -9598,9 +9620,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for lane in 0..n {
+                    let x = self.s.m.extract(c, r, lane);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (start + lane) as u8), x, None);
+                }
+                start += n;
             }
             return Ok(());
         }
@@ -12302,26 +12327,50 @@ impl<'a> Lower<'a> {
                     // of 32.
                     lane = m31(self, lane);
                 }
-                let below = if name == "v_mbcnt_lo_u32_b32" {
-                    lane
+                let all_ones = matches!(
+                    &inst.fields,
+                    Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193)))
+                );
+                if all_ones {
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let n = if !self.x.native.wave64 {
+                            lane
+                        } else {
+                            let k32 = k(self, 32);
+                            self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[lane, k32])
+                        };
+                        self.s.m.bin(c, Bin::Add, n, b)
+                    } else if !self.x.native.wave64 {
+                        b
+                    } else {
+                        let (k32, z) = (k(self, 32), k(self, 0));
+                        let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                        let n = self.s.m.select(c, low, z, t);
+                        self.s.m.bin(c, Bin::Add, n, b)
+                    }
                 } else {
-                    let (k32, z) = (k(self, 32), k(self, 0));
-                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
-                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
-                    self.s.m.select(c, low, z, t)
-                };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
-                self.s.m.bin(c, Bin::Add, n, b)
+                    let below = if name == "v_mbcnt_lo_u32_b32" {
+                        lane
+                    } else {
+                        let (k32, z) = (k(self, 32), k(self, 0));
+                        let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                        self.s.m.select(c, low, z, t)
+                    };
+                    // (1 << below) - 1, all ones from 32 on.
+                    let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
+                    let sh = m31(self, below);
+                    let m = self.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                    let m = self.s.m.select(c, full, ones, m);
+                    let x = self.s.m.bin(c, Bin::And, a, m);
+                    let n = self
+                        .s
+                        .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                    self.s.m.bin(c, Bin::Add, n, b)
+                }
             }
             _ => return super::sem::integer(self, inst, name),
         })
@@ -15892,11 +15941,18 @@ mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // In a wave32 program no console lane is past 31, so the constant-mask
+        // fast path folds it directly to `x` (0 `and`s, 0 `waveGetLaneIndex`).
+        let hi_w32 = emit_lane_number_ps(false, false, true);
+        let hi_w64 = emit_lane_number_ps(true, false, true);
+        assert!(
+            !dxil_names(&hi_w32).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave32 v_mbcnt_hi(-1, x) should fold to x without reading lane"
+        );
+        assert!(
+            dxil_names(&hi_w64).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave64 v_mbcnt_hi(-1, x) should read lane"
+        );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
