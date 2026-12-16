@@ -13917,6 +13917,7 @@ impl Host {
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            crate::cardzones::light_resolve_on_present(list);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {

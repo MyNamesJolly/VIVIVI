@@ -87,7 +87,8 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -210,17 +211,103 @@ struct Marks {
 // SAFETY: the pointer is into a mapped buffer the struct owns.
 unsafe impl Send for Marks {}
 
+/// Shared ring query heap for `light()` mode (`VIVIVI_SLOW_FRAMES` without `VIVIVI_CARD_TIMES`
+/// or Tracy): replaces ~190 per-list `ID3D12QueryHeap`s and ~190 per-list `ResolveQueryData`
+/// GPU flushes per frame with a single ring heap resolved once per frame on `present()`'s copy list.
+const LIGHT_CAP: u32 = 8192;
+
+struct LightPool {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    at: *const u64,
+    cursor: AtomicU32,
+}
+
+// SAFETY: `heap` and `back` are thread-safe D3D12 objects; `at` points to a persistently mapped
+// readback buffer read only after `present()`'s single ResolveQueryData flight has landed.
+unsafe impl Send for LightPool {}
+unsafe impl Sync for LightPool {}
+
+fn light_pool() -> Option<&'static LightPool> {
+    static POOL: OnceLock<Option<LightPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let device = &crate::host::host()?.device;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        let mut back: Option<ID3D12Resource> = None;
+        let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(LIGHT_CAP) * 8,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut at = std::ptr::null_mut();
+        // SAFETY: plain object creation; a read-back buffer stays mapped for the process lifetime.
+        unsafe {
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: LIGHT_CAP, NodeMask: 0 },
+                    &mut heap,
+                )
+                .ok()?;
+            device
+                .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .ok()?;
+            back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        }
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+        Some(LightPool { heap: heap?, back: back?, at: at.cast(), cursor: AtomicU32::new(0) })
+    })
+    .as_ref()
+}
+
+struct LightEntry {
+    queue: usize,
+    slot: u32,
+    sent: Sending,
+}
+
+/// Landed `light()` lists whose GPU flights finished and are ready for `present()` to resolve.
+static LIGHT_PENDING: Mutex<Vec<LightEntry>> = Mutex::new(Vec::new());
+/// Batches already resolved on a `present()` copy list, awaiting that list's landing.
+static LIGHT_RESOLVING: Mutex<VecDeque<Vec<LightEntry>>> = Mutex::new(VecDeque::new());
+
 /// A host list's marks.
-#[derive(Default)]
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// Shared `LightPool` pair index (`u32::MAX` = none) when `light()` is active.
+    light_slot: AtomicU32,
+    light_closed: AtomicBool,
     marks: Mutex<Marks>,
+}
+
+impl Default for OnList {
+    fn default() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            light_slot: AtomicU32::new(u32::MAX),
+            light_closed: AtomicBool::new(false),
+            marks: Mutex::new(Marks::default()),
+        }
+    }
 }
 
 impl OnList {
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_closed(&self) -> bool {
+        if light() {
+            self.light_closed.load(Ordering::Relaxed)
+        } else {
+            self.marks().closed != 0
+        }
     }
 
     /// For a list taken into use again.
@@ -229,6 +316,11 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        if light() {
+            self.light_slot.store(u32::MAX, Ordering::Relaxed);
+            self.light_closed.store(false, Ordering::Relaxed);
+            return;
+        }
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -311,6 +403,19 @@ fn marked(
     name: Cow<'static, str>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
+    if light() {
+        if zones.light_slot.load(Ordering::Relaxed) != u32::MAX {
+            return;
+        }
+        let Some(pool) = light_pool() else {
+            return;
+        };
+        let slot = pool.cursor.fetch_add(2, Ordering::Relaxed) & (LIGHT_CAP - 1);
+        zones.light_slot.store(slot, Ordering::Relaxed);
+        // SAFETY: open list and shared process-lifetime timestamp query heap.
+        unsafe { list.EndQuery(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot) };
+        return;
+    }
     let mut m = zones.marks();
     if m.marks.is_empty() {
         m.on = times() || vivivi_tracy::connected() || crate::slowframes::on();
@@ -345,6 +450,17 @@ pub(crate) fn close(list: &HostList) {
 
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+    if light() {
+        let slot = zones.light_slot.load(Ordering::Relaxed);
+        if slot != u32::MAX && !zones.light_closed.swap(true, Ordering::Relaxed)
+            && let Some(pool) = light_pool()
+        {
+            // SAFETY: open list and shared process-lifetime timestamp query heap.
+            // ResolveQueryData is deferred and batched once per frame on present().
+            unsafe { list.EndQuery(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot + 1) };
+        }
+        return;
+    }
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -399,6 +515,8 @@ pub(crate) struct Layer {
     /// Sent ahead: how it was sent, a submission of its own. Among the
     /// submission's lists, it is sent as they are.
     sent: Sending,
+    /// True on the `present()` copy list that issued the batched `light()` ResolveQueryData.
+    resolves_light: bool,
 }
 
 thread_local! {
@@ -425,20 +543,102 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     let mut layer = match spare {
         Some(layer) => layer,
         None => {
-            // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
-                return;
-            };
             let zones = OnList::default();
-            zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            if !light() {
+                // One mark, the close's, and a measured read-back's.
+                let Some(stamps) = stamps(3) else {
+                    return;
+                };
+                zones.marks().stamps = Some(stamps);
+            }
+            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default(), resolves_light: false }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.at, layer.resolves_light) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None, false);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// Batches all `light()` timestamps whose GPU flights have already landed into 1 (or 2 if wrapped)
+/// `ResolveQueryData` call on `present()`'s copy list, eliminating ~190 per-list resolves/frame.
+pub(crate) fn light_resolve_on_present(list: &ID3D12GraphicsCommandList) {
+    if !light() {
+        return;
+    }
+    let Some(pool) = light_pool() else {
+        return;
+    };
+    let batch = std::mem::take(&mut *LIGHT_PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    if batch.is_empty() {
+        return;
+    }
+    let mut min_s = u32::MAX;
+    let mut max_s = 0u32;
+    for e in &batch {
+        min_s = min_s.min(e.slot);
+        max_s = max_s.max(e.slot);
+    }
+    // SAFETY: open graphics list, process-lifetime heap & readback buffer, every slot in `batch`
+    // already finished its EndQuery pair on a landed flight.
+    unsafe {
+        if max_s - min_s < LIGHT_CAP / 2 {
+            let count = (max_s - min_s + 2).min(LIGHT_CAP - min_s);
+            list.ResolveQueryData(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, min_s, count, &pool.back, u64::from(min_s) * 8);
+        } else {
+            let (mut hi_min, mut lo_max) = (LIGHT_CAP, 0u32);
+            let mut has_lo = false;
+            for e in &batch {
+                if e.slot >= LIGHT_CAP / 2 {
+                    hi_min = hi_min.min(e.slot);
+                } else {
+                    lo_max = lo_max.max(e.slot);
+                    has_lo = true;
+                }
+            }
+            if hi_min < LIGHT_CAP {
+                let count = LIGHT_CAP - hi_min;
+                list.ResolveQueryData(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, hi_min, count, &pool.back, u64::from(hi_min) * 8);
+            }
+            if has_lo {
+                let count = (lo_max + 2).min(LIGHT_CAP);
+                list.ResolveQueryData(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &pool.back, 0);
+            }
+        }
+    }
+    LIGHT_RESOLVING.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch);
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.zones.is_closed()) {
+            layer.resolves_light = true;
+        }
+    });
+}
+
+fn drain_light_resolved() {
+    let Some(batch) = LIGHT_RESOLVING.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+        return;
+    };
+    let Some(pool) = light_pool() else {
+        return;
+    };
+    for e in batch {
+        // SAFETY: `present()`'s ResolveQueryData flight has landed; `e.slot + 1 < LIGHT_CAP`.
+        let (t0, t1) = unsafe { (*pool.at.add(e.slot as usize), *pool.at.add(e.slot as usize + 1)) };
+        crate::slowframes::card_ran(e.queue, t0, t1, e.sent.qpc, e.sent.submission, e.sent.frame);
+    }
+}
+
+fn light_queue_landed(queue: usize, zones: &OnList, sent: Sending) {
+    let slot = zones.light_slot.swap(u32::MAX, Ordering::Relaxed);
+    let closed = zones.light_closed.swap(false, Ordering::Relaxed);
+    if slot == u32::MAX || !closed {
+        crate::slowframes::card_unread();
+        return;
+    }
+    LIGHT_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(LightEntry { queue, slot, sent });
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
@@ -449,7 +649,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     }
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
-        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.zones.is_closed()) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
@@ -595,11 +795,23 @@ pub(crate) fn waited_landed(runs: &[&HostList]) {
     let sent = SENT.get();
     LAYERS.with(|layers| {
         for layer in layers.borrow().iter() {
-            slow_landed(layer.queue, &layer.zones.marks(), if layer.ahead { layer.sent } else { sent });
+            let s = if layer.ahead { layer.sent } else { sent };
+            if light() {
+                light_queue_landed(layer.queue, &layer.zones, s);
+                if layer.resolves_light {
+                    drain_light_resolved();
+                }
+            } else {
+                slow_landed(layer.queue, &layer.zones.marks(), s);
+            }
         }
     });
     for run in runs {
-        slow_landed(crate::queues::GRAPHICS, &run.zones.marks(), sent);
+        if light() {
+            light_queue_landed(crate::queues::GRAPHICS, &run.zones, sent);
+        } else {
+            slow_landed(crate::queues::GRAPHICS, &run.zones.marks(), sent);
+        }
     }
 }
 
@@ -640,6 +852,9 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
         landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        if layer.resolves_light {
+            drain_light_resolved();
+        }
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -690,6 +905,10 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
+    if light() {
+        light_queue_landed(queue, zones, sent);
+        return;
+    }
     let m = zones.marks();
     if crate::slowframes::on() {
         slow_landed(queue, &m, sent);

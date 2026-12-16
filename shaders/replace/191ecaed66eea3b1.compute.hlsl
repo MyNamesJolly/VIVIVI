@@ -229,14 +229,14 @@ float fract_(float a) { float r = frac(a); return r >= 1.0f ? asfloat(0x3f7fffff
 // v_sin_f32 / v_cos_f32 of an angle in turns.
 float sin_turns(float x)
 {
-    precise float part = (x == 0.0f) ? x : x - round(x);
-    precise float r = sin(part * 6.28318548f);
+    float part = (x == 0.0f) ? x : x - round(x);
+    float r = sin(part * 6.28318548f);
     return abs(part) == 0.5f ? 0.0f : r;
 }
 float cos_turns(float x)
 {
-    precise float part = (x == 0.0f) ? x : x - round(x);
-    precise float r = cos(part * 6.28318548f);
+    float part = (x == 0.0f) ? x : x - round(x);
+    float r = cos(part * 6.28318548f);
     return abs(part) == 0.25f ? 0.0f : r;
 }
 uint bfe_u32(uint a, uint off, uint w)

@@ -1603,6 +1603,21 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+/// [`staged_record`] decoded directly from 32 bytes already read as `[u64; 4]`
+/// (avoids a second unaligned read in `draw::State::stand` on every descriptor entry).
+#[inline(always)]
+pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
+    let tag = raw[0] as u32;
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    let a = (raw[1] >> 32) as u32;
+    let b = raw[2] as u32;
+    let c = (raw[2] >> 32) as u32;
+    let d = raw[3] as u32;
+    let e = (raw[3] >> 32) as u32;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.

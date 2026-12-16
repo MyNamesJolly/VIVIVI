@@ -6329,9 +6329,9 @@ impl State {
                 }
                 anew += 1;
                 anew_read += u64::from(counted && reads.has(k));
-                // The record's view words, read once for both looks below
-                // (`bytes_word` and `list_entry` each read them before).
-                let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
+                // Decode the staged record directly from the 32 bytes already read above
+                // (avoids a second unaligned 32-byte read across ~150k descriptor entries/frame).
+                let staged = record.and_then(crate::descriptor::staged_record_from_raw);
                 let entry = match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);

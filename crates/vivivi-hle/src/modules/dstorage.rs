@@ -681,11 +681,13 @@ fn work(scheduler: &'static Scheduler) {
     }
     scratch_start();
     let mut flushed_stamps: Vec<Stamp> = Vec::new();
+    let mut dropped_statuses: Vec<Status> = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
-            if !flushed_stamps.is_empty() {
+            if !flushed_stamps.is_empty() || !dropped_statuses.is_empty() {
                 drop(lanes);
+                dropped_statuses.clear();
                 for stamp in flushed_stamps.drain(..) {
                     stats::status_written(stamp);
                 }
@@ -698,6 +700,9 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        if !dropped_statuses.is_empty() {
+            dropped_statuses.clear();
+        }
         if !flushed_stamps.is_empty() {
             for stamp in flushed_stamps.drain(..) {
                 stats::status_written(stamp);
@@ -721,23 +726,29 @@ fn work(scheduler: &'static Scheduler) {
             vivivi_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let (job_lane, job_seq, job_staging) = (job.lane, job.seq, job.staging);
+        drop(job);
         let asked = stats::lock_asked();
         lanes = scheduler.lock();
         stats::lock_got(asked);
-        let _ = lanes.finish(&job, result.map(drop), &mut flushed_stamps);
+        let _ = lanes.finish_parts(job_lane, job_seq, job_staging, result.map(drop), &mut flushed_stamps, &mut dropped_statuses);
         let wake_work = std::mem::take(&mut lanes.starved);
         let wake_finished = lanes.finished_waiters > 0;
         if wake_work || wake_finished {
-            // Drop lock before notifying condvars (and recording status stats)
+            // Drop lock before notifying condvars (and dropping statuses / recording stats)
             // to prevent lock-convoy / thundering-herd stalls.
             drop(lanes);
+            dropped_statuses.clear();
             if !flushed_stamps.is_empty() {
                 for stamp in flushed_stamps.drain(..) {
                     stats::status_written(stamp);
                 }
             }
             if wake_work {
-                scheduler.work.notify_all();
+                // One freed staging slot can unblock at most a couple of waiting workers;
+                // waking all 12 creates a thundering-herd convoy on scheduler.lock().
+                scheduler.work.notify_one();
+                scheduler.work.notify_one();
             }
             if wake_finished {
                 scheduler.finished.notify_all();
@@ -791,17 +802,31 @@ impl Lanes {
         })
     }
 
+    #[cfg(test)]
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>, flushed: &mut Vec<Stamp>) -> Option<(usize, usize)> {
-        self.staged -= job.staging;
+        let mut dropped = Vec::new();
+        self.finish_parts(job.lane, job.seq, job.staging, result, flushed, &mut dropped)
+    }
+
+    fn finish_parts(
+        &mut self,
+        job_lane: u64,
+        job_seq: u64,
+        job_staging: u64,
+        result: Result<(), HRESULT>,
+        flushed: &mut Vec<Stamp>,
+        dropped: &mut Vec<Status>,
+    ) -> Option<(usize, usize)> {
+        self.staged -= job_staging;
         let mut removed = None;
-        if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) {
+        if let Some(lane) = self.lanes.get_mut(&job_lane) {
+            if let Some(dest) = lane.running.remove(&job_seq) {
                 removed = dest;
             }
             if let Err(hr) = result {
-                lane.failures.insert(job.seq, hr);
+                lane.failures.insert(job_seq, hr);
             }
-            lane.flush(flushed);
+            lane.flush(flushed, dropped);
         }
         removed
     }
@@ -839,7 +864,8 @@ impl Lanes {
                 }
             }
         }
-        lane.flush(flushed);
+        let mut dropped = Vec::new();
+        lane.flush(flushed, &mut dropped);
         self.lanes.values().map(|l| l.reads.len()).sum()
     }
 }
@@ -865,7 +891,7 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self, flushed: &mut Vec<Stamp>) {
+    fn flush(&mut self, flushed: &mut Vec<Stamp>, dropped: &mut Vec<Status>) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
@@ -882,6 +908,7 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             flushed.push(status.submitted);
+            dropped.push(status);
         }
     }
 }
