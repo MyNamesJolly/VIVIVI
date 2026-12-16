@@ -1110,26 +1110,23 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 recorded(list, stats::SITE_TITLE);
             }
         } else {
-            let remaining: Vec<Texture> = read
-                .textures
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| {
-                    if i < 64 {
-                        (absorbed_mask & (1u64 << i)) == 0
-                    } else {
-                        !absorbed_extra.contains(&i)
-                    }
-                })
-                .map(|(_, t)| *t)
-                .collect();
-            if !(read.kept.is_empty() && remaining.is_empty()) {
+            let mut idx = 0usize;
+            read.textures.retain(|_| {
+                let keep = if idx < 64 {
+                    (absorbed_mask & (1u64 << idx)) == 0
+                } else {
+                    !absorbed_extra.contains(&idx)
+                };
+                idx += 1;
+                keep
+            });
+            if !(read.kept.is_empty() && read.textures.is_empty()) {
                 if !read.kept.is_empty() {
                     list.noted_barrier();
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
-                record(&list.list7, &read.kept, &remaining);
+                record(&list.list7, &read.kept, &read.textures);
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
             }

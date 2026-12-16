@@ -1240,20 +1240,47 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut stack_buf = [std::mem::MaybeUninit::<Barrier>::uninit(); 16];
+        let mut stack_len = 0usize;
+        let mut heap_buf: Vec<Barrier> = Vec::new();
+        let mut push_barrier = |item: Barrier| {
+            if heap_buf.is_empty() && stack_len < stack_buf.len() {
+                stack_buf[stack_len].write(item);
+                stack_len += 1;
+            } else {
+                if heap_buf.is_empty() {
+                    heap_buf.reserve(stack_len + 8);
+                    for s in &stack_buf[..stack_len] {
+                        // SAFETY: `stack_buf[..stack_len]` is initialized.
+                        heap_buf.push(unsafe { s.assume_init() });
+                    }
+                }
+                heap_buf.push(item);
+            }
+        };
+        let mut has_buffer = false;
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                push_barrier(hb);
+            }
+            if !has_buffer && b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some() {
+                has_buffer = true;
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        if has_buffer {
+            push_barrier(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        if !host.is_empty() {
+        let host_slice: &[Barrier] = if !heap_buf.is_empty() {
+            &heap_buf
+        } else {
+            // SAFETY: `stack_buf[..stack_len]` is initialized.
+            unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<Barrier>(), stack_len) }
+        };
+        if !host_slice.is_empty() {
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -1263,8 +1290,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // released through this slice.
             let host = unsafe {
                 std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
+                    host_slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                    host_slice.len(),
                 )
             };
             // SAFETY: an open list and live resources.

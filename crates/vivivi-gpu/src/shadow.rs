@@ -1841,6 +1841,13 @@ impl Shadow {
     /// ([`Shadow::used_again`]) and, for a buffer object's copy, the list's
     /// use of it while a write lock on it is open (a lock may open between
     /// two uses).
+    /// Whether `used_by` needs to be called on standing draws (only true for
+    /// window shadows or buffer-object copies with open write locks).
+    #[inline]
+    pub(crate) fn needs_used_by(&self) -> bool {
+        self.window || self.uploaded.is_some()
+    }
+
     pub(crate) fn used_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         self.used_again();
         if let Some(object) = &self.uploaded

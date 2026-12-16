@@ -403,6 +403,9 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// Precomputed `!every_slot && slot_bits.iter().all(|&w| w == 0)` so
+    /// `stage_lists` skips scanning `slot_bits` on every table bind.
+    pub(crate) none_slot_views: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -457,6 +460,19 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let slot_bits = {
+                    let mut bits = Vec::new();
+                    for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != vivivi_shader::emit::EVERY_ENTRY) {
+                        let at = v.1 as usize / 64;
+                        if bits.len() <= at {
+                            bits.resize(at + 1, 0u64);
+                        }
+                        bits[at] |= 1 << (v.1 % 64);
+                    }
+                    bits
+                };
+                let every_slot = host.slot_views.contains(&(slot, vivivi_shader::emit::EVERY_ENTRY));
+                let none_slot_views = !every_slot && slot_bits.iter().all(|&w| w == 0);
                 TablePlan {
                     slot,
                     used,
@@ -465,18 +481,9 @@ impl Plan {
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != vivivi_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
-                    every_slot: host.slot_views.contains(&(slot, vivivi_shader::emit::EVERY_ENTRY)),
+                    slot_bits,
+                    every_slot,
+                    none_slot_views,
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads

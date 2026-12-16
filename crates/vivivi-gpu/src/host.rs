@@ -2214,13 +2214,44 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 64;
 
+/// Single-owner interior-mutability cell for `HostList` recording fields
+/// (`scratch`, `named`, `entries`): exclusively mutated by the single recording
+/// thread while the list is open, read by the single submitting thread after
+/// `Close()`, and cleared by the single landing/reset thread after GPU
+/// completion — eliminating ~60k–150k uncontended SRWLock pairs/frame.
+#[derive(Default)]
+struct ListCell<T>(std::cell::UnsafeCell<T>);
+// SAFETY: `HostList` enforces single-owner phase handoff across threads
+// (record -> Close -> submit -> GPU completion -> recycle/reset).
+unsafe impl<T: Send> Sync for ListCell<T> {}
+
+impl<T> ListCell<T> {
+    #[inline]
+    unsafe fn as_ref(&self) -> &T {
+        // SAFETY: caller upholds single-owner phase handoff.
+        unsafe { &*self.0.get() }
+    }
+    #[inline]
+    unsafe fn as_mut(&self) -> &mut T {
+        // SAFETY: caller upholds single-owner phase handoff and no aliasing borrows.
+        unsafe { &mut *self.0.get() }
+    }
+    #[inline]
+    fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
+    /// (`crate::barriers`) and `DispatchMesh`: cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// The same list as `ID3D12CommandList` for `ExecuteCommandLists`: cast once
+    /// when the list is made instead of 250+ COM `QueryInterface` calls/frame.
+    cmd_list: ID3D12CommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -2230,7 +2261,7 @@ pub(crate) struct HostList {
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
-    scratch: Mutex<Scratch>,
+    scratch: ListCell<Scratch>,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated`]). The list moves none of them itself
@@ -2238,12 +2269,12 @@ pub(crate) struct HostList {
     /// between the host queues ([`Touch`]). Holding the copies keeps every
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
-    named: Mutex<FastMap<usize, Named>>,
+    named: ListCell<FastMap<usize, Named>>,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    entries: ListCell<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -4443,7 +4474,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
-            for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: submitted list is closed; single submit thread reads `named`.
+            for (&key, n) in unsafe { list.named.as_ref() }.iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
             {
@@ -6633,14 +6665,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let cmd_list = list.cast::<ID3D12CommandList>()?;
             Ok(HostList {
                 list,
                 list7,
+                cmd_list,
                 deferred: Mutex::default(),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
-                scratch: Mutex::default(),
-                named: Mutex::default(),
-                entries: Mutex::default(),
+                scratch: ListCell::default(),
+                named: ListCell::default(),
+                entries: ListCell::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -10252,7 +10286,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(Some(list.cmd_list.clone()));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11155,8 +11189,11 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // SAFETY: reset/clear runs with exclusive ownership of the list.
+        unsafe {
+            self.named.as_mut().clear();
+            self.entries.as_mut().clear();
+        }
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -11174,7 +11211,8 @@ impl HostList {
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
-            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: reset/clear runs with exclusive ownership of the list.
+            let scratch = unsafe { self.scratch.as_mut() };
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
@@ -11195,23 +11233,37 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        *self.has_away.get_mut() = false;
+        self.named.get_mut().clear();
+        self.entries.get_mut().clear();
+        if *self.has_away.get_mut() {
+            self.away.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            *self.has_away.get_mut() = false;
+        }
         *self.has_barrier.get_mut() = false;
         *self.dirty.get_mut() = false;
-        self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        let twins = self.twins.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !twins.is_empty() {
+            twins.clear();
+        }
         *self.pass_state.get_mut() = false;
-        self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        let pipelines = self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !pipelines.is_empty() {
+            pipelines.clear();
+        }
+        let card_reads = self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !card_reads.is_empty() {
+            card_reads.clear();
+        }
         *self.repeat.get_mut() = 0;
         *self.hudless.get_mut() = 0;
         if let Some(c) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
             (c.1, c.2) = (0, false);
         }
-        self.notes.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        let scratch = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
+        let notes = self.notes.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !notes.is_empty() {
+            notes.clear();
+        }
+        let scratch = self.scratch.get_mut();
         (scratch.current, scratch.used) = (0, 0);
         give_chunks(std::mem::take(&mut scratch.chunks));
     }
@@ -11249,7 +11301,8 @@ impl HostList {
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: single recording thread owns `named` while list is open.
+            let named = unsafe { self.named.as_mut() };
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
@@ -11295,7 +11348,8 @@ impl HostList {
     /// for the diagnostics that read a texture inside the list.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
-        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: single recording thread owns `named` while list is open.
+        let named = unsafe { self.named.as_ref() };
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
     }
 
@@ -11314,18 +11368,20 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
-        {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: single recording thread owns `named` and `entries` while list is open.
+        unsafe {
+            let named = self.named.as_mut();
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            self.entries.as_mut().push((copy.clone(), sub, layout));
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
 
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: list is closed; single submitting thread reads `entries`.
+        for (copy, sub, layout) in unsafe { self.entries.as_ref() }.iter() {
             copy.stated(*sub, *layout);
         }
     }
@@ -11340,7 +11396,8 @@ impl HostList {
             return None;
         }
         let mut layout = copy.layouts().first()?.1;
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: single recording thread owns `entries` while list is open.
+        for (held, _sub, stated) in unsafe { self.entries.as_ref() }.iter() {
             if std::sync::Arc::ptr_eq(held, copy) {
                 layout = *stated;
             }
@@ -11434,7 +11491,8 @@ impl HostList {
         }
         self.holds_twin(twin);
         if !colour {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: single recording thread owns `named` while list is open.
+            let named = unsafe { self.named.as_mut() };
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
@@ -11497,9 +11555,9 @@ impl HostList {
                 return false;
             }
             self.holds_twin(twin);
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: single recording thread owns `named` while list is open.
+            let named = unsafe { self.named.as_mut() };
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
-            drop(named);
             crate::cardzones::own(self, "layer: depth textures and their twins");
         }
         crate::query::outside(self, || {
@@ -11703,7 +11761,8 @@ impl HostList {
                 return false;
             }
         }
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        // SAFETY: list is closed; single submitting thread reads `named`.
+        unsafe { self.named.as_ref() }.is_empty()
     }
 
     /// Whether nothing recorded since the list was opened does any work
@@ -11715,7 +11774,8 @@ impl HostList {
     fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
-            && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            // SAFETY: list is closed; single submitting thread reads `named`.
+            && unsafe { self.named.as_ref() }.is_empty()
     }
 
     /// Notes a pipeline the list binds.
@@ -11871,7 +11931,8 @@ impl HostList {
     /// The scratch chunk of this list in a GPU upload heap that holds
     /// `[dst, dst + len)`, and the offset there ([`fill_late`]).
     fn fill_chunk(&self, dst: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
-        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: list is closed; single submitting thread reads `scratch`.
+        let s = unsafe { self.scratch.as_ref() };
         s.chunks
             .iter()
             .find(|(c, size)| c.card && c.data <= dst && dst + len <= c.data + *size as usize)
@@ -12120,7 +12181,6 @@ impl HostList {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
         let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let align = align.max(16);
         let len = len.max(1).next_multiple_of(align);
         if len > SCRATCH_CHUNK {
@@ -12132,6 +12192,8 @@ impl HostList {
             self.deferred().hold_upload(buffer, len);
             return Some((place, gpu, data));
         }
+        // SAFETY: single recording thread owns `scratch` while list is open.
+        let s = unsafe { self.scratch.as_mut() };
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
         let mut at = s.used.next_multiple_of(align);
@@ -12159,7 +12221,8 @@ impl HostList {
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none).
     pub(crate) fn scratch_kept(&self) -> u64 {
-        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: single owner reads `scratch`.
+        let scratch = unsafe { self.scratch.as_ref() };
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 

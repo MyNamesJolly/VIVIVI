@@ -2102,17 +2102,17 @@ fn table_constants(
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
     }
@@ -3206,13 +3206,16 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
-        self.heap_tables = Default::default();
+        let mut next = [0usize; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                next[usize::from(samplers)] = h as usize;
             }
+        }
+        if next != self.heaps {
+            self.heaps = next;
+            self.heap_tables = Default::default();
         }
     }
 
@@ -3318,21 +3321,52 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
-        self.target_views.clear();
+        let mut new_views = [std::mem::MaybeUninit::<crate::descriptor::RtvRecord>::uninit(); 8];
+        let mut new_len = 0usize;
+        let mut overflow: Vec<crate::descriptor::RtvRecord> = Vec::new();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
+                Some(record) => {
+                    if overflow.is_empty() && new_len < new_views.len() {
+                        new_views[new_len].write(record);
+                        new_len += 1;
+                    } else {
+                        if overflow.is_empty() {
+                            overflow.reserve(handles.len());
+                            for v in &new_views[..new_len] {
+                                // SAFETY: `new_views[..new_len]` is initialized.
+                                overflow.push(unsafe { v.assume_init() });
+                            }
+                        }
+                        overflow.push(record);
+                    }
+                }
                 None => once!(
                     handle = format_args!("{h:#x}"),
                     "render target: no recorded view"
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        let resolved: &[crate::descriptor::RtvRecord] = if !overflow.is_empty() {
+            &overflow
+        } else {
+            // SAFETY: `new_views[..new_len]` is initialized.
+            unsafe { std::slice::from_raw_parts(new_views.as_ptr().cast(), new_len) }
+        };
+        let new_depth = crate::descriptor::dsv_record(depth);
+        if self.targets_set && self.target_views.as_slice() == resolved && self.depth_view == new_depth {
+            self.target_handles.clear();
+            self.target_handles.extend_from_slice(handles);
+            self.depth_handle = depth;
+            return;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        self.target_views.extend_from_slice(resolved);
+        self.depth_view = new_depth;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -3794,7 +3828,7 @@ impl State {
                     views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
                     continue;
                 }
-                let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
+                let Some(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
                     views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
                     whole = false;
                     continue;
@@ -3805,7 +3839,9 @@ impl State {
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 });
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                if shadow.needs_used_by() {
+                    self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
+                }
             }
             // SAFETY: `views[..count]` was fully initialized above; an open list and live host buffers.
             unsafe {
@@ -3822,7 +3858,7 @@ impl State {
             self.input_index = None;
             self.input_copies.retain(|c| !c.0);
             let v = self.index;
-            let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
+            let Some(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
@@ -3833,7 +3869,9 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            if shadow.needs_used_by() {
+                self.input_copies.push((true, shadow.clone(), v.address, u64::from(v.size)));
+            }
             self.input_index = Some(index_key);
         }
         true
@@ -4067,8 +4105,9 @@ impl State {
             };
             if let Some((param, dwords)) = stage.user_data {
                 let _zone = vivivi_tracy::zone_fine!("draw: bind: user data");
+                let use_lut = made.len() > 4;
                 let mut table_offsets = [u32::MAX; 64];
-                if !made.is_empty() {
+                if use_lut {
                     for &(slot, offset) in &made {
                         if let Some(dst) = table_offsets.get_mut(usize::from(slot)) {
                             *dst = offset;
@@ -4090,10 +4129,14 @@ impl State {
                         continue;
                     }
                     let listed = if u.root == RootType::Table && !made.is_empty() {
-                        match table_offsets.get(usize::from(u.slot)).copied() {
-                            Some(off) if off != u32::MAX => Some(off),
-                            None => made.iter().find(|m| m.0 == u.slot).map(|m| m.1),
-                            _ => None,
+                        if !use_lut {
+                            made.iter().find(|m| m.0 == u.slot).map(|m| m.1)
+                        } else {
+                            match table_offsets.get(usize::from(u.slot)).copied() {
+                                Some(off) if off != u32::MAX => Some(off),
+                                None => made.iter().find(|m| m.0 == u.slot).map(|m| m.1),
+                                _ => None,
+                            }
                         }
                     } else {
                         None
@@ -4942,6 +4985,9 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if x == 0 || y == 0 || z == 0 {
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5801,7 +5847,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        if x == 0 || self.masked_out() {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -5815,32 +5861,30 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    count_drawn();
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = if self.prepare_for(list, false, true) {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set (`list7` inherits `ID3D12GraphicsCommandList6`).
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            count_drawn();
+            true
+        } else {
+            false
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6114,7 +6158,7 @@ impl State {
             // (A plan that takes no entry as a slot alone views none of them: most plans,
             // and the walk of the list's bytes with a search of the stage's reads for each
             // was the largest part of this function's own time, sampled 11 December.)
-            let none_viewed = !table_plan.every_slot && table_plan.slot_bits.iter().all(|w| *w == 0);
+            let none_viewed = table_plan.none_slot_views;
             let viewed: Vec<(u32, ResourceType)> = if none_viewed {
                 Vec::new()
             } else {
@@ -6987,26 +7031,31 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        // Named by the list already, with nothing left to make readable (or
-        // nothing to make readable now: the stage does not read it).
-        if staged_here
+        // Single-pass lookup: hashes `carried`/`carried_entry` and probes
+        // `Table::made` ONCE instead of twice on first-seen views.
+        let pre_got = if staged_here
             && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
-            && let Some(n) = stage::numbered(q.index)
-            && self.seen.bits.test(NAMED, n)
         {
-            let ready = self.seen.ready(list, n, kind, q.texture);
-            if ready.is_some() || !read {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, r, read && !q.texture);
-                count_view(if q.carried { Sight::Carried } else { Sight::Table });
-                count_view(Sight::Repeat);
-                count(staged_kind);
-                as_constants();
-                let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+            match stage::take_or_quick(r, &self.live, |n| self.seen.bits.test(NAMED, n)) {
+                stage::QuickOrGot::Quick(q, n) => {
+                    let ready = self.seen.ready(list, n, kind, q.texture);
+                    if ready.is_some() || !read {
+                        #[cfg(feature = "diagnostics")]
+                        self.repeat_checked(list, r, read && !q.texture);
+                        count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                        count_view(Sight::Repeat);
+                        count(staged_kind);
+                        as_constants();
+                        let lasts = ready.unwrap_or(Lasts::Counts);
+                        return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+                    }
+                    Some(stage::take(r, &self.live))
+                }
+                stage::QuickOrGot::Got(got) => Some(got),
             }
-        }
+        } else {
+            None
+        };
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
         let after = |view: &View, staged: Option<&stage::Taken>| {
@@ -7023,7 +7072,7 @@ impl State {
             }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(_) if staged_here => match pre_got.unwrap_or(Got::Gone) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -7383,7 +7432,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if vertices == 0 || instances == 0 || self.masked_out() {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -7564,7 +7613,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if indices == 0 || instances == 0 || self.masked_out() {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -7628,6 +7677,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if max == 0 {
+            return true;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::dof::is_off() && crate::pipeline::is_dof_composite(self.pipeline as This) {
             static FIRST: std::sync::Once = std::sync::Once::new();
