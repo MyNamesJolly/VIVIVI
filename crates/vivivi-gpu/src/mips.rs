@@ -821,22 +821,11 @@ mod ahead {
                             if let Some(Job(hosted)) = job
                                 && Arc::strong_count(&hosted) > 1
                             {
+                                // Background workers already run at BELOW_NORMAL with pre-allocated
+                                // 64 MiB spare heaps (`vivivi-heaps`) and priority-floor locking;
+                                // drain freely so `Host::mips_send` never stalls synchronously on
+                                // uncreated textures.
                                 hosted.texture(crate::texevents::Maker::Thread);
-                                // Gentle burst pacing during live play: first 64 creations
-                                // per frame run unthrottled, then yield briefly every 16
-                                // creations so 1,000+ texture streaming bursts do not
-                                // saturate CPU/D3D12MA locks during a single frame.
-                                let frame = crate::queue::presented();
-                                if frame > 0 {
-                                    if PACE_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
-                                        PACE_COUNT.store(1, std::sync::atomic::Ordering::Relaxed);
-                                    } else {
-                                        let n = PACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                        if n > 64 && n % 16 == 0 {
-                                            std::thread::sleep(std::time::Duration::from_millis(1));
-                                        }
-                                    }
-                                }
                             }
                         }
                     })

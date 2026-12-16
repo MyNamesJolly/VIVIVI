@@ -487,10 +487,10 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
-    /// In-flight address destinations, kept under a separate `RwLock` so
-    /// `pager::destination_in_flight()` never blocks the 24 storage workers
-    /// on `lanes`. Lock order if both are held: `lanes` before `destinations`.
-    destinations: std::sync::RwLock<destinations::Destinations>,
+    /// In-flight address destinations, sharded across 16 address-striped `RwLock`s
+    /// so `pager::destination_in_flight()` and concurrent storage workers rarely
+    /// contend. Lock order if both are held: `lanes` before `destinations`.
+    destinations: destinations::ShardedDestinations,
     /// Requests to start, or staging space freed.
     work: Condvar,
     /// A request finished (for full queues and `close`).
@@ -585,7 +585,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     now: 0,
                     lane_now: [0; 3],
                 }),
-                destinations: std::sync::RwLock::new(Default::default()),
+                destinations: destinations::ShardedDestinations::default(),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -712,7 +712,7 @@ fn work(scheduler: &'static Scheduler) {
         // tracking; doing this outside `scheduler.lock()` avoids nesting `RwLock`
         // acquisition inside the scheduler mutex.
         if let Some(dest) = job.request.address_destination() {
-            scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).remove(Some(dest));
+            scheduler.destinations.remove(Some(dest));
         }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
@@ -730,7 +730,7 @@ fn work(scheduler: &'static Scheduler) {
         lanes = scheduler.lock();
         stats::lock_got(asked);
         let _ = lanes.finish_parts(job_lane, job_seq, job_staging, result.map(drop), &mut flushed_stamps, &mut dropped_statuses);
-        let wake_work = std::mem::take(&mut lanes.starved);
+        let wake_work = std::mem::take(&mut lanes.starved) && lanes.sleeping_workers > 0;
         let wake_finished = lanes.finished_waiters > 0;
         if wake_work || wake_finished {
             // Drop lock before notifying condvars (and dropping statuses / recording stats)
@@ -965,9 +965,8 @@ fn close_lane(id: u64) {
         }
     }
     if !to_remove.is_empty() {
-        let mut dests = scheduler.destinations.write().unwrap_or_else(|e| e.into_inner());
         for d in to_remove {
-            dests.remove(Some(d));
+            scheduler.destinations.remove(Some(d));
         }
     }
     lane.statuses.clear(); // releases their arrays
@@ -1026,7 +1025,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    scheduler.destinations.read().unwrap_or_else(|e| e.into_inner()).meets(at, len)
+    scheduler.destinations.meets(at, len)
 }
 
 // Request options.
@@ -1143,7 +1142,7 @@ fn queue(this: QueueRef, command: Command) {
         Command::Status(_) => None,
     };
     if let Some(d) = dest {
-        scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).add(Some(d));
+        scheduler.destinations.add(Some(d));
     }
     let mut flushed = Vec::new();
     let mut lanes = scheduler.lock();
@@ -1151,7 +1150,7 @@ fn queue(this: QueueRef, command: Command) {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
             if let Some(d) = dest {
-                scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).remove(Some(d));
+                scheduler.destinations.remove(Some(d));
             }
             return; // closed: dropped (a status releases its array)
         };
@@ -1186,7 +1185,7 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
         if let Some(d) = dest {
-            scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).remove(Some(d));
+            scheduler.destinations.remove(Some(d));
         }
         return;
     };
@@ -1450,8 +1449,10 @@ const SCRATCH_START: usize = 4 << 20;
 const SCRATCH_MOST: usize = 64 << 20;
 
 /// At a worker's start, with the buffers kept: each made and touched.
+/// When `VIVIVI_DSTORAGE_AHEAD` is enabled, `ahead::STORED` holds the aligned
+/// read buffer and `SOURCE`/`STAGE` stay lazily allocated (saves 96 MiB + page faults).
 fn scratch_start() {
-    if scratch_on() {
+    if scratch_on() && !ahead::enabled() {
         for slot in [&SOURCE, &STAGE] {
             slot.with_borrow_mut(|v| v.resize(SCRATCH_START, 0));
         }
@@ -1834,7 +1835,7 @@ mod queue_tests {
             // SAFETY: the test holds its newly created queue until `release`.
             let id = unsafe { (*a).state.id };
             let _ = lanes.submit(id, &mut flushed);
-            assert!(scheduler.destinations.read().unwrap().meets(at, 32));
+            assert!(scheduler.destinations.meets(at, 32));
             let job = lanes.start().expect("the submitted read");
             assert_eq!(job.lane, id);
             job
@@ -1843,7 +1844,7 @@ mod queue_tests {
         assert!(!destination_in_flight(at + 64, 32));
         assert!(destination_in_flight(at + 31, 1));
         if let Some(dest) = scheduler.lock().finish(&job, Err(E_INVALIDARG), &mut flushed) {
-            scheduler.destinations.write().unwrap().remove(Some(dest));
+            scheduler.destinations.remove(Some(dest));
         }
         assert!(!destination_in_flight(at, 32));
         release(a);

@@ -1085,11 +1085,62 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `vivivi-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Per-frame microsecond budget for `z_texsend` (mips + mirrors + due flips)
+/// Per-frame microsecond budget for `z_texsend` (mips + drain + mirrors + due flips)
 /// across all ~10-12 submissions in a frame so massive bursts stay smooth.
 static TEXSEND_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static TEXSEND_USED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const TEXSEND_FRAME_BUDGET_US: u64 = 3_500;
+static TEXSEND_BATCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const TEXSEND_FRAME_BUDGET_US: u64 = 2_500;
+
+enum DescFlipJob {
+    Due(Vec<u64>),
+    Linger(Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>),
+}
+
+/// Dedicated background worker for thread-safe descriptor flips (`due_paced` mirrors
+/// whose texture copies already completed and `lingered` unmakes whose old texture is
+/// no longer referenced by any in-flight list). Keeps `Host::texture_send` off the
+/// critical submit thread.
+fn desc_flip_tx() -> Option<&'static std::sync::mpsc::Sender<DescFlipJob>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<DescFlipJob>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DescFlipJob>();
+        std::thread::Builder::new()
+            .name("vivivi-desc-flip".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        DescFlipJob::Due(handles) => {
+                            let began = std::time::Instant::now();
+                            for handle in handles {
+                                crate::descriptor::mirror_now(handle);
+                                crate::texevents::tried(handle);
+                            }
+                            crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+                        }
+                        DescFlipJob::Linger(items) => {
+                            for (handle, hosted) in items {
+                                if let Some(texture) = hosted.made()
+                                    && crate::descriptor::unmake_shown(handle, texture)
+                                {
+                                    crate::slotfree::nulled(
+                                        handle,
+                                        false,
+                                        || "a released texture of the registry".to_string(),
+                                        || "by the end of a linger".to_string(),
+                                    );
+                                    crate::texevents::nulled();
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
+}
 
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
@@ -7486,14 +7537,15 @@ impl Host {
     /// Per-frame budget (microseconds) across all ~10-12 submissions in a frame
     /// for `mips_send`, `texture_drain` mirrors, and `due` flips so massive streaming
     /// bursts cannot stack 12 × 1.5 ms = 18 ms into one frame.
-    fn texsend_frame_used() -> u64 {
+    fn texsend_frame_used() -> (u64, u32) {
         let frame = crate::frame::current();
         if TEXSEND_FRAME.load(Ordering::Relaxed) != frame {
             TEXSEND_FRAME.store(frame, Ordering::Relaxed);
             TEXSEND_USED_US.store(0, Ordering::Relaxed);
-            return 0;
+            TEXSEND_BATCHES.store(0, Ordering::Relaxed);
+            return (0, 0);
         }
-        TEXSEND_USED_US.load(Ordering::Relaxed)
+        (TEXSEND_USED_US.load(Ordering::Relaxed), TEXSEND_BATCHES.load(Ordering::Relaxed))
     }
 
     fn texsend_charge(us: u64) {
@@ -7510,41 +7562,53 @@ impl Host {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let timed = time(Part::TexMips);
-        self.mips_send(number, pre);
+        let synced_gfx = self.mips_send(number, pre);
         drop(timed);
+        let take_began = std::time::Instant::now();
         if let Some(drained) = crate::texevents::take() {
             crate::slowframes::count(Part::TexUploads, drained.uploads.len() as u64);
             let _timed = time(Part::TexDrainList);
-            self.texture_drain(number, drained, pre);
+            self.texture_drain(number, drained, pre, synced_gfx);
+            Self::texsend_charge(take_began.elapsed().as_micros() as u64);
         }
-        let max_due = if Self::texsend_frame_used() < TEXSEND_FRAME_BUDGET_US { 192 } else { 32 };
-        let due = crate::texevents::due_paced(max_due);
+        // Offload thread-safe `due` flips (copies already finished) and `lingered`
+        // unmakes (no in-flight list reads the old texture) to `vivivi-desc-flip`
+        // so the critical submit thread never blocks on descriptor updates.
+        let due = crate::texevents::due_paced(256);
         if !due.is_empty() {
-            let _timed = time(Part::TexMirror);
-            let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
+            if let Some(tx) = desc_flip_tx() {
+                let _ = tx.send(DescFlipJob::Due(due));
+            } else {
+                let _timed = time(Part::TexMirror);
+                let began = std::time::Instant::now();
+                for handle in due {
+                    crate::descriptor::mirror_now(handle);
+                    crate::texevents::tried(handle);
+                }
+                let elapsed = began.elapsed().as_micros() as u64;
+                Self::texsend_charge(elapsed);
+                crate::texevents::flips_took(elapsed);
             }
-            let elapsed = began.elapsed().as_micros() as u64;
-            Self::texsend_charge(elapsed);
-            crate::texevents::flips_took(elapsed);
         }
-        let _timed = time(Part::TexLinger);
-        // Last, so that a slot held on a released texture is flipped
-        // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
-            // (A slot shows only a texture that was made.)
-            if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
-            {
-                crate::slotfree::nulled(
-                    handle,
-                    false,
-                    || "a released texture of the registry".to_string(),
-                    || "by the end of a linger".to_string(),
-                );
-                crate::texevents::nulled();
+        let lingered = crate::texevents::lingered(finished());
+        if !lingered.is_empty() {
+            if let Some(tx) = desc_flip_tx() {
+                let _ = tx.send(DescFlipJob::Linger(lingered));
+            } else {
+                let _timed = time(Part::TexLinger);
+                for (handle, hosted) in lingered {
+                    if let Some(texture) = hosted.made()
+                        && crate::descriptor::unmake_shown(handle, texture)
+                    {
+                        crate::slotfree::nulled(
+                            handle,
+                            false,
+                            || "a released texture of the registry".to_string(),
+                            || "by the end of a linger".to_string(),
+                        );
+                        crate::texevents::nulled();
+                    }
+                }
             }
         }
     }
@@ -7555,6 +7619,7 @@ impl Host {
         number: u64,
         drained: crate::texevents::Drained,
         pre: &mut Option<&mut Vec<Option<ID3D12CommandList>>>,
+        already_synced_gfx: bool,
     ) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
@@ -7564,9 +7629,11 @@ impl Host {
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
-            let timed = crate::slowframes::time(crate::slowframes::Part::TexGraphicsSend);
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
-            drop(timed);
+            if !already_synced_gfx {
+                let timed = crate::slowframes::time(crate::slowframes::Part::TexGraphicsSend);
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+                drop(timed);
+            }
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -7574,7 +7641,8 @@ impl Host {
             crate::cardzones::layer(&list, true, "layer: texture uploads");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = FastSet::default();
+            seen.reserve(drained.uploads.len());
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
@@ -7601,9 +7669,8 @@ impl Host {
                         list.ResourceBarrier(&to_copy);
                     }
                     for upload in &drained.uploads {
-                        let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
-                        for (subresource, footprint) in copies {
+                        upload.for_each_copy(|buffer, subresource, footprint| {
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -7615,7 +7682,7 @@ impl Host {
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                             };
                             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                        }
+                        });
                     }
                     if !to_read.is_empty() {
                         list.ResourceBarrier(&to_read);
@@ -7661,8 +7728,12 @@ impl Host {
                 crate::descriptor::mirror_now(handle);
             }
         } else {
-            let frame_used = Self::texsend_frame_used();
-            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_500));
+            let (frame_used, batches) = Self::texsend_frame_used();
+            if frame_used >= TEXSEND_FRAME_BUDGET_US && batches >= 1 {
+                crate::texevents::requeue_mirrors(&drained.mirrors);
+                return;
+            }
+            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_200));
             let min_mirrors: usize = if rem_us == 0 { 16 } else { 48 };
             let began = std::time::Instant::now();
             let mut seen = FastSet::default();
@@ -7684,41 +7755,34 @@ impl Host {
         }
     }
 
-    /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
-    /// one list makes their queued uploads and card copies in the order
-    /// they were queued, each texture moved to the copy state it needs
-    /// (destination, or source for a card copy) from the state the last op
-    /// left it in (one never drained is in the copy-destination state, one
-    /// drained in its resting state, `crate::texevents::Hosted::rest`), and
-    /// every texture of the list to its resting state at its end. A texture
-    /// that became a handle's
-    /// is recorded as copied ahead of this submission, becomes the handle's
-    /// entry if it waited behind it (`crate::texevents::handle_shows`:
-    /// exchanged while no drain had sent it), and the slots
-    /// showing the handle are made again ([`crate::texevents::hold`] keeps
-    /// each on its old texture until the new one's copies run before every
-    /// list that can read it).
+    /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`).
+    /// Returns `true` if `self.graphics_send` was already invoked for this submission.
     fn mips_send(
         &self,
         number: u64,
         pre: &mut Option<&mut Vec<Option<ID3D12CommandList>>>,
-    ) {
+    ) -> bool {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let mips_began = std::time::Instant::now();
-        let frame_used = Self::texsend_frame_used();
+        let (frame_used, batches) = Self::texsend_frame_used();
+        // Hard-gate over-budget submissions once at least 1 batch has run this frame
+        // so 8-10 later submissions in the same frame cannot stack 4-12 ms past budget.
+        if frame_used >= TEXSEND_FRAME_BUDGET_US && batches >= 1 {
+            return false;
+        }
         let mut pending_remakes = crate::mips::take_pending_remakes();
         let (max_shows, max_ops) = if frame_used < TEXSEND_FRAME_BUDGET_US {
             (48, 192)
         } else {
-            (8, 32)
+            (16, 64)
         };
         let ops = crate::mips::take_paced(max_shows, max_ops);
         if ops.is_empty() {
             if !pending_remakes.is_empty() {
-                let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_500));
+                let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_200));
                 let min_remakes: usize = if rem_us == 0 { 16 } else { 48 };
                 let began = std::time::Instant::now();
                 let mut seen_slots = FastSet::default();
@@ -7737,9 +7801,11 @@ impl Host {
                     }
                 }
                 Self::texsend_charge(began.elapsed().as_micros() as u64);
+                TEXSEND_BATCHES.fetch_add(1, Ordering::Relaxed);
             }
-            return;
+            return false;
         }
+        TEXSEND_BATCHES.fetch_add(1, Ordering::Relaxed);
         let _zone = vivivi_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -7971,27 +8037,32 @@ impl Host {
         } else {
             let so_far = mips_began.elapsed().as_micros() as u64;
             Self::texsend_charge(so_far);
-            let used_now = Self::texsend_frame_used();
-            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(used_now).min(1_500));
-            let min_remakes: usize = if rem_us == 0 { 16 } else { 48 };
-            let began = std::time::Instant::now();
-            let mut seen_slots = FastSet::default();
-            seen_slots.reserve(pending_remakes.len());
-            let mut done = 0usize;
-            for (idx, &slot) in pending_remakes.iter().enumerate() {
-                if seen_slots.insert(slot) {
-                    crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-                    done += 1;
-                    if done >= min_remakes && (done & 15) == 0 && began.elapsed().as_micros() >= rem_us {
-                        if idx + 1 < pending_remakes.len() {
-                            crate::mips::requeue_remakes(&pending_remakes[idx + 1..]);
+            let (used_now, _) = Self::texsend_frame_used();
+            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(used_now).min(1_200));
+            let min_remakes: usize = if rem_us == 0 { 0 } else { 48 };
+            if min_remakes == 0 {
+                crate::mips::requeue_remakes(&pending_remakes);
+            } else {
+                let began = std::time::Instant::now();
+                let mut seen_slots = FastSet::default();
+                seen_slots.reserve(pending_remakes.len());
+                let mut done = 0usize;
+                for (idx, &slot) in pending_remakes.iter().enumerate() {
+                    if seen_slots.insert(slot) {
+                        crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                        done += 1;
+                        if done >= min_remakes && (done & 15) == 0 && began.elapsed().as_micros() >= rem_us {
+                            if idx + 1 < pending_remakes.len() {
+                                crate::mips::requeue_remakes(&pending_remakes[idx + 1..]);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
+                Self::texsend_charge(began.elapsed().as_micros() as u64);
             }
-            Self::texsend_charge(began.elapsed().as_micros() as u64);
         }
+        true
     }
 
     /// Ahead of submission `number`'s lists: the uploads of

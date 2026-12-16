@@ -3010,13 +3010,19 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     })
 }
 
-/// A write of the layer's own into title memory `[at, at + len)`
-/// (`crate::watch::writing`): an entry whose range it meets is counted and
-/// uploaded again at the next drain. `at` may be the pager's CPU window.
-pub(crate) fn ours(at: usize, len: usize) {
+/// A write of the layer's own into title memory `[at, at + len)` whose bytes are
+/// ALREADY written (`crate::watch::write_told` / after `crate::watch::our_write`):
+/// queues each matching texture entry and dispatches background detiling (`send_late`)
+/// immediately so the critical graphics submit thread does not stall detiling it.
+pub(crate) fn ours_written(at: usize, len: usize) {
+    ours_inner(at, len, true);
+}
+
+fn ours_inner(at: usize, len: usize, dispatch_late: bool) {
     if len == 0 {
         return;
     }
+    let mut to_send: Vec<Arc<Late>> = Vec::new();
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
         if !entries_may_meet(start, end) {
@@ -3041,9 +3047,12 @@ pub(crate) fn ours(at: usize, len: usize) {
                         format!("write {start:#x}+{:#x}", end - start),
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
-                    // (Read at the drain, after the write.)
+                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a);
+                    if dispatch_late {
+                        to_send.push(late.clone());
+                    }
                     q.uploads.push(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        late,
                         frame: crate::frame::current(),
                     });
                     QUEUE_NONEMPTY.store(true, Release);
@@ -3051,6 +3060,17 @@ pub(crate) fn ours(at: usize, len: usize) {
             });
         });
     }
+    for late in &to_send {
+        send_late(late);
+    }
+}
+
+/// A write of the layer's own into title memory `[at, at + len)`
+/// (`crate::watch::writing`): an entry whose range it meets is counted and
+/// uploaded again at the next drain. `at` may be the pager's CPU window.
+#[allow(dead_code)]
+pub(crate) fn ours(at: usize, len: usize) {
+    ours_inner(at, len, false);
 }
 
 /// Why the video write-back did nothing (`tex_bink_writeback_frame_planes`,
@@ -3951,8 +3971,22 @@ impl Upload {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
+    /// Zero-allocation iteration over each subresource copy footprint of this upload.
+    #[inline]
+    pub(crate) fn for_each_copy(&self, mut f: impl FnMut(&ID3D12Resource, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)) {
+        let Some((buffer, offset, shape)) = self.from.as_ref() else { return };
+        let Some(Some(fp)) = shape.footprints.get() else { return };
+        let res = buffer.resource();
+        for (p, &sub) in fp.parts.iter().zip(&fp.subresources) {
+            let mut footprint = p.footprint;
+            footprint.Offset += offset;
+            f(res, sub, footprint);
+        }
+    }
+
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
+    #[allow(dead_code)]
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;

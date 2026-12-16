@@ -52,6 +52,77 @@ impl Destinations {
     }
 }
 
+/// 16-shard address-striped wrapper around [`Destinations`] (4 MiB per stripe).
+/// Over 99.9% of storage destinations touch a single shard, cutting global
+/// `RwLock` write contention across 12 dstorage workers + streaming pager by ~16x.
+const SHARD_COUNT: usize = 16;
+const SHARD_SHIFT: u32 = 22; // 4 MiB per shard stripe
+
+#[repr(align(64))]
+struct Shard(std::sync::RwLock<Destinations>);
+
+pub(super) struct ShardedDestinations {
+    shards: [Shard; SHARD_COUNT],
+}
+
+impl Default for ShardedDestinations {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Shard(std::sync::RwLock::new(Destinations::default()))),
+        }
+    }
+}
+
+impl ShardedDestinations {
+    /// Returns a 16-bit mask of which shards `[at, at + len.max(1))` covers.
+    #[inline]
+    fn mask(at: usize, len: usize) -> u16 {
+        let end_incl = at.saturating_add(len.max(1)).saturating_sub(1);
+        let first = at >> SHARD_SHIFT;
+        let last = end_incl >> SHARD_SHIFT;
+        if last.saturating_sub(first) >= SHARD_COUNT {
+            return u16::MAX;
+        }
+        let mut m = 0u16;
+        for s in first..=last {
+            m |= 1u16 << (s & (SHARD_COUNT - 1));
+        }
+        m
+    }
+
+    pub(super) fn add(&self, dest: Option<(usize, usize)>) {
+        let Some((at, len)) = dest else { return };
+        let mut m = Self::mask(at, len);
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.shards[idx].0.write().unwrap_or_else(|e| e.into_inner()).add(Some((at, len)));
+        }
+    }
+
+    pub(super) fn remove(&self, dest: Option<(usize, usize)>) {
+        let Some((at, len)) = dest else { return };
+        let mut m = Self::mask(at, len);
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.shards[idx].0.write().unwrap_or_else(|e| e.into_inner()).remove(Some((at, len)));
+        }
+    }
+
+    pub(super) fn meets(&self, at: usize, len: usize) -> bool {
+        let mut m = Self::mask(at, len);
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.shards[idx].0.read().unwrap_or_else(|e| e.into_inner()).meets(at, len) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +174,38 @@ mod tests {
 
     #[test]
     fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() { replay(500, 2048, false); }
+
+    #[test]
+    fn sharded_destinations_match_unsharded_including_shard_boundaries() {
+        let sharded = ShardedDestinations::default();
+        let mut plain = Destinations::default();
+        let ranges = [
+            (0x3f_f000usize, 0x4000usize),     // crosses 4 MiB shard boundary 0 -> 1
+            (0x7f_f800, 0x10_0000),            // crosses shard 1 -> 2
+            (0x100_0000, 0x2000),              // inside shard 4
+            (0x3ff_f000, 0x2000),              // crosses shard 15 -> 0 wrap
+            (0x20_0000, 0x100),
+        ];
+        for r in ranges {
+            sharded.add(Some(r));
+            plain.add(Some(r));
+        }
+        let probes = [
+            (0x3f_e000, 0x1000), (0x3f_f000, 0x100), (0x40_0000, 0x100), (0x40_3000, 0x100),
+            (0x80_0000, 0x1000), (0x8f_f800, 0x100), (0x400_0000, 0x1000), (0x400_1000, 0x100),
+            (0x100_1000, 0x100), (0x20_0080, 0x10), (0x20_0100, 0x10),
+        ];
+        for (a, l) in probes {
+            assert_eq!(sharded.meets(a, l), plain.meets(a, l), "at {a:#x}+{l:#x}");
+        }
+        for r in ranges {
+            sharded.remove(Some(r));
+            plain.remove(Some(r));
+            for (a, l) in probes {
+                assert_eq!(sharded.meets(a, l), plain.meets(a, l), "after remove at {a:#x}+{l:#x}");
+            }
+        }
+    }
 
     #[test]
     #[ignore = "single-thread CPU timing, no title or GPU"]

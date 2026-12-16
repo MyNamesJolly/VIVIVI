@@ -106,13 +106,12 @@ impl Record {
         b
     }
 
-    /// `None` if the record's own CRC fails.
-    pub fn parse(b: &[u8]) -> Option<Record> {
+    /// Parses a record without recomputing its CRC-32 (hot path; caller falls back to
+    /// [`Self::parse`] if downstream decode fails or verification is requested).
+    #[inline]
+    pub fn parse_unchecked(b: &[u8]) -> Option<Record> {
         let b = b.get(..RECORD)?;
         let word = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
-        if zlib_rs::crc32::crc32(0, &b[..36]) != word(36) {
-            return None;
-        }
         Some(Record {
             offset: u64::from_le_bytes(b[..8].try_into().ok()?),
             at: u64::from_le_bytes(b[8..16].try_into().ok()?),
@@ -124,6 +123,71 @@ impl Record {
             crc: word(32),
         })
     }
+
+    /// `None` if the record's own CRC fails.
+    pub fn parse(b: &[u8]) -> Option<Record> {
+        let b = b.get(..RECORD)?;
+        let word = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
+        if zlib_rs::crc32::crc32(0, &b[..36]) != word(36) {
+            return None;
+        }
+        Self::parse_unchecked(b)
+    }
+}
+
+/// Stride of the compact in-memory offset directory built by [`build_dir`].
+/// 256 records × 40 bytes = 10,240 bytes (~2.5 pages), narrowing every lookup
+/// to a single L1/L2 search plus <= 8 probes inside one tight page span.
+pub const DIR_STRIDE: usize = 256;
+
+/// Builds a compact stride-[`DIR_STRIDE`] offset directory from an `.idx` slice.
+pub fn build_dir(idx: &[u8]) -> Vec<u64> {
+    let Some(records) = idx.get(HEADER..) else {
+        return Vec::new();
+    };
+    let n = records.len() / RECORD;
+    let count = n.div_ceil(DIR_STRIDE);
+    let mut dir = Vec::with_capacity(count);
+    let mut i = 0usize;
+    while i < n {
+        let off = u64::from_le_bytes(records[i * RECORD..i * RECORD + 8].try_into().unwrap_or_default());
+        dir.push(off);
+        i += DIR_STRIDE;
+    }
+    dir
+}
+
+/// Like [`find`], accelerated by a [`build_dir`] coarse directory and optional
+/// per-hit CRC-32 check (`verify_crc = false` skips per-hit CRC on the hot path).
+pub fn find_with_dir(idx: &[u8], dir: &[u64], offset: u64, verify_crc: bool) -> Option<Record> {
+    let records = idx.get(HEADER..)?;
+    let n = records.len() / RECORD;
+    if n == 0 {
+        return None;
+    }
+    let (mut lo, mut hi) = if !dir.is_empty() {
+        let bucket = dir.partition_point(|&first| first <= offset);
+        if bucket == 0 {
+            return None;
+        }
+        let start = (bucket - 1) * DIR_STRIDE;
+        (start, (start + DIR_STRIDE).min(n))
+    } else {
+        (0usize, n)
+    };
+    let at = |i: usize| u64::from_le_bytes(records[i * RECORD..i * RECORD + 8].try_into().unwrap_or_default());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        match at(mid).cmp(&offset) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                let slice = &records[mid * RECORD..];
+                return if verify_crc { Record::parse(slice) } else { Record::parse_unchecked(slice) };
+            }
+        }
+    }
+    None
 }
 
 /// The record of the chunk at `offset` in an `.idx` file's bytes (header included), by binary
@@ -195,10 +259,14 @@ mod tests {
             idx.extend_from_slice(&r.to_bytes());
         }
         assert_eq!(Header::parse(&idx), Some(h));
+        let dir = build_dir(&idx);
         for r in &recs {
             assert_eq!(find(&idx, r.offset), Some(*r));
+            assert_eq!(find_with_dir(&idx, &dir, r.offset, false), Some(*r));
+            assert_eq!(find_with_dir(&idx, &dir, r.offset, true), Some(*r));
         }
         assert_eq!(find(&idx, 17), None);
+        assert_eq!(find_with_dir(&idx, &dir, 17, false), None);
         let mut bad = idx.clone();
         bad[HEADER + 3] ^= 1;
         assert_eq!(find(&bad, recs[0].offset), None, "a damaged record is not served");

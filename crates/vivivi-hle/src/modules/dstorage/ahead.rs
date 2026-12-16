@@ -30,10 +30,13 @@ use vivivi_gpu::mips::Destination;
 use super::stats::{self, Phase, Served};
 use super::{BCPACK, INVALID_DATA, MEMORY_SOURCE, Request, ZLIB};
 
-/// An archive's store: its index, mapped, and its data file.
+/// An archive's store: its index, mapped, its coarse offset directory, and its data file.
 pub(crate) struct Archive {
     idx: &'static [u8],
+    dir: Vec<u64>,
     data: PathBuf,
+    /// Alignment (in bytes, power of two >= 4096) for `FILE_FLAG_NO_BUFFERING` reads.
+    align: u64,
     /// The index was made by this build's BCPack decoder.
     bcpack: bool,
 }
@@ -60,6 +63,50 @@ fn dir() -> Option<&'static PathBuf> {
         Some(dir)
     })
     .as_ref()
+}
+
+/// Whether `VIVIVI_DSTORAGE_AHEAD` is enabled.
+pub(super) fn enabled() -> bool {
+    dir().is_some()
+}
+
+/// Whether unpack-ahead `.dat` reads bypass Windows' file cache via `FILE_FLAG_NO_BUFFERING`
+/// (`VIVIVI_DSTORAGE_UNBUFFERED`, default ON). Prevents 40+ GB of streaming reads from
+/// thrashing the Standby List and causing kernel `CcCopyRead` / hard-fault spikes.
+fn unbuffered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VIVIVI_DSTORAGE_UNBUFFERED")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        if !on {
+            tracing::info!("dstorage ahead: buffered I/O forced (VIVIVI_DSTORAGE_UNBUFFERED=0)");
+        }
+        on
+    })
+}
+
+/// Queries the volume's sector alignment for `path`, floored to 4096 bytes.
+fn volume_align(path: &std::path::Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+    let root = path
+        .components()
+        .next()
+        .map(|c| {
+            let mut s = c.as_os_str().to_os_string();
+            s.push("\\");
+            s
+        });
+    let Some(root) = root else { return 4096 };
+    let wide: Vec<u16> = root.encode_wide().chain(std::iter::once(0)).collect();
+    let (mut spc, mut bps, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: null-terminated UTF-16 root path and valid out pointers.
+    let ok = unsafe { GetDiskFreeSpaceW(wide.as_ptr(), &mut spc, &mut bps, &mut free, &mut total) };
+    if ok != 0 && bps.is_power_of_two() && bps >= 512 {
+        u64::from(bps).max(4096)
+    } else {
+        4096
+    }
 }
 
 fn check() -> bool {
@@ -113,8 +160,17 @@ pub(super) fn open(dir: &std::path::Path, rel: &str, size: u64, time: u64) -> Op
     if !bcpack {
         tracing::warn!(archive = rel, "dstorage ahead: the store was made by another BCPack decoder; its BCPack chunks are not served");
     }
-    tracing::debug!(archive = rel, records = (idx.len() - ahead::HEADER) / ahead::RECORD, "dstorage ahead: store attached");
-    Some(Arc::new(Archive { idx, data, bcpack }))
+    let dir = ahead::build_dir(idx);
+    let align = volume_align(&data);
+    tracing::debug!(
+        archive = rel,
+        records = (idx.len() - ahead::HEADER) / ahead::RECORD,
+        dir_entries = dir.len(),
+        align,
+        unbuffered = unbuffered(),
+        "dstorage ahead: store attached"
+    );
+    Some(Arc::new(Archive { idx, dir, data, align, bcpack }))
 }
 
 /// The whole file mapped read-only, for the rest of the process.
@@ -141,9 +197,73 @@ fn map(file: &std::fs::File) -> Option<&'static [u8]> {
     }
 }
 
+/// A 4 KiB-aligned reusable scratch buffer per dstorage worker for `FILE_FLAG_NO_BUFFERING` reads.
+struct AlignedScratch {
+    ptr: *mut u8,
+    cap: usize,
+    align: usize,
+}
+
+impl AlignedScratch {
+    const START_CAP: usize = 4 << 20;
+    const MAX_KEEP: usize = 64 << 20;
+
+    const fn new() -> Self {
+        Self { ptr: std::ptr::null_mut(), cap: 0, align: 4096 }
+    }
+
+    fn ensure(&mut self, need: usize, align: usize) -> Option<&mut [u8]> {
+        let align = align.max(4096);
+        debug_assert!(align.is_power_of_two());
+        if self.ptr.is_null() || self.cap < need || self.align < align {
+            self.release();
+            let cap = need.max(Self::START_CAP).next_multiple_of(align);
+            let layout = std::alloc::Layout::from_size_align(cap, align).ok()?;
+            // SAFETY: non-zero `cap` and power-of-two `align`.
+            let ptr = unsafe { std::alloc::alloc(layout) };
+            if ptr.is_null() {
+                return None;
+            }
+            self.ptr = ptr;
+            self.cap = cap;
+            self.align = align;
+        }
+        // SAFETY: `self.ptr` is allocated for `self.cap >= need` bytes.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr, need) })
+    }
+
+    fn trim_if_huge(&mut self) {
+        if self.cap > Self::MAX_KEEP {
+            self.release();
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.ptr.is_null() && self.cap > 0 {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, self.align) {
+                // SAFETY: matches allocation in `ensure`.
+                unsafe { std::alloc::dealloc(self.ptr, layout) };
+            }
+            self.ptr = std::ptr::null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
+impl Drop for AlignedScratch {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct WorkerReader {
+    file: std::fs::File,
+    unbuffered: bool,
+}
+
 impl Archive {
     fn lookup(&self, request: &Request) -> Option<Record> {
-        let Some(rec) = ahead::find(self.idx, request.offset) else {
+        let Some(rec) = ahead::find_with_dir(self.idx, &self.dir, request.offset, check()) else {
             NO_RECORD.fetch_add(1, Relaxed);
             return None;
         };
@@ -156,44 +276,118 @@ impl Archive {
         Some(rec)
     }
 
-    fn read(&self, rec: &Record, out: &mut [u8]) -> bool {
-        // Per-worker thread-local open file handle cache: each dstorage worker
-        // keeps its own synchronous handle per `.dat` archive with zero mutex
-        // locking or cross-thread contention. (`Archive`s stay in `OPENED` for
-        // the process lifetime, so `self as *const Archive as usize` is stable.)
+    /// Reads `rec.stored_size` bytes at `rec.at` into `scratch` (sector-aligned when
+    /// `FILE_FLAG_NO_BUFFERING` is active) and returns the `(start, end)` slice range inside `scratch`.
+    fn read_into_scratch(&self, rec: &Record, scratch: &mut AlignedScratch) -> Option<(usize, usize)> {
         thread_local! {
-            static LOCAL_READERS: std::cell::RefCell<HashMap<usize, std::fs::File>> =
+            static LOCAL_READERS: std::cell::RefCell<HashMap<usize, WorkerReader>> =
                 std::cell::RefCell::new(HashMap::new());
         }
+        let stored_len = rec.stored_size as usize;
+        if stored_len == 0 {
+            return Some((0, 0));
+        }
         let key = std::ptr::from_ref(self) as usize;
+        let want_unbuf = unbuffered();
         LOCAL_READERS.with_borrow_mut(|map| {
             let reader = match map.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     const FILE_SHARE_READ: u32 = 1;
-                    let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&self.data) else {
-                        return false;
+                    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+                    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+                    let opened = if want_unbuf {
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ)
+                            .custom_flags(FILE_FLAG_NO_BUFFERING)
+                            .open(&self.data)
+                            .map(|file| WorkerReader { file, unbuffered: true })
+                            .or_else(|_| {
+                                std::fs::OpenOptions::new()
+                                    .read(true)
+                                    .share_mode(FILE_SHARE_READ)
+                                    .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+                                    .open(&self.data)
+                                    .map(|file| WorkerReader { file, unbuffered: false })
+                            })
+                    } else {
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ)
+                            .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+                            .open(&self.data)
+                            .map(|file| WorkerReader { file, unbuffered: false })
                     };
-                    e.insert(f)
+                    let Ok(wr) = opened else { return None };
+                    e.insert(wr)
                 }
             };
-            let mut done = 0;
-            loop {
-                if done == out.len() {
-                    return true;
+            if reader.unbuffered {
+                let align = self.align;
+                let aligned_start = rec.at & !(align - 1);
+                let lead = (rec.at - aligned_start) as usize;
+                let need_end = lead + stored_len;
+                let aligned_len = need_end.next_multiple_of(align as usize);
+                let buf = scratch.ensure(aligned_len, align as usize)?;
+                let mut done = 0usize;
+                while done < need_end {
+                    match reader.file.seek_read(&mut buf[done..], aligned_start + done as u64) {
+                        Ok(0) => break,
+                        Ok(n) => done += n,
+                        Err(_) => {
+                            // Fall back to a buffered handle once if the filesystem rejects NO_BUFFERING.
+                            const FILE_SHARE_READ: u32 = 1;
+                            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+                            if let Ok(f) = std::fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(FILE_SHARE_READ)
+                                .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+                                .open(&self.data)
+                            {
+                                reader.file = f;
+                                reader.unbuffered = false;
+                                break;
+                            }
+                            return None;
+                        }
+                    }
                 }
-                match reader.seek_read(&mut out[done..], rec.at + done as u64) {
-                    Ok(0) | Err(_) => return false,
+                if done >= need_end {
+                    return Some((lead, need_end));
+                }
+                if reader.unbuffered {
+                    return None;
+                }
+            }
+            let buf = scratch.ensure(stored_len, 4096)?;
+            let mut done = 0usize;
+            while done < stored_len {
+                match reader.file.seek_read(&mut buf[done..], rec.at + done as u64) {
+                    Ok(0) | Err(_) => return None,
                     Ok(n) => done += n,
                 }
             }
+            Some((0, stored_len))
         })
     }
 }
 
+impl AlignedScratch {
+    #[inline]
+    fn slice(&self, start: usize, end: usize) -> &[u8] {
+        if start == end {
+            return &[];
+        }
+        debug_assert!(!self.ptr.is_null() && end <= self.cap);
+        // SAFETY: `start..end` lies within `[0, self.cap)` initialized by `read_into_scratch`.
+        unsafe { std::slice::from_raw_parts(self.ptr.add(start), end - start) }
+    }
+}
+
 thread_local! {
-    /// A worker's buffer for stored bytes.
-    static STORED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A worker's 4 KiB-aligned reusable buffer for stored bytes.
+    static STORED: std::cell::RefCell<AlignedScratch> = const { std::cell::RefCell::new(AlignedScratch::new()) };
 }
 
 /// Serves `request` from `archive` if it has its chunk; `None`: go the usual way.
@@ -210,36 +404,24 @@ pub(super) fn serve(
     }
     let rec = archive.lookup(request)?;
     let size = request.destination_size as usize;
-    // Fast path for uncompressed (RAW) chunks: read straight into the destination
-    // buffer with zero intermediate `STORED` copy.
-    let served = if rec.store == ahead::RAW && rec.stored_size as usize == size && !check() {
-        stats::timed(Phase::Read, || {
-            super::into_destination(request, into, size, |out| {
-                if archive.read(&rec, out) { Ok(size) } else { Err(INVALID_DATA) }
+    let served = STORED.with_borrow_mut(|stored_buf| {
+        let Some((s, e)) = stats::timed(Phase::Read, || archive.read_into_scratch(&rec, stored_buf)) else {
+            return false;
+        };
+        let stored = stored_buf.slice(s, e);
+        if check() {
+            compare(request, &rec, stored, bc, tables, scratch);
+        }
+        let ok = stats::timed(Phase::Write, || {
+            super::into_destination(request, into, size, |out| match ahead::decode(rec.store, stored, out) {
+                Ok(n) if n == size => Ok(n),
+                _ => Err(INVALID_DATA),
             })
         })
-        .is_ok()
-    } else {
-        STORED.with_borrow_mut(|stored| {
-            if stored.len() < rec.stored_size as usize {
-                stored.resize(rec.stored_size as usize, 0);
-            }
-            let stored = &mut stored[..rec.stored_size as usize];
-            if !stats::timed(Phase::Read, || archive.read(&rec, stored)) {
-                return false;
-            }
-            if check() {
-                compare(request, &rec, stored, bc, tables, scratch);
-            }
-            stats::timed(Phase::Write, || {
-                super::into_destination(request, into, size, |out| match ahead::decode(rec.store, stored, out) {
-                    Ok(n) if n == size => Ok(n),
-                    _ => Err(INVALID_DATA),
-                })
-            })
-            .is_ok()
-        })
-    };
+        .is_ok();
+        stored_buf.trim_if_huge();
+        ok
+    });
     if !served {
         FAILED.fetch_add(1, Relaxed);
         return None;
