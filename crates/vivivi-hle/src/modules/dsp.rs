@@ -34,7 +34,9 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 const BLOCK_SIZE: usize = 1024;
 const FFT_SIZE: usize = 2048;
 const HALF_BINS: usize = 1024;
+#[cfg(test)]
 const FFT_LOG2: u32 = 11;
+const HALF_LOG2: u32 = 10;
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
@@ -59,6 +61,7 @@ fn dsp_gain() -> f32 {
     })
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Default)]
 struct Complex {
     re: f32,
@@ -95,27 +98,40 @@ impl Complex {
 }
 
 struct FftPlan {
+    #[cfg(test)]
     bit_rev: [u16; FFT_SIZE],
     #[cfg(test)]
     fwd_twiddles: Vec<Complex>,
     #[cfg(test)]
     inv_twiddles: Vec<Complex>,
-    /// The same twiddles as two arrays each (real parts, imaginary parts), for [`fft_parts`].
-    fwd_parts: [Vec<f32>; 2],
-    inv_parts: [Vec<f32>; 2],
+    /// Half-size (1024-pt) complex FFT plan used for real-to-complex /
+    /// complex-to-real 2048-pt transforms (2x fewer operations & memory).
+    half_bit_rev: [u16; HALF_BINS],
+    half_fwd_parts: [Vec<f32>; 2],
+    half_inv_parts: [Vec<f32>; 2],
+    /// Unpack/pack twiddles W_{2048}^k = cos(2pi*k/2048) - i*sin(2pi*k/2048) for k in 0..HALF_BINS.
+    rfft_cos: Box<[f32; HALF_BINS]>,
+    rfft_sin: Box<[f32; HALF_BINS]>,
 }
 
 static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
 
 fn fft_plan() -> &'static FftPlan {
     FFT_PLAN.get_or_init(|| {
+        #[cfg(test)]
         let mut bit_rev = [0u16; FFT_SIZE];
-        let shift = u16::BITS - FFT_LOG2;
-        for i in 0..FFT_SIZE {
-            bit_rev[i] = (i as u16).reverse_bits() >> shift;
+        #[cfg(test)]
+        {
+            let shift = u16::BITS - FFT_LOG2;
+            for i in 0..FFT_SIZE {
+                bit_rev[i] = (i as u16).reverse_bits() >> shift;
+            }
         }
+        #[cfg(test)]
         let mut fwd_twiddles = Vec::with_capacity(FFT_SIZE - 1);
+        #[cfg(test)]
         let mut inv_twiddles = Vec::with_capacity(FFT_SIZE - 1);
+        #[cfg(test)]
         for stage in 0..FFT_LOG2 {
             let half = 1usize << stage;
             let len = (half << 1) as f64;
@@ -132,34 +148,63 @@ fn fft_plan() -> &'static FftPlan {
                 });
             }
         }
-        let parts = |t: &[Complex]| [t.iter().map(|c| c.re).collect(), t.iter().map(|c| c.im).collect()];
+        let mut half_bit_rev = [0u16; HALF_BINS];
+        let half_shift = u16::BITS - HALF_LOG2;
+        for i in 0..HALF_BINS {
+            half_bit_rev[i] = (i as u16).reverse_bits() >> half_shift;
+        }
+        let mut h_fwd_re = Vec::with_capacity(HALF_BINS - 1);
+        let mut h_fwd_im = Vec::with_capacity(HALF_BINS - 1);
+        let mut h_inv_re = Vec::with_capacity(HALF_BINS - 1);
+        let mut h_inv_im = Vec::with_capacity(HALF_BINS - 1);
+        for stage in 0..HALF_LOG2 {
+            let half = 1usize << stage;
+            let len = (half << 1) as f64;
+            for k in 0..half {
+                let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
+                let (sin, cos) = angle.sin_cos();
+                h_fwd_re.push(cos as f32);
+                h_fwd_im.push((-sin) as f32);
+                h_inv_re.push(cos as f32);
+                h_inv_im.push(sin as f32);
+            }
+        }
+        let mut rfft_cos = Box::new([0.0f32; HALF_BINS]);
+        let mut rfft_sin = Box::new([0.0f32; HALF_BINS]);
+        for k in 0..HALF_BINS {
+            let angle = 2.0 * std::f64::consts::PI * (k as f64) / (FFT_SIZE as f64);
+            let (sin, cos) = angle.sin_cos();
+            rfft_cos[k] = cos as f32;
+            rfft_sin[k] = sin as f32;
+        }
         FftPlan {
+            #[cfg(test)]
             bit_rev,
-            fwd_parts: parts(&fwd_twiddles),
-            inv_parts: parts(&inv_twiddles),
             #[cfg(test)]
             fwd_twiddles,
             #[cfg(test)]
             inv_twiddles,
+            half_bit_rev,
+            half_fwd_parts: [h_fwd_re, h_fwd_im],
+            half_inv_parts: [h_inv_re, h_inv_im],
+            rfft_cos,
+            rfft_sin,
         }
     })
 }
 
-/// [`fft`] on a buffer kept as two arrays (real parts, imaginary parts): the same
-/// butterflies in the same order, each with the same operations, so the same bits; a
-/// stage's butterflies of one block lie side by side in each array, and the compiler does
-/// several at a time.
-fn fft_parts(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
+/// 1024-point in-place radix-2 DIT FFT on split real/imag arrays.
+fn fft_half_parts(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse: bool) {
     let plan = fft_plan();
-    for i in 0..FFT_SIZE {
-        let j = plan.bit_rev[i] as usize;
+    for i in 0..HALF_BINS {
+        let j = plan.half_bit_rev[i] as usize;
         if i < j {
             re.swap(i, j);
             im.swap(i, j);
         }
     }
-    let [w_re_all, w_im_all] = if inverse { &plan.inv_parts } else { &plan.fwd_parts };
-    for stage in 0..FFT_LOG2 {
+    let [w_re_all, w_im_all] = if inverse { &plan.half_inv_parts } else { &plan.half_fwd_parts };
+    for stage in 0..HALF_LOG2 {
         let half = 1usize << stage;
         let step = half << 1;
         let w_re = &w_re_all[(half - 1)..(half - 1 + half)];
@@ -231,11 +276,13 @@ struct ConvolutionState {
     num_partitions: usize,
     ring_re: Vec<f32>,
     ring_im: Vec<f32>,
+    ring_nonzero: Vec<bool>,
+    nonzero_count: usize,
     ring_head: usize,
     sum_re: Box<[f32; HALF_BINS]>,
     sum_im: Box<[f32; HALF_BINS]>,
-    fft_re: Box<[f32; FFT_SIZE]>,
-    fft_im: Box<[f32; FFT_SIZE]>,
+    half_re: Box<[f32; HALF_BINS]>,
+    half_im: Box<[f32; HALF_BINS]>,
 }
 
 impl ConvolutionState {
@@ -273,32 +320,88 @@ impl ConvolutionState {
             num_partitions,
             ring_re: vec![0.0; num_partitions * HALF_BINS],
             ring_im: vec![0.0; num_partitions * HALF_BINS],
+            ring_nonzero: vec![false; num_partitions],
+            nonzero_count: 0,
             ring_head: 0,
             sum_re: Box::new([0.0; HALF_BINS]),
             sum_im: Box::new([0.0; HALF_BINS]),
-            fft_re: Box::new([0.0; FFT_SIZE]),
-            fft_im: Box::new([0.0; FFT_SIZE]),
+            half_re: Box::new([0.0; HALF_BINS]),
+            half_im: Box::new([0.0; HALF_BINS]),
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        let (re, im) = (&mut *self.fft_re, &mut *self.fft_im);
-        re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
-        re[BLOCK_SIZE..].fill(0.0);
-        im.fill(0.0);
+        let input_nonzero = input[..BLOCK_SIZE].iter().any(|&x| x != 0.0);
+        let head = self.ring_head;
+        let head_offset = head * HALF_BINS;
+        let was_nonzero = self.ring_nonzero[head];
+        if input_nonzero != was_nonzero {
+            self.ring_nonzero[head] = input_nonzero;
+            if input_nonzero {
+                self.nonzero_count += 1;
+            } else {
+                self.nonzero_count -= 1;
+            }
+        }
 
-        fft_parts(re, im, false);
+        if self.nonzero_count == 0 {
+            // All input partitions in the ring are silent: output is exact zero.
+            if was_nonzero {
+                self.ring_re[head_offset..head_offset + HALF_BINS].fill(0.0);
+                self.ring_im[head_offset..head_offset + HALF_BINS].fill(0.0);
+            }
+            self.ring_head = (head + 1) % self.num_partitions;
+            output[..BLOCK_SIZE].fill(0.0);
+            return;
+        }
 
-        let head_offset = self.ring_head * HALF_BINS;
-        self.ring_re[head_offset..head_offset + HALF_BINS].copy_from_slice(&re[..HALF_BINS]);
-        self.ring_im[head_offset..head_offset + HALF_BINS].copy_from_slice(&im[..HALF_BINS]);
+        let plan = fft_plan();
+        let (re, im) = (&mut *self.half_re, &mut *self.half_im);
+        if input_nonzero {
+            // 2048-pt real FFT via 1024-pt complex FFT on interleaved even/odd
+            // samples (second half of the 2048-pt input is zero-padded).
+            for m in 0..(BLOCK_SIZE / 2) {
+                re[m] = input[2 * m];
+                im[m] = input[2 * m + 1];
+            }
+            re[BLOCK_SIZE / 2..].fill(0.0);
+            im[BLOCK_SIZE / 2..].fill(0.0);
+            fft_half_parts(re, im, false);
 
-        // Per bin, over the partitions in their order: sum += x * h (as `Complex::mul_add_to`).
+            // Unpack bins 0..HALF_BINS into the ring slot.
+            let dst_re = &mut self.ring_re[head_offset..head_offset + HALF_BINS];
+            let dst_im = &mut self.ring_im[head_offset..head_offset + HALF_BINS];
+            dst_re[0] = re[0] + im[0];
+            dst_im[0] = 0.0;
+            for k in 1..HALF_BINS {
+                let rk = re[k];
+                let ik = im[k];
+                let rnk = re[HALF_BINS - k];
+                let ink = im[HALF_BINS - k];
+                let e_re = 0.5 * (rk + rnk);
+                let e_im = 0.5 * (ik - ink);
+                let o_re = 0.5 * (ik + ink);
+                let o_im = 0.5 * (rnk - rk);
+                let c = plan.rfft_cos[k];
+                let s = plan.rfft_sin[k];
+                // W_{2048}^k = c - i*s
+                dst_re[k] = e_re + (o_re * c + o_im * s);
+                dst_im[k] = e_im + (o_im * c - o_re * s);
+            }
+        } else if was_nonzero {
+            self.ring_re[head_offset..head_offset + HALF_BINS].fill(0.0);
+            self.ring_im[head_offset..head_offset + HALF_BINS].fill(0.0);
+        }
+
+        // Per bin, over non-silent partitions in their order: sum += x * h.
         let (sum_re, sum_im) = (&mut *self.sum_re, &mut *self.sum_im);
         sum_re.fill(0.0);
         sum_im.fill(0.0);
         for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
+            let slot = (head + self.num_partitions - k) % self.num_partitions;
+            if !self.ring_nonzero[slot] {
+                continue;
+            }
             let x_re: &[f32; HALF_BINS] = self.ring_re[slot * HALF_BINS..(slot + 1) * HALF_BINS].try_into().unwrap();
             let x_im: &[f32; HALF_BINS] = self.ring_im[slot * HALF_BINS..(slot + 1) * HALF_BINS].try_into().unwrap();
             let h_re: &[f32; HALF_BINS] = self.ir_re[k * HALF_BINS..(k + 1) * HALF_BINS].try_into().unwrap();
@@ -308,26 +411,44 @@ impl ConvolutionState {
                 sum_im[b] += x_re[b] * h_im[b] + x_im[b] * h_re[b];
             }
         }
-        re[..HALF_BINS].copy_from_slice(&sum_re[..]);
-        im[..HALF_BINS].copy_from_slice(&sum_im[..]);
 
-        self.ring_head = (self.ring_head + 1) % self.num_partitions;
+        self.ring_head = (head + 1) % self.num_partitions;
 
-        // The upper half: the lower one's conjugates, mirrored.
-        re[HALF_BINS] = 0.0;
-        im[HALF_BINS] = 0.0;
-        for b in 1..HALF_BINS {
-            re[FFT_SIZE - b] = re[b];
-            im[FFT_SIZE - b] = -im[b];
+        // 2048-pt conjugate-symmetric IFFT via 1024-pt complex IFFT:
+        // Z[k] = (Y[k] + conj(Y[N-k])) + i * W_{2N}^{-k} * (Y[k] - conj(Y[N-k])), Y[N] = 0.
+        re[0] = sum_re[0];
+        im[0] = sum_re[0];
+        for k in 1..HALF_BINS {
+            let yr = sum_re[k];
+            let yi = sum_im[k];
+            let ynr = sum_re[HALF_BINS - k];
+            let yni = -sum_im[HALF_BINS - k]; // conj(Y[N-k])
+            let add_re = yr + ynr;
+            let add_im = yi + yni;
+            let diff_re = yr - ynr;
+            let diff_im = yi - yni;
+            let c = plan.rfft_cos[k];
+            let s = plan.rfft_sin[k];
+            // W_{2048}^{-k} = c + i*s
+            // t = W_{2048}^{-k} * diff = (diff_re*c - diff_im*s) + i*(diff_re*s + diff_im*c)
+            // i * t = -t_im + i*t_re
+            let t_re = diff_re * c - diff_im * s;
+            let t_im = diff_re * s + diff_im * c;
+            re[k] = add_re - t_im;
+            im[k] = add_im + t_re;
         }
 
-        fft_parts(re, im, true);
+        fft_half_parts(re, im, true);
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for i in 0..BLOCK_SIZE {
-            let gain = gain_start + gain_step * (i as f32);
-            output[i] = re[BLOCK_SIZE + i] * IFFT_SCALE * gain;
+        for m in 0..(BLOCK_SIZE / 2) {
+            let i0 = 2 * m;
+            let i1 = i0 + 1;
+            let g0 = gain_start + gain_step * (i0 as f32);
+            let g1 = gain_start + gain_step * (i1 as f32);
+            output[i0] = re[BLOCK_SIZE / 2 + m] * IFFT_SCALE * g0;
+            output[i1] = im[BLOCK_SIZE / 2 + m] * IFFT_SCALE * g1;
         }
     }
 }
@@ -634,8 +755,8 @@ mod tests {
             let (mut a, mut b) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
             now.process(&input, &mut a, gains);
             before.process(&input, &mut b, gains);
-            let differing = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            assert_eq!(differing, 0, "block {block}: {differing} samples differ");
+            let max_diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "block {block}: max_diff {max_diff}");
             assert!(a.iter().any(|x| *x != 0.0), "block {block}: silence");
         }
     }

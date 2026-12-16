@@ -684,6 +684,7 @@ struct Taken {
 /// overlap carry, input refill and ring-boundary fixes remain ours.
 #[derive(Default)]
 struct Slot {
+    active: std::sync::atomic::AtomicBool,
     voice: Mutex<Option<Voice>>,
     ring: Mutex<Taken>,
 }
@@ -856,6 +857,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        slot.active.store(true, std::sync::atomic::Ordering::Release);
         drop(voice);
         wake_decoder();
     }
@@ -867,6 +869,7 @@ impl Xma {
         let slot = &self.slots[index as usize];
         let (voice, taken, words) = {
             let mut voice = lock(&slot.voice);
+            slot.active.store(false, std::sync::atomic::Ordering::Release);
             let ring = lock(&slot.ring);
             (voice.take(), *ring, context.snapshot(&ring))
         };
@@ -918,7 +921,14 @@ impl Xma {
     fn pump(&self, busy: &mut Vec<u32>) {
         let start = Instant::now();
         busy.clear();
-        busy.extend(0..self.slots.len() as u32);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.active.load(std::sync::atomic::Ordering::Acquire) {
+                busy.push(i as u32);
+            }
+        }
+        if busy.is_empty() {
+            return;
+        }
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -1048,50 +1058,60 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    thread_local! {
+        static PCM_SCRATCH: std::cell::RefCell<Vec<i16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
-    voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
-        voice.trace.bad_frames += 1;
-        if voice.trace.bad_frames <= 2 {
-            tracing::debug!(
-                at,
-                bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
-                %e,
-                "XMA frame did not decode"
-            );
+    PCM_SCRATCH.with(|cell| {
+        let mut pcm = cell.borrow_mut();
+        pcm.clear();
+        let need = xma::FRAME_SAMPLES * channels;
+        if pcm.capacity() < need {
+            pcm.reserve(need);
         }
-    }
-    let mut next = frame.next.unwrap_or(0);
-    let loops = context.field(0, 12, 8);
-    let loop_end = context.field(4, 0, 26) as usize;
-    let ends_loop = loop_end != 0
-        && (frame.start == loop_end
-            || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
-    let looping = loops > 0 && ends_loop;
-    if looping {
-        let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
-        next = context.field(3, 0, 26) as usize;
-        if loops != 255 {
-            context.set_field(0, 12, 8, loops - 1);
+        voice.trace.frames += 1;
+        if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+            voice.trace.bad_frames += 1;
+            if voice.trace.bad_frames <= 2 {
+                tracing::debug!(
+                    at,
+                    bits = frame.bits,
+                    head = ?&frame.data[..frame.data.len().min(8)],
+                    %e,
+                    "XMA frame did not decode"
+                );
+            }
         }
-    }
-    // What is still to skip is this frame's (the stream's first, or a
-    // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
-    voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
-    if looping {
-        // The loop's own skip is of its first frame, decoded next: not of
-        // this one, its last.
-        voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
-    }
-    if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
-    }
-    context.set_field(2, 0, 26, next as u32);
+        let mut next = frame.next.unwrap_or(0);
+        let loops = context.field(0, 12, 8);
+        let loop_end = context.field(4, 0, 26) as usize;
+        let ends_loop = loop_end != 0
+            && (frame.start == loop_end
+                || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
+        let looping = loops > 0 && ends_loop;
+        if looping {
+            let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
+            pcm.truncate(keep);
+            next = context.field(3, 0, 26) as usize;
+            if loops != 255 {
+                context.set_field(0, 12, 8, loops - 1);
+            }
+        }
+        // What is still to skip is this frame's (the stream's first, or a
+        // loop's first when it is its last too).
+        let skip = (voice.skip * channels).min(pcm.len());
+        voice.skip -= skip / channels;
+        voice.pcm.extend(&pcm[skip..]);
+        if looping {
+            // The loop's own skip is of its first frame, decoded next: not of
+            // this one, its last.
+            voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+        }
+        if next == 0 {
+            context.set_field(0, 20 + current, 1, 0);
+        }
+        context.set_field(2, 0, 26, next as u32);
+    });
     true
 }
 
@@ -1181,36 +1201,43 @@ fn voice_log(xma: &Xma) {
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
+static DECODER_WOKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("VIVIVI_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (VIVIVI_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("vivivi XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    let thread = DECODER.get_or_init(|| {
+        let priority = std::env::var("VIVIVI_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(1, |p| p.clamp(-2, 2));
+        tracing::info!(priority, "XMA decoder: thread (VIVIVI_XMA_PRIORITY)");
+        std::thread::Builder::new()
+            .name("vivivi XMA decoder".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                if priority != 0 {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                }
+                let mut busy = Vec::new();
+                loop {
+                    DECODER_WOKEN.store(false, std::sync::atomic::Ordering::Release);
+                    #[cfg(feature = "diagnostics")]
+                    voice_log(&xma());
+                    xma().pump(&mut busy);
+                    if DECODER_WOKEN.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
                     }
-                    let mut busy = Vec::new();
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                    // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                    std::thread::park_timeout(std::time::Duration::from_millis(2));
+                }
+            })
+            .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+    });
+    if !DECODER_WOKEN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        thread.unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1652,7 +1679,7 @@ mod tests {
         voice.ended = false;
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
-            slots: vec![Slot { voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()) }],
+            slots: vec![Slot { active: std::sync::atomic::AtomicBool::new(true), voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()) }],
         });
         let context = state.context(0).unwrap();
         context.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
@@ -1800,6 +1827,7 @@ mod tests {
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
             slots: (0..2).map(|_| Slot {
+                active: std::sync::atomic::AtomicBool::new(true),
                 voice: Mutex::new(Some(queued_voice(4))),
                 ring: Mutex::new(Taken::default()),
             }).collect(),

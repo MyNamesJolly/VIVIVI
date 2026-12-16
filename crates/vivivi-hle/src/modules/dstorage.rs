@@ -487,6 +487,10 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
+    /// In-flight address destinations, kept under a separate `RwLock` so
+    /// `pager::destination_in_flight()` never blocks the 24 storage workers
+    /// on `lanes`. Lock order if both are held: `lanes` before `destinations`.
+    destinations: std::sync::RwLock<destinations::Destinations>,
     /// Requests to start, or staging space freed.
     work: Condvar,
     /// A request finished (for full queues and `close`).
@@ -501,7 +505,6 @@ const STAGING: u64 = 32 << 20;
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
-    destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
     next_seq: u64,
@@ -510,6 +513,10 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Number of worker threads currently parked on `Scheduler::work`.
+    sleeping_workers: usize,
+    /// Number of threads currently parked on `Scheduler::finished` (`queue` full or `close_lane`).
+    finished_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -567,16 +574,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
-                    destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
+                    sleeping_workers: 0,
+                    finished_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
                 }),
+                destinations: std::sync::RwLock::new(Default::default()),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -671,15 +680,37 @@ fn work(scheduler: &'static Scheduler) {
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
     scratch_start();
+    let mut flushed_stamps: Vec<Stamp> = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            if !flushed_stamps.is_empty() {
+                drop(lanes);
+                for stamp in flushed_stamps.drain(..) {
+                    stats::status_written(stamp);
+                }
+                lanes = scheduler.lock();
+                continue;
+            }
+            lanes.sleeping_workers += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.sleeping_workers = lanes.sleeping_workers.saturating_sub(1);
             continue;
         };
         drop(lanes);
+        if !flushed_stamps.is_empty() {
+            for stamp in flushed_stamps.drain(..) {
+                stats::status_written(stamp);
+            }
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // Title memory writes for `job` are finished before removing its destination
+        // tracking; doing this outside `scheduler.lock()` avoids nesting `RwLock`
+        // acquisition inside the scheduler mutex.
+        if let Some(dest) = job.request.address_destination() {
+            scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).remove(Some(dest));
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -693,11 +724,26 @@ fn work(scheduler: &'static Scheduler) {
         let asked = stats::lock_asked();
         lanes = scheduler.lock();
         stats::lock_got(asked);
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+        let _ = lanes.finish(&job, result.map(drop), &mut flushed_stamps);
+        let wake_work = std::mem::take(&mut lanes.starved);
+        let wake_finished = lanes.finished_waiters > 0;
+        if wake_work || wake_finished {
+            // Drop lock before notifying condvars (and recording status stats)
+            // to prevent lock-convoy / thundering-herd stalls.
+            drop(lanes);
+            if !flushed_stamps.is_empty() {
+                for stamp in flushed_stamps.drain(..) {
+                    stats::status_written(stamp);
+                }
+            }
+            if wake_work {
+                scheduler.work.notify_all();
+            }
+            if wake_finished {
+                scheduler.finished.notify_all();
+            }
+            lanes = scheduler.lock();
         }
-        scheduler.finished.notify_all();
     }
 }
 
@@ -706,15 +752,20 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         // `VIVIVI_DSTORAGE_FIFO=1`: the oldest submitted read of the class first, whatever its
         // lane; otherwise the lane that has started the fewest bytes.
         let fifo = fifo();
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((if fifo { 0 } else { l.clock }, l.reads.front()?.0, id)))
-            .min()?;
+        let mut best: Option<(u64, usize, u64, u64, u64)> = None;
+        for (&id, l) in &self.lanes {
+            let Some(&(seq, ..)) = l.reads.front() else {
+                continue;
+            };
+            let cand = (self.clock[l.class], l.class, if fifo { 0 } else { l.clock }, seq, id);
+            if best.is_none_or(|b| cand < b) {
+                best = Some(cand);
+            }
+        }
+        let (_, class, _, _, id) = best?;
         let lane = self.lanes.get_mut(&id)?;
         let staging = staging_bytes(&lane.reads.front()?.1);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -740,22 +791,26 @@ impl Lanes {
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>, flushed: &mut Vec<Stamp>) -> Option<(usize, usize)> {
         self.staged -= job.staging;
+        let mut removed = None;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                removed = dest;
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            lane.flush(flushed);
         }
+        removed
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    fn submit(&mut self, id: u64, flushed: &mut Vec<Stamp>) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -767,7 +822,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -784,8 +839,8 @@ impl Lanes {
                 }
             }
         }
-        lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        lane.flush(flushed);
+        self.lanes.values().map(|l| l.reads.len()).sum()
     }
 }
 
@@ -810,7 +865,7 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    fn flush(&mut self, flushed: &mut Vec<Stamp>) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
@@ -826,7 +881,7 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+            flushed.push(status.submitted);
         }
     }
 }
@@ -867,24 +922,44 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.closed = true;
+    let mut to_remove = Vec::new();
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, _) = command
+            && let Some(dest) = r.address_destination()
+        {
+            to_remove.push(dest);
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, _) in lane.reads.drain(..) {
+        if let Some(dest) = r.address_destination() {
+            to_remove.push(dest);
+        }
+    }
+    if !to_remove.is_empty() {
+        let mut dests = scheduler.destinations.write().unwrap_or_else(|e| e.into_inner());
+        for d in to_remove {
+            dests.remove(Some(d));
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters = lanes.finished_waiters.saturating_sub(1);
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    let wake_finished = lanes.finished_waiters > 0;
+    drop(lanes);
+    if wake_finished {
+        scheduler.finished.notify_all();
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -926,7 +1001,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    scheduler.lock().destinations.meets(at, len)
+    scheduler.destinations.read().unwrap_or_else(|e| e.into_inner()).meets(at, len)
 }
 
 // Request options.
@@ -1038,9 +1113,21 @@ fn queue(this: QueueRef, command: Command) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let dest = match &command {
+        Command::Read(r, _) => r.address_destination(),
+        Command::Status(_) => None,
+    };
+    if let Some(d) = dest {
+        scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).add(Some(d));
+    }
+    let mut flushed = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
+            drop(lanes);
+            if let Some(d) = dest {
+                scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).remove(Some(d));
+            }
             return; // closed: dropped (a status releases its array)
         };
         // One slot stays free, as the console's count of empty slots says.
@@ -1050,20 +1137,34 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let added = lane.unsubmitted.len();
+            let depth = lanes.submit(id, &mut flushed);
+            let wake = added.min(lanes.sleeping_workers);
+            drop(lanes);
+            stats::depth(depth);
+            for stamp in flushed.drain(..) {
+                stats::status_written(stamp);
+            }
+            for _ in 0..wake {
+                scheduler.work.notify_one();
+            }
+            lanes = scheduler.lock();
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters = lanes.finished_waiters.saturating_sub(1);
     }
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        drop(lanes);
+        if let Some(d) = dest {
+            scheduler.destinations.write().unwrap_or_else(|e| e.into_inner()).remove(Some(d));
+        }
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
     lane.unsubmitted.push(command);
 }
 
@@ -1074,11 +1175,27 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let mut flushed = Vec::new();
+    let (wake, all, depth) = {
+        let mut lanes = scheduler.lock();
+        let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
+        tracing::trace!(commands = pending, "dstorage: submit");
+        let depth = lanes.submit(id, &mut flushed);
+        let sleeping = lanes.sleeping_workers;
+        let wake = pending.min(sleeping);
+        (wake, wake > 0 && wake >= sleeping, depth)
+    };
+    stats::depth(depth);
+    for stamp in flushed {
+        stats::status_written(stamp);
+    }
+    if all {
+        scheduler.work.notify_all();
+    } else {
+        for _ in 0..wake {
+            scheduler.work.notify_one();
+        }
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1686,12 +1803,13 @@ mod queue_tests {
         assert!(destination_in_flight(at + 64, 32));
 
         let scheduler = scheduler().unwrap();
+        let mut flushed = Vec::new();
         let job = {
             let mut lanes = scheduler.lock();
             // SAFETY: the test holds its newly created queue until `release`.
             let id = unsafe { (*a).state.id };
-            lanes.submit(id);
-            assert!(lanes.destinations.meets(at, 32));
+            let _ = lanes.submit(id, &mut flushed);
+            assert!(scheduler.destinations.read().unwrap().meets(at, 32));
             let job = lanes.start().expect("the submitted read");
             assert_eq!(job.lane, id);
             job
@@ -1699,7 +1817,9 @@ mod queue_tests {
         close(b);
         assert!(!destination_in_flight(at + 64, 32));
         assert!(destination_in_flight(at + 31, 1));
-        scheduler.lock().finish(&job, Err(E_INVALIDARG));
+        if let Some(dest) = scheduler.lock().finish(&job, Err(E_INVALIDARG), &mut flushed) {
+            scheduler.destinations.write().unwrap().remove(Some(dest));
+        }
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
