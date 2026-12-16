@@ -31,6 +31,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        embed_icon();
     }
     // The build the command line and `zip-logs` name: the tag the checkout is
     // at, with -dirty for local changes (`git describe`);
@@ -86,6 +87,53 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
             *newest = (*newest).max(modified(&path));
         }
     }
+}
+
+fn rc() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("rc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return newest;
+        }
+    }
+    "rc".into()
+}
+
+fn embed_icon() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rc_file = manifest.join("vivivi.rc");
+    let ico_file = manifest.join("gtavi.ico");
+    println!("cargo:rerun-if-changed={}", rc_file.display());
+    println!("cargo:rerun-if-changed={}", ico_file.display());
+    if !rc_file.is_file() || !ico_file.is_file() {
+        return;
+    }
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let res = out_dir.join("vivivi.res");
+    let run = Command::new(rc())
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res)
+        .arg(&rc_file)
+        .current_dir(manifest)
+        .output()
+        .unwrap_or_else(|e| panic!("rc.exe did not start: {e}"));
+    assert!(
+        run.status.success(),
+        "rc.exe failed:\n{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    println!("cargo:rustc-link-arg-bins={}", res.display());
 }
 
 fn dxc() -> PathBuf {

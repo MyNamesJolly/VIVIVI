@@ -15774,11 +15774,36 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        let hinst: windows::Win32::Foundation::HINSTANCE = instance.into();
+        let icon = LoadImageW(
+            Some(hinst),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+        let icon_sm = LoadImageW(
+            Some(hinst),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or(icon);
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
+            hInstance: hinst,
             lpszClassName: CLASS,
+            hIcon: icon,
+            hIconSm: icon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
