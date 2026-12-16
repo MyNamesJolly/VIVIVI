@@ -260,6 +260,18 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    texture_with_bytes(host, desc, state).map(|(t, _)| t)
+}
+
+/// As [`texture`], also returning the allocation size reported by the
+/// allocator (avoiding a redundant `GetResourceAllocationInfo` call in the
+/// caller).
+#[track_caller]
+pub(crate) fn texture_with_bytes(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -309,7 +321,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The placement's parts are timed from now on (`d3d12ma/shim.cpp`; asked

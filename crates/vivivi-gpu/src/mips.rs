@@ -227,7 +227,7 @@
 //! texture (`VIVIVI_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -433,6 +433,7 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -441,11 +442,59 @@ struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+/// Backing allocation for a transient mip read buffer (`Memory`): pooled by
+/// power-of-two size class (64 KiB..=16 MiB, bounded at 64 MiB total) so
+/// streaming waves reuse warm, already-committed pages instead of churning
+/// `NtAllocateVirtualMemory` / demand-zero page faults / `NtFreeVirtualMemory`.
+struct MemPool {
+    buckets: [Vec<Box<[u8]>>; 9], // 2^16 (64 KiB) ..= 2^24 (16 MiB)
+    bytes: usize,
+}
+
+impl MemPool {
+    const MIN_SHIFT: u32 = 16;
+    const MAX_SHIFT: u32 = 24;
+    const CAP_BYTES: usize = 64 << 20;
+
+    const fn new() -> Self {
+        Self {
+            buckets: [const { Vec::new() }; 9],
+            bytes: 0,
+        }
+    }
+
+    fn bucket(cap: usize) -> Option<usize> {
+        let shift = cap.trailing_zeros();
+        if (Self::MIN_SHIFT..=Self::MAX_SHIFT).contains(&shift) && cap.is_power_of_two() {
+            Some((shift - Self::MIN_SHIFT) as usize)
+        } else {
+            None
+        }
+    }
+}
+
+static MEM_POOL: Mutex<MemPool> = Mutex::new(MemPool::new());
+
 impl Memory {
-    /// `len` zeroed bytes.
+    /// `len` bytes from the warm pool (reusing already-committed pages), or a
+    /// fresh zeroed allocation for sizes outside the pool. Every byte in
+    /// `[0..len)` is overwritten by storage reads before [`Self::bytes`] is read.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let cap = len.max(1).next_power_of_two().max(1 << MemPool::MIN_SHIFT);
+        let buf = if let Some(b) = MemPool::bucket(cap) {
+            let recycled = {
+                let mut pool = MEM_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.buckets[b].pop().inspect(|v| {
+                    pool.bytes = pool.bytes.saturating_sub(v.len());
+                })
+            };
+            recycled.unwrap_or_else(|| vec![0u8; cap].into_boxed_slice())
+        } else {
+            vec![0u8; len].into_boxed_slice()
+        };
+        let cap = buf.len();
+        let at = Box::into_raw(buf).cast::<u8>();
+        Arc::new(Memory { at, len, cap })
     }
 
     /// The bytes, to read.
@@ -461,8 +510,17 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: the box `zeroed` made (of capacity `self.cap`), freed or recycled only here.
+        let buf = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.cap)) };
+        if let Some(b) = MemPool::bucket(self.cap) {
+            let mut pool = MEM_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.bytes + self.cap <= MemPool::CAP_BYTES {
+                pool.bytes += self.cap;
+                pool.buckets[b].push(buf);
+                return;
+            }
+        }
+        drop(buf);
     }
 }
 
@@ -523,19 +581,21 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload { into: Arc<Hosted>, buffer: crate::texevents::UploadBuf, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
-    /// showing the handle are made again after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    /// showing the handle are made again after them. `loaded` is true only
+    /// for loaded texture handles (`hand_out_loaded`).
+    Shows { handle: u64, hosted: Arc<Hosted>, loaded: bool },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 /// Whether a change's host texture is made on the thread that landed its
 /// last bytes, once they are detiled (`VIVIVI_MIPS_PREMAKE`, on unless
@@ -550,12 +610,22 @@ fn premake() -> bool {
 }
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = queued.len();
+    queued.extend(ops);
+    if queued.len() > before {
+        OPS_NONEMPTY.store(true, Release);
+    }
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    if !OPS_NONEMPTY.load(Acquire) {
+        return Vec::new();
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    OPS_NONEMPTY.store(false, Release);
+    std::mem::take(&mut *queued)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -634,52 +704,76 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
 /// dropped before the thread reaches it is skipped.
 mod ahead {
     use super::Hosted;
-    use std::sync::{Arc, OnceLock, mpsc};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     struct Job(Arc<Hosted>);
     // SAFETY: D3D12 resources are free-threaded (as `Op`).
     unsafe impl Send for Job {}
 
     /// 0 off; 1 mip changes (`1`, `on`, `true`); 2 also loaded textures (`2`, `all`:
-    /// [`super::hand_out_loaded`]'s, made at the drain before).
+    /// [`super::hand_out_loaded`]'s). Defaults to 2 so neither loaded textures nor
+    /// mip-level drops stall the graphics submit thread (`Host::mips_send`).
     fn level() -> u8 {
         static LEVEL: OnceLock<u8> = OnceLock::new();
         *LEVEL.get_or_init(|| {
             let level = match std::env::var("VIVIVI_TEX_AHEAD").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Ok("0" | "off" | "false") => 0,
                 Ok("1" | "on" | "true") => 1,
                 Ok("2" | "all") => 2,
-                _ => 0,
+                _ => 2,
             };
             if level > 0 {
-                tracing::info!(level, "perf: streamed host textures made ahead, on a thread of their own (VIVIVI_TEX_AHEAD; 2: loaded ones too)");
+                tracing::info!(level, "perf: streamed host textures made ahead, on a worker pool (VIVIVI_TEX_AHEAD; 2: loaded ones too)");
             }
             level
         })
     }
 
-    /// Makes `hosted`'s texture on the thread, unless something else has by then or
-    /// nothing holds it any more. `loaded`: a loaded texture's (level 2 only).
+    /// Makes `hosted`'s texture on a 2-thread worker pool, unless something else
+    /// has by then or nothing holds it any more. `loaded`: a loaded texture's
+    /// (level 2 only).
     pub(super) fn make(hosted: &Arc<Hosted>, loaded: bool) {
         if level() < if loaded { 2 } else { 1 } {
             return;
         }
-        static SEND: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
-        let send = SEND.get_or_init(|| {
-            let (send, jobs) = mpsc::channel::<Job>();
-            std::thread::Builder::new()
-                .name("vivivi: mip textures ahead".into())
-                .spawn(move || {
-                    for Job(hosted) in jobs {
-                        if Arc::strong_count(&hosted) > 1 {
-                            hosted.texture(crate::texevents::Maker::Thread);
+        type Shared = (Mutex<VecDeque<Job>>, Condvar);
+        static POOL: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
+        let pool = POOL.get_or_init(|| {
+            let shared: Arc<Shared> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+            let mut spawned = 0usize;
+            for i in 0..2 {
+                let shared = Arc::clone(&shared);
+                let ok = std::thread::Builder::new()
+                    .name(format!("vivivi: mip textures ahead-{i}"))
+                    .spawn(move || {
+                        let (lock, ready) = &*shared;
+                        loop {
+                            let job = {
+                                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                while q.is_empty() {
+                                    q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                                }
+                                q.pop_front()
+                            };
+                            if let Some(Job(hosted)) = job
+                                && Arc::strong_count(&hosted) > 1
+                            {
+                                hosted.texture(crate::texevents::Maker::Thread);
+                            }
                         }
-                    }
-                })
-                .ok()
-                .map(|_| send)
+                    })
+                    .is_ok();
+                if ok {
+                    spawned += 1;
+                }
+            }
+            (spawned > 0).then_some(shared)
         });
-        if let Some(send) = send {
-            let _ = send.send(Job(hosted.clone()));
+        if let Some(shared) = pool {
+            let (lock, ready) = &**shared;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(Job(hosted.clone()));
+            ready.notify_one();
         }
     }
 }
@@ -1618,11 +1712,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    ops.push(Op::Shows { handle, hosted: hosted.clone(), loaded: false });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    OPS_NONEMPTY.store(true, Release);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1718,6 +1813,9 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if self.kept.is_empty() {
+                KEPT_NONEMPTY.store(false, Release);
+            }
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1739,6 +1837,9 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if self.kept.is_empty() {
+                KEPT_NONEMPTY.store(false, Release);
+            }
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1762,8 +1863,12 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_NONEMPTY.store(true, Release);
         add(KEPT_ENTERED, 1);
-        self.trim();
+        let mut evicted = Vec::new();
+        self.trim_collecting(&mut evicted);
+        // (Caller holds MIPS; `Hosted::drop` offloads D3D12 release via `retire_release`.)
+        drop(evicted);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -1772,26 +1877,28 @@ impl Store {
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
-    fn trim(&mut self) {
+    fn trim_collecting(&mut self, evicted: &mut Vec<Stored>) {
         if self.kept.is_empty() {
+            KEPT_NONEMPTY.store(false, Release);
             return;
         }
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted);
             return;
         }
         self.looked = Some(frame);
+        TRIM_FRAME.store(frame, Release);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted);
             return;
         };
         self.limit = kept_limit(f.target(), kept_cap());
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, evicted);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1800,14 +1907,14 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, evicted) else { break };
             free += bytes;
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, evicted: &mut Vec<Stored>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, evicted).is_none() {
                 break;
             }
         }
@@ -1815,16 +1922,21 @@ impl Store {
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, evicted: &mut Vec<Stored>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        if self.kept.is_empty() {
+            KEPT_NONEMPTY.store(false, Release);
+        }
+        self.going.push_back((crate::host::started(), frame, bytes));
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        evicted.push(s);
+        Some(bytes)
     }
 }
 
@@ -1881,10 +1993,24 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+static KEPT_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`). Skips `MIPS` completely when nothing is kept or
+/// this frame was already trimmed (note `Store::release` already enforces
+/// `trim_to_limit` whenever a new texture enters the kept store).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    if !KEPT_NONEMPTY.load(Acquire) {
+        return;
+    }
+    let frame = crate::frame::current();
+    if TRIM_FRAME.load(Acquire) == frame {
+        return;
+    }
+    let mut evicted = Vec::new();
+    with_mips(|m| m.store.trim_collecting(&mut evicted));
+    drop(evicted);
 }
 
 /// Diagnostics builds with `VIVIVI_KEPT_CHECK=1` (read once): a change
@@ -1972,8 +2098,9 @@ struct Loading {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    buffer: ID3D12Resource,
+    /// Keeps the memory mapped (and returns pooled arenas once released).
+    #[allow(dead_code)]
+    buffer: crate::texevents::UploadBuf,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -2058,7 +2185,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+            ops.push(Op::Shows { handle: 0, hosted: hosted.clone(), loaded: true });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {
@@ -2082,6 +2209,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            OPS_NONEMPTY.store(true, Release);
         }
         handle
     });
@@ -2093,6 +2221,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
+    if !is_handle(handle) {
+        return false;
+    }
     with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
 }
 
@@ -2104,6 +2235,9 @@ pub fn is_loaded(handle: u64) -> bool {
 /// when the front end first says is counted. Idempotent; a handle of the
 /// other kind, or one not known, is left alone.
 pub fn field_names(handle: u64, names: bool) {
+    if !is_handle(handle) {
+        return;
+    }
     with_mips(|m| {
         let Ok(r) = record(m, handle) else { return };
         let Some(l) = r.loaded.as_mut() else { return };
@@ -2312,15 +2446,27 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+/// Batched version of [`sent`]: acquires `MIPS` once for all loaded handles
+/// in a drain and drops their `Unsent` upload buffers outside `MIPS`.
+pub(crate) fn sent_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let dropped: Vec<Unsent> = with_mips(|m| {
+        let mut out = Vec::new();
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                if let Some(u) = l.unsent.take() {
+                    out.push(u);
+                }
+                l.sent = true;
+            }
         }
+        out
     });
+    drop(dropped);
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -2336,7 +2482,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = vivivi_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Image(CpuImage),
-        Upload(ID3D12Resource, *const u8, Plan),
+        Upload(crate::texevents::UploadBuf, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {

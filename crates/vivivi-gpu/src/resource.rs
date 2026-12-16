@@ -3021,11 +3021,37 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
+#[allow(dead_code)]
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    placed_host_texture_bytes(desc).map(|(t, _)| t)
+}
+
+/// As [`placed_host_texture`], also returning the allocation size reported
+/// by `crate::texheap` so callers do not need a redundant
+/// `GetResourceAllocationInfo` driver call.
+pub(crate) fn placed_host_texture_bytes(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
     const COPY_DEST: u32 = 0x400;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
     // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    let desc = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let d = host_desc(&desc);
+    if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _zone = vivivi_tracy::zone!("host texture: placed in a heap");
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32);
+    let (texture, bytes) = crate::texheap::texture_with_bytes(host, (&raw const d).cast(), state)?;
+    crate::host::name(&texture, || {
+        format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+    });
+    crate::host::note_texture("placed texture", &texture);
+    Some((texture, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a

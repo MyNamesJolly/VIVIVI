@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -188,6 +188,74 @@ impl Shape {
             start < to && start + self.len.max(1) > from
         }
     }
+
+    /// Total byte span from `start` covering all runs.
+    fn span(&self) -> u64 {
+        if self.runs.len() > 1 {
+            self.runs.iter().map(|&(at, len)| at.saturating_add(len)).max().unwrap_or(self.len).max(1)
+        } else {
+            self.len.max(1)
+        }
+    }
+}
+
+/// Lock-free 64 KiB-page refcount filter over non-mip-handle `Registry::entries`
+/// so [`ours`] skips acquiring `REGISTRY` + `floor::locks()` when a dstorage or
+/// relay write touches title memory with no overlapping tracked placed texture.
+const ENTRIES_HASH_LEN: usize = 8192;
+const ENTRIES_MAX_PAGES: u64 = 256; // 16 MiB
+static ENTRIES_HASH: [AtomicU32; ENTRIES_HASH_LEN] = [const { AtomicU32::new(0) }; ENTRIES_HASH_LEN];
+static ENTRIES_LARGE: AtomicU32 = AtomicU32::new(0);
+
+fn entries_filter_add(address: u64, span: u64) {
+    if crate::mips::is_handle(address) {
+        return;
+    }
+    let first = address >> 16;
+    let last = address.saturating_add(span.max(1) - 1) >> 16;
+    if last.saturating_sub(first) >= ENTRIES_MAX_PAGES {
+        ENTRIES_LARGE.fetch_add(1, Release);
+        return;
+    }
+    for b in first..=last {
+        ENTRIES_HASH[(b as usize) & (ENTRIES_HASH_LEN - 1)].fetch_add(1, Release);
+    }
+}
+
+fn entries_filter_sub(address: u64, span: u64) {
+    if crate::mips::is_handle(address) {
+        return;
+    }
+    let first = address >> 16;
+    let last = address.saturating_add(span.max(1) - 1) >> 16;
+    if last.saturating_sub(first) >= ENTRIES_MAX_PAGES {
+        ENTRIES_LARGE.fetch_sub(1, Release);
+        return;
+    }
+    for b in first..=last {
+        ENTRIES_HASH[(b as usize) & (ENTRIES_HASH_LEN - 1)].fetch_sub(1, Release);
+    }
+}
+
+#[inline]
+fn entries_may_meet(start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
+    if ENTRIES_LARGE.load(Acquire) != 0 {
+        return true;
+    }
+    let first = start >> 16;
+    let last = (end - 1) >> 16;
+    if last.saturating_sub(first) >= 64 {
+        return true;
+    }
+    for b in first..=last {
+        if ENTRIES_HASH[(b as usize) & (ENTRIES_HASH_LEN - 1)].load(Acquire) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// The footprints of the subresources from `first` on of a texture with
@@ -577,14 +645,17 @@ impl Hosted {
                 let _zone = vivivi_tracy::zone!("texture events: a host texture for the placement");
                 let _timed = crate::slowframes::time(crate::slowframes::Part::TexMake);
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, bytes)) = crate::resource::placed_host_texture_bytes(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                // SAFETY: plain query on a live resource.
+                let made = unsafe { texture.GetDesc() };
+                let bytes = if bytes != 0 {
+                    bytes
+                } else {
+                    // SAFETY: fallback only if allocator reported 0.
+                    unsafe { host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes }
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
@@ -673,8 +744,8 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; release COM object on background reaper.
+        crate::host::retire_release(bytes as usize, texture);
     }
 }
 
@@ -769,6 +840,7 @@ impl Registry {
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
         if let Some(e) = self.entries.remove(&address) {
+            entries_filter_sub(address, e.shape.span());
             e.hosted.leave();
         }
         if !self.waiting.is_empty()
@@ -832,7 +904,7 @@ enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    Read(Option<(UploadBuf, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -967,7 +1039,14 @@ fn read_late(late: &Late, by_drain: bool) {
 fn tex_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        let n = std::env::var("VIVIVI_TEX_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(4);
+        let n = match std::env::var("VIVIVI_TEX_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(v) => v.min(4),
+            None => {
+                let logical = std::thread::available_parallelism().map_or(4, |c| c.get());
+                let auto = texture_worker_count(logical);
+                if auto > 1 { auto } else { 0 }
+            }
+        };
         if n != 0 {
             tracing::info!(n, "perf: textures read and detiled by a pool of workers (VIVIVI_TEX_WORKERS)");
         }
@@ -1068,8 +1147,62 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
-struct Arena {
+/// Persistently-mapped 32 MiB upload arena pooled across bursts so rotating
+/// upload memory does not trigger `CreatePlacedResource` + `Map` + 8,192
+/// demand-zero page faults every 32 MiB.
+struct RawArena {
     buffer: ID3D12Resource,
+    data: *mut u8,
+}
+// SAFETY: D3D12 upload buffers are free-threaded; exclusive ownership while pooled.
+unsafe impl Send for RawArena {}
+
+struct PooledArena {
+    raw: Option<RawArena>,
+}
+// SAFETY: `raw` is only taken in `Drop` when the last `Arc` is released.
+unsafe impl Send for PooledArena {}
+unsafe impl Sync for PooledArena {}
+
+const MAX_FREE_ARENAS: usize = 4;
+static FREE_ARENAS: Mutex<Vec<RawArena>> = Mutex::new(Vec::new());
+
+impl Drop for PooledArena {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            let mut free = FREE_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            let overflow = if free.len() < MAX_FREE_ARENAS {
+                free.push(raw);
+                None
+            } else {
+                Some(raw)
+            };
+            drop(free);
+            drop(overflow);
+        }
+    }
+}
+
+/// Reference to an upload buffer (either a standalone buffer or a slice of a
+/// pooled 32 MiB upload arena). Dropping the last `UploadBuf` from a retired
+/// arena returns the still-mapped buffer to [`FREE_ARENAS`].
+#[derive(Clone)]
+pub(crate) struct UploadBuf {
+    resource: ID3D12Resource,
+    _arena: Option<Arc<PooledArena>>,
+}
+// SAFETY: D3D12 resources are free-threaded and `PooledArena` is `Send + Sync`.
+unsafe impl Send for UploadBuf {}
+unsafe impl Sync for UploadBuf {}
+
+impl UploadBuf {
+    pub(crate) fn resource(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+}
+
+struct Arena {
+    buf: UploadBuf,
     data: *mut u8,
     used: u64,
 }
@@ -1093,6 +1226,12 @@ struct Queue {
 // only by the thread that cut the piece.
 unsafe impl Send for Queue {}
 
+/// Lock-free mirrors of whether `Queue` has pending drain work (`uploads`,
+/// `mirrors`, or `unbind`) or pending `objects` so `take()` / `take_objects()`
+/// skip `QUEUE.lock()` on empty submissions.
+static QUEUE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static OBJECTS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
 /// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
 /// that many bytes, or a new arena.
 enum Want {
@@ -1102,13 +1241,13 @@ enum Want {
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
-    Own(ID3D12Resource, *mut u8),
+    Own(UploadBuf, *mut u8),
     Arena(Arena),
 }
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (UploadBuf, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -1117,12 +1256,22 @@ fn make_upload(want: Want) -> Option<Made> {
     Some(match want {
         Want::Own(len) => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
+            Made::Own(UploadBuf { resource: buffer, _arena: None }, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            let raw = FREE_ARENAS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let raw = match raw {
+                Some(raw) => raw,
+                None => {
+                    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+                    crate::host::name(&buffer, || "texture events' upload memory".into());
+                    RawArena { buffer, data }
+                }
+            };
+            let data = raw.data;
+            let resource = raw.buffer.clone();
+            let pooled = Arc::new(PooledArena { raw: Some(raw) });
+            Made::Arena(Arena { buf: UploadBuf { resource, _arena: Some(pooled) }, data, used: 0 })
         }
     })
 }
@@ -1154,7 +1303,7 @@ impl Queue {
         let at = a.used;
         a.used += len;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        Ok(((a.buf.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
 
@@ -1481,6 +1630,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            let new_span = shape.span();
             let replaced = r.entries.insert(
                 address,
                 Entry {
@@ -1496,7 +1646,9 @@ pub(crate) fn placed(view: &View) {
                     chain,
                 },
             );
+            entries_filter_add(address, new_span);
             if let Some(old) = replaced {
+                entries_filter_sub(address, old.shape.span());
                 old.hosted.leave();
             }
             told(address);
@@ -1520,7 +1672,10 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| {
+            q.uploads.push(Pending { late: late.clone(), frame });
+            QUEUE_NONEMPTY.store(true, Release);
+        });
         let _zone = vivivi_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -1544,7 +1699,10 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 /// The record of an event was written at `handle` ([`slot_writing`]): its
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
-    with_queue(|q| q.mirrors.push(handle));
+    with_queue(|q| {
+        q.mirrors.push(handle);
+        QUEUE_NONEMPTY.store(true, Release);
+    });
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
@@ -2312,10 +2470,30 @@ const LINGER_FRAMES: u64 = 2;
 /// held on it until its copy runs before every reader), or else until
 /// submission `number` and every one before it have finished and
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+#[allow(dead_code)]
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
     LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
     LINGERING.fetch_add(1, Relaxed);
+}
+
+/// Batched [`linger`]: appends every `(handle, hosted)` under a single `LINGER`
+/// lock acquisition.
+pub(crate) fn linger_batch(items: Vec<(u64, Arc<Hosted>)>, number: u64) {
+    if items.is_empty() {
+        return;
+    }
+    let count = items.len() as u64;
+    let frame = crate::frame::current();
+    add(LINGER_BEGUN, count);
+    {
+        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+        all.reserve(items.len());
+        for (handle, hosted) in items {
+            all.push((number, frame, handle, hosted));
+        }
+    }
+    LINGERING.fetch_add(count, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -2471,19 +2649,29 @@ pub(crate) fn slot_freed(handle: u64) {
         r.forget_slot(handle);
         // (One released before is with the drain or lingers already.)
         if let Some(hosted) = &shows {
-            with_queue(|q| q.unbind.push((handle, hosted.clone())));
+            with_queue(|q| {
+                q.unbind.push((handle, hosted.clone()));
+                QUEUE_NONEMPTY.store(true, Release);
+            });
         }
         let showed = shows.or(lingering);
         // Under the registry's lock: a making judges the slot under it too.
-        let mut freed = freed();
-        if freed.contains_key(&handle) {
-            // Freed again while held back from the pool: the title freed
-            // it twice (must be 0).
-            add(FREED_RENEWED, 1);
-        } else if let Some(hosted) = &showed {
-            freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
-            FREED_COUNT.fetch_add(1, Relaxed);
-            add(FREED_BEGUN, 1);
+        // Skip locking FREED altogether when the slot showed no tracked texture
+        // (all buffer views and non-registry slots); diagnostics builds still
+        // check for double-frees.
+        let need_freed = showed.is_some() || cfg!(feature = "diagnostics");
+        if need_freed {
+            let mut freed = freed();
+            if freed.contains_key(&handle) {
+                // Freed again while held back from the pool: the title freed
+                // it twice (must be 0).
+                add(FREED_RENEWED, 1);
+            } else if let Some(hosted) = &showed {
+                freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
+                FREED_HASH[freed_bucket(handle)].fetch_add(1, Release);
+                FREED_COUNT.fetch_add(1, Release);
+                add(FREED_BEGUN, 1);
+            }
         }
         showed.is_some()
     });
@@ -2505,30 +2693,55 @@ pub(crate) fn slot_freed(handle: u64) {
 /// made from its record, which names no view (null), before the texture it
 /// showed is let go. After the push the pool may give the slot to a view on
 /// any thread, whose making finds no hold and is made as from nothing.
-pub(crate) fn slot_returning(handle: u64) {
-    if FREED_COUNT.load(Relaxed) == 0 {
-        return;
+/// Batch version of `slot_returning` for `slotfree::finish_send`: acquires
+/// `FREED` at most once for the whole batch, mirrors each released slot outside
+/// `FREED`, and returns the dropped `Hosted` handles so the caller can drop
+/// them after pushing slots back.
+pub(crate) fn slots_returning(handles: &[u64]) -> Vec<Arc<Hosted>> {
+    if FREED_COUNT.load(Acquire) == 0 {
+        return Vec::new();
     }
-    let Some(f) = freed().remove(&handle) else { return };
-    FREED_COUNT.fetch_sub(1, Relaxed);
-    add(FREED_ENDED, 1);
-    #[cfg(feature = "diagnostics")]
+    let mut hits: Vec<(u64, Freed)> = Vec::new();
     {
-        let subs = crate::host::started().saturating_sub(f.began);
-        let frames = crate::frame::current().saturating_sub(f.frame);
-        add(FREED_SUBMISSIONS, subs);
-        add(FREED_FRAMES, frames);
-        FREED_MOST[0].fetch_max(subs, Relaxed);
-        FREED_MOST[1].fetch_max(frames, Relaxed);
+        let mut all = freed();
+        for &handle in handles {
+            if FREED_HASH[freed_bucket(handle)].load(Relaxed) == 0 {
+                continue;
+            }
+            if let Some(f) = all.remove(&handle) {
+                FREED_HASH[freed_bucket(handle)].fetch_sub(1, Release);
+                FREED_COUNT.fetch_sub(1, Release);
+                add(FREED_ENDED, 1);
+                hits.push((handle, f));
+            }
+        }
     }
-    crate::descriptor::mirror_now(handle);
-    drop(f);
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(feature = "diagnostics")]
+    let (now_started, now_frame) = (crate::host::started(), crate::frame::current());
+    let mut keep = Vec::with_capacity(hits.len());
+    for (handle, f) in hits {
+        #[cfg(feature = "diagnostics")]
+        {
+            let subs = now_started.saturating_sub(f.began);
+            let frames = now_frame.saturating_sub(f.frame);
+            add(FREED_SUBMISSIONS, subs);
+            add(FREED_FRAMES, frames);
+            FREED_MOST[0].fetch_max(subs, Relaxed);
+            FREED_MOST[1].fetch_max(frames, Relaxed);
+        }
+        crate::descriptor::mirror_now(handle);
+        keep.push(f.showed);
+    }
+    keep
 }
 
 /// A title slot the title freed ([`slot_freed`]) while it showed a texture
 /// of the registry or a released one: its host slot keeps showing that
 /// texture ([`freed_held`]) until `crate::slotfree` gives the slot back to
-/// the title's pool ([`slot_returning`]).
+/// the title's pool ([`slots_returning`]).
 struct Freed {
     /// Submissions started and the frame at the free.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2536,7 +2749,6 @@ struct Freed {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
     /// The texture the slot shows, kept alive while it does.
-    #[allow(dead_code)]
     showed: Arc<Hosted>,
 }
 
@@ -2545,6 +2757,16 @@ struct Freed {
 static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Lock-free 4096-bucket refcount filter over `FREED` keys (records are 32 B
+/// aligned) so `HostHeap::make_from` skips locking `FREED` for unheld slots.
+const FREED_HASH_LEN: usize = 4096;
+static FREED_HASH: [AtomicU32; FREED_HASH_LEN] = [const { AtomicU32::new(0) }; FREED_HASH_LEN];
+
+#[inline]
+fn freed_bucket(handle: u64) -> usize {
+    ((handle >> 5) as usize) & (FREED_HASH_LEN - 1)
+}
+
 /// Diagnostics, since the last line: the most submissions and frames a
 /// freed slot was held for.
 #[cfg(feature = "diagnostics")]
@@ -2559,15 +2781,8 @@ fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
 /// being made from the record there now, naming `view` (none: no view, as
 /// after the free). Asked by every making that would change the slot,
 /// before anything else is judged.
-///
-/// While the hold stands `crate::slotfree` keeps the slot from the title's
-/// pool, so the record names no view and the slot is kept: lists that pick
-/// it by an index from before the free may still run, and the console's
-/// slot names the old memory for them. A view there would be the title's
-/// write into a slot it freed (counted, must be 0): the hold ends and the
-/// slot is made from it, as the console's slot shows it from the write on.
 pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bool {
-    if FREED_COUNT.load(Relaxed) == 0 {
+    if FREED_COUNT.load(Acquire) == 0 || FREED_HASH[freed_bucket(handle)].load(Acquire) == 0 {
         return false;
     }
     let mut all = freed();
@@ -2576,7 +2791,8 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
     }
     if view.is_some() {
         all.remove(&handle);
-        FREED_COUNT.fetch_sub(1, Relaxed);
+        FREED_HASH[freed_bucket(handle)].fetch_sub(1, Release);
+        FREED_COUNT.fetch_sub(1, Release);
         add(FREED_WRITTEN, 1);
         return false;
     }
@@ -2668,43 +2884,57 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// Batched version of `handle_sent` + `slots_showing` for `Host::mips_send`:
+/// acquires `REGISTRY` once for all shown handles in a drain, updates waiting
+/// entries, records `told()` for replaced entries, and returns all title view
+/// slots that need remaking.
+pub(crate) fn handles_sent_and_slots(shows: &[(u64, Arc<Hosted>, bool)], number: u64) -> Vec<u64> {
+    if shows.is_empty() {
+        return Vec::new();
+    }
+    for (_, hosted, _) in shows {
+        hosted.set_sent(number);
+    }
+    let (replaced_handles, slots) = with_registry(|r| {
+        let mut replaced = Vec::new();
+        let mut out_slots = Vec::new();
+        for (handle, hosted, _) in shows {
+            if let Some(waiting) = r.waiting.get_mut(handle)
+                && let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted))
+            {
+                let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+                if waiting.is_empty() {
+                    r.waiting.remove(handle);
+                }
+                if let Some(entry) = ahead.pop() {
+                    add(HANDLE_PASSED, ahead.len() as u64);
+                    for e in ahead {
+                        e.hosted.leave();
+                    }
+                    if let Some(shown) = r.entries.get_mut(handle) {
+                        std::mem::replace(shown, entry).hosted.leave();
+                        add(HANDLE_SENT, 1);
+                        replaced.push(*handle);
+                    } else {
+                        entry.hosted.leave();
+                    }
+                }
+            }
+            if let Some(v) = r.by_address.get(handle) {
+                out_slots.extend(v.iter().map(|(h, _)| *h));
+            }
         }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
+        (replaced, out_slots)
     });
-    if made {
+    for handle in replaced_handles {
         told(handle);
     }
-}
-
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+    slots
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+pub(crate) fn upload_memory(len: u64) -> Option<(UploadBuf, u64, *mut u8)> {
     upload_then(len, |_| true, |_, cut| cut)
 }
 
@@ -2757,7 +2987,10 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
-            q.unbind.extend(unbind);
+            if !unbind.is_empty() {
+                q.unbind.extend(unbind);
+                QUEUE_NONEMPTY.store(true, Release);
+            }
         });
         gone.len() as u64
     })
@@ -2772,6 +3005,9 @@ pub(crate) fn ours(at: usize, len: usize) {
     }
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
+        if !entries_may_meet(start, end) {
+            continue;
+        }
         with_registry(|r| {
             let hit = r.meeting(start, end);
             if hit.is_empty() {
@@ -2796,6 +3032,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
                         frame: crate::frame::current(),
                     });
+                    QUEUE_NONEMPTY.store(true, Release);
                 }
             });
         });
@@ -2834,7 +3071,7 @@ pub(crate) struct ObjectUpload {
     pub(crate) host: Arc<crate::resource::HostTexture>,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: UploadBuf,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -3436,7 +3673,10 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| {
+                q.objects.push(ObjectUpload { host: host.clone(), buffer, copies });
+                OBJECTS_NONEMPTY.store(true, Release);
+            });
             fed.push((resource, host));
         }
     });
@@ -3671,7 +3911,13 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    if !OBJECTS_NONEMPTY.load(Acquire) {
+        return Vec::new();
+    }
+    with_queue(|q| {
+        OBJECTS_NONEMPTY.store(false, Release);
+        std::mem::take(&mut q.objects)
+    })
 }
 
 /// An upload a drain records.
@@ -3679,7 +3925,7 @@ pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    from: Option<(UploadBuf, u64, Arc<Shape>)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3687,7 +3933,7 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
+    pub(crate) fn buffer(&self) -> Option<UploadBuf> {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
@@ -3706,7 +3952,7 @@ impl Upload {
                 (sub, footprint)
             })
             .collect();
-        Some((buffer, copies))
+        Some((buffer.resource(), copies))
     }
 }
 
@@ -3761,6 +4007,9 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    if !QUEUE_NONEMPTY.load(Acquire) {
+        return None;
+    }
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
@@ -3788,9 +4037,11 @@ pub(crate) fn take() -> Option<Drained> {
                 return None;
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                QUEUE_NONEMPTY.store(false, Release);
                 return Some(None);
             }
             q.bytes = 0;
+            QUEUE_NONEMPTY.store(false, Release);
             Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
