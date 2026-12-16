@@ -106,14 +106,15 @@ fn fingerprint() -> Option<String> {
 /// streaming, storage, telemetry, windowing, or run-specific paths (none of
 /// which alter pipeline blob keys or shader translations).
 fn counted_switch(name: &str) -> bool {
-    const RUN_ONLY: [&str; 54] = [
+    const RUN_ONLY: [&str; 57] = [
         "LOG", "DIR", "CSV", "RECT", "CAPTURE", "INPUT", "OUT", "FILE", "PATH", "SAVE", "DUMP",
         "PHASE_", "MODEL_", "MIP_", "MIPS_", "DSTORAGE_", "FLOOR_", "STREAM_", "SAMPLE",
         "TICK_GAPS", "DISPLAY_GAPS", "QUAD_LATER", "PAGER_", "HEAP_HOLD", "PACE_",
         "SLOW_FRAMES", "FRAME_RATE", "CARD_TIMES", "FEED_", "GLOBAL_TABLE", "TRANSIENT_",
         "KEEP_ONCE", "RENDER_PRIORITY", "TEX_", "PIECES_", "LOCK_", "SUBRENDER",
-        "RECORD_PRIORITY", "XMA_", "OPUS", "DISCORD", "CORES",
+        "RECORD_PRIORITY", "XMA_", "APU_", "OPUS", "DISCORD", "CORES",
         "COPIES_FIRST", "COPY_SIGNAL_EARLY", "RT_SCRATCH", "RT_MARKS", "RT_CACHE", "FED_GPU_UPLOAD",
+        "MEMO_SLOTS", "CARRY_MOVED",
         "CONTROLS", "DISPLAY_MODE", "NO_ADVISOR", "NO_MODS", "RESOLUTION", "UPSCALER",
     ];
     name.strip_prefix("VIVIVI_").is_some_and(|rest| !RUN_ONLY.iter().any(|w| rest.contains(w)))

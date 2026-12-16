@@ -183,11 +183,14 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     Ok((ptr, apu))
 }
 
+static HEAP_FREE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn heap_free(ptr: *mut u8) {
     let mut heap = lock(&HEAP);
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
         return;
     };
+    HEAP_FREE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
@@ -359,15 +362,66 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 }
 
 /// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
+/// them all. Uses a tiny thread-local cache invalidated on `heap_free` so the
+/// XMA decoder thread avoids locking `HEAP` on every block.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    #[derive(Clone, Copy, Default)]
+    struct Entry {
+        apu: u32,
+        size: usize,
+        host: usize,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, [Entry; 4], usize)> =
+            const { std::cell::RefCell::new((u64::MAX, [Entry { apu: 0, size: 0, host: 0 }; 4], 0)) };
+    }
+    let epoch = HEAP_FREE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let hit = CACHE.with(|cell| {
+        let c = cell.borrow();
+        if c.0 != epoch {
+            return None;
+        }
+        for e in &c.1 {
+            if e.size != 0 && apu >= e.apu {
+                let offset = (apu - e.apu) as usize;
+                if heap_range_fits(e.size, offset, len) {
+                    return Some(e.host + offset);
+                }
+            }
+        }
+        None
+    });
+    if let Some(ptr) = hit {
+        // SAFETY: inside a live heap block (no `heap_free` since `epoch`).
+        return Some(unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) });
+    }
+    let (start, host, size) = {
+        let heap = lock(&HEAP);
+        let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+        let size = heap.blocks[&host].size;
+        (start, host, size)
+    };
     let offset = (apu - start) as usize;
-    heap_range_fits(heap.blocks[&host].size, offset, len)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    if !heap_range_fits(size, offset, len) {
+        return None;
+    }
+    let epoch_after = HEAP_FREE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if epoch_after == epoch {
+        CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            if c.0 != epoch {
+                c.0 = epoch;
+                c.1 = [Entry::default(); 4];
+                c.2 = 0;
+            }
+            let idx = c.2 & 3;
+            c.1[idx] = Entry { apu: start, size, host };
+            c.2 = c.2.wrapping_add(1);
+        });
+    }
+    // SAFETY: inside a live heap block, which the title and the audio
+    // hardware share like on the console.
+    Some(unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -980,11 +1034,46 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
         return false;
     };
-    for pair in out.as_chunks_mut::<2>().0 {
-        let sample = voice.pcm.pop_front().unwrap_or(0);
-        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-        pair.copy_from_slice(&sample.to_le_bytes());
+    let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
+    let (a, b) = voice.pcm.as_slices();
+    let n_a = a.len().min(take);
+    let n_b = take - n_a;
+    let mut peak = voice.trace.peak;
+    if cfg!(target_endian = "little") {
+        // SAFETY: `a[..n_a]` and `b[..n_b]` are valid little-endian i16 slices,
+        // and `take * 2 <= BLOCK_BYTES`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr().cast::<u8>(), out.as_mut_ptr(), n_a * 2);
+            if n_b > 0 {
+                std::ptr::copy_nonoverlapping(
+                    b.as_ptr().cast::<u8>(),
+                    out.as_mut_ptr().add(n_a * 2),
+                    n_b * 2,
+                );
+            }
+        }
+        for &s in &a[..n_a] {
+            peak = peak.max(s.saturating_abs());
+        }
+        for &s in &b[..n_b] {
+            peak = peak.max(s.saturating_abs());
+        }
+        if take < SAMPLES_PER_BLOCK {
+            out[take * 2..].fill(0);
+        }
+    } else {
+        let mut idx = 0usize;
+        for &s in a[..n_a].iter().chain(&b[..n_b]) {
+            peak = peak.max(s.saturating_abs());
+            out[idx..idx + 2].copy_from_slice(&s.to_le_bytes());
+            idx += 2;
+        }
+        if idx < BLOCK_BYTES {
+            out[idx..].fill(0);
+        }
     }
+    voice.trace.peak = peak;
+    voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
     true
