@@ -539,8 +539,6 @@ struct Lower<'a> {
     ir_heap_slot_cse: HashMap<(usize, u8, V, u32, Option<V>, bool), V>,
     ir_shifts: HashMap<(usize, Site, u8), V>,
     ir_shift_by_index: HashMap<(usize, bool, V), V>,
-    ir_strides: HashMap<(usize, Site, u8), V>,
-    ir_constants: HashMap<(usize, Site, u8), (V, V)>,
     /// Linear-chain tracker so `begin_guarded`/`end_guarded` splits keep sharing caches.
     chain_id: usize,
     chain_block: usize,
@@ -4190,8 +4188,6 @@ impl<'a> Lower<'a> {
             ir_heap_slot_cse: HashMap::default(),
             ir_shifts: HashMap::default(),
             ir_shift_by_index: HashMap::default(),
-            ir_strides: HashMap::default(),
-            ir_constants: HashMap::default(),
             chain_id: 0,
             chain_block: 0,
             guard_depth: 0,
@@ -10515,23 +10511,11 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, true) {
             return Err("a constant view chosen between a table's and another descriptor");
         }
-        let was_ir_spine = self.on_ir_spine();
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
                 let key = (self.current_scope(), *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
-                }
-                let mut dom = self.cur_ir;
-                for _ in 0..16 {
-                    if let Some(&found) = self.ir_constants.get(&(dom, *load, *first)) {
-                        return Ok(Some(found));
-                    }
-                    let next = self.idom.get(dom).copied().unwrap_or(usize::MAX);
-                    if next == dom || next == usize::MAX {
-                        break;
-                    }
-                    dom = next;
                 }
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
@@ -10558,9 +10542,6 @@ impl<'a> Lower<'a> {
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((self.current_scope(), *load, *first), (h, at));
-            if was_ir_spine && self.on_ir_spine() {
-                self.ir_constants.insert((self.cur_ir, *load, *first), (h, at));
-            }
         }
         Ok(Some((h, at)))
     }
@@ -10753,18 +10734,6 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
         }
-        let mut dom = self.cur_ir;
-        for _ in 0..16 {
-            if let Some(&v) = self.ir_strides.get(&(dom, *load, *first)) {
-                return Ok(Some(v));
-            }
-            let next = self.idom.get(dom).copied().unwrap_or(usize::MAX);
-            if next == dom || next == usize::MAX {
-                break;
-            }
-            dom = next;
-        }
-        let was_ir_spine = self.on_ir_spine();
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
@@ -10775,8 +10744,6 @@ impl<'a> Lower<'a> {
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
-        // `slot` is clamped to `SLOT_STRIDES_COUNT - 1`, so `byte` stays below 8 MiB < 2 GiB.
-        self.s.unclamped.insert(h);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -10791,9 +10758,6 @@ impl<'a> Lower<'a> {
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         self.strides.insert(key, v);
-        if was_ir_spine && self.on_ir_spine() {
-            self.ir_strides.insert((self.cur_ir, *load, *first), v);
-        }
         Ok(Some(v))
     }
 

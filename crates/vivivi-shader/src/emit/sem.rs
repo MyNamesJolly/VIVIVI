@@ -513,27 +513,6 @@ impl Sem<'_> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
-        // Fast path: when two operands are non-NaN float constants `c_lo <= c_hi`,
-        // `med3(x, c_lo, c_hi)` is bit-identical to `FMin(FMax(x, c_lo), c_hi)`
-        // (including `x = NaN -> c_lo == least`). For `[+0.0, 1.0]`, emit a single
-        // DXIL `Saturate` (opcode 7), which folds into RDNA 2's free `clamp` modifier.
-        let ka = self.s.m.f32_const(a).filter(|x| !x.is_nan());
-        let kb = self.s.m.f32_const(b).filter(|x| !x.is_nan());
-        let k3 = self.s.m.f32_const(third).filter(|x| !x.is_nan());
-        let const_bounds = match (ka, kb, k3) {
-            (Some(x), Some(y), None) => Some((third, x, y, a, b)),
-            (Some(x), None, Some(y)) => Some((b, x, y, a, third)),
-            (None, Some(x), Some(y)) => Some((a, x, y, b, third)),
-            _ => None,
-        };
-        if let Some((x, c0, c1, v0, v1)) = const_bounds {
-            let (lo_f, hi_f, lo_v, hi_v) = if c0 <= c1 { (c0, c1, v0, v1) } else { (c1, c0, v1, v0) };
-            if lo_f.to_bits() == 0x0000_0000 && hi_f.to_bits() == 0x3F80_0000 {
-                return self.unary(7, x);
-            }
-            let clamped_lo = self.binary(35, x, lo_v);
-            return self.binary(36, clamped_lo, hi_v);
-        }
         let c = self.c;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -3316,8 +3295,6 @@ impl Sem<'_> {
                 let two = o.shader().m.i32(2);
                 let byte = o.shader().m.bin(c, Bin::Shl, index, two);
                 let h = o.shader().root_srv_handle(super::shader::SLOT_TABLES);
-                // `byte = (addr >> 5) << 2` has mathematical max 0x1FFF_FFFC (512 MiB < 2 GiB).
-                o.shader().unclamped.insert(h);
                 let iu = o.shader().m.undef(i32t);
                 let mask = o.shader().m.i8(1);
                 let align = o.shader().m.i32(4);

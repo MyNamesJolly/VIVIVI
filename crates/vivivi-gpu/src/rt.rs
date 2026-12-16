@@ -3955,22 +3955,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // compacted-size post-build info: full builds with ALLOW_COMPACTION, jobs with explicit
     // `posts`, or updates of a source that is still `compactable` (already-compacted BLAS
     // refits with no `posts` never need a post-build writeback).
-    let post = {
+    let (post, post_cap) = {
         let guard = map();
         let m_ref = guard.as_ref();
         let need_post = jobs
             .iter()
             .filter(|j| {
-                j.flags & ALLOW_COMPACTION != 0
-                    && ((j.flags & 0x20 == 0)
-                        || !j.posts.is_empty()
-                        || m_ref
-                            .and_then(|m| m.get(&j.source.unwrap_or(j.dest)))
-                            .is_none_or(|s| s.compactable))
+                if j.flags & ALLOW_COMPACTION == 0 {
+                    return false;
+                }
+                if j.flags & 0x20 == 0 || !j.posts.is_empty() {
+                    return true;
+                }
+                let src = m_ref.and_then(|m| m.get(&j.source.unwrap_or(j.dest)));
+                // If `src` is missing, wrong kind, not updatable (so update degrades
+                // to a full build), or still compactable, we need a post-build slot.
+                src.is_none_or(|s| s.top != j.top || !s.updatable || s.compactable)
             })
             .count() as u64;
         drop(guard);
-        (need_post > 0).then(|| post_build(need_post)).flatten()
+        ((need_post > 0).then(|| post_build(need_post)).flatten(), need_post as u32)
     };
     let mut slots = 0u32;
     // Newly built cacheable rehydrate BLASes to publish into `rehydrate_cache` once `l` is submitted.
@@ -4172,8 +4176,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ));
                 shared = true;
             }
-            // Its compacted size's qword (skipped for already-compacted refits with no `posts`).
-            let slot = post.as_ref().filter(|_| want_post).map(|p| {
+            // Its compacted size's qword (skipped for already-compacted refits with no `posts`;
+            // bounded by `post_cap` so intra-batch map mutations can never overrun `post`).
+            let slot = post.as_ref().filter(|_| want_post && slots < post_cap).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
