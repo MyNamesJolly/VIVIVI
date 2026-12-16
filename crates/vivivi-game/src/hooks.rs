@@ -1359,6 +1359,10 @@ pub struct Hooks {
     /// at most three.
     pub wait_returns: &'static [(usize, &'static str)],
     pub join_wake: Option<JoinWake>,
+    /// `rdev_fence_wait_q(fence, target, flag)`: replaces the render thread's
+    /// `monitorx`/`mwaitx` + `Sleep(1)` GPU fence spin with `WaitOnAddress`
+    /// directly on `Fence::value`.
+    pub fence_wait: Option<Function>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2139,6 +2143,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15, r14, r13, r12.
         remove: Function { rva: 0xE_9520, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
         map_store: 0xA02_4230,
+    }),
+    // sub rsp, 48h; mov r9d, r8d; lea r8, [rsp+28h]
+    fence_wait: Some(Function {
+        rva: 0x4FB_0A90,
+        entry: &[0x48, 0x83, 0xEC, 0x48, 0x45, 0x89, 0xC1, 0x4C, 0x8D, 0x44, 0x24, 0x28],
+        rip_relative: &[],
     }),
 }];
 

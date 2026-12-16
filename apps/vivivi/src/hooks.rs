@@ -4,6 +4,42 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// `rdev_fence_wait_q(fence, target, flag)` as it was.
+static FENCE_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn fence_waited(fence: *const std::ffi::c_void, target: u64, flag: u32) {
+    if vivivi_gpu::fence::wait_if_ours(fence, target) {
+        return;
+    }
+    // SAFETY: original `rdev_fence_wait_q` with its exact arguments.
+    let original: extern "system" fn(*const std::ffi::c_void, u64, u32) =
+        unsafe { std::mem::transmute(FENCE_WAIT.load(Ordering::Acquire)) };
+    original(fence, target, flag);
+}
+
+/// Replaces the title's `monitorx`/`mwaitx` + `Sleep(1)` GPU fence spin loop
+/// (`rdev_fence_wait_q`) with `WaitOnAddress`/`WakeByAddressAll` on our
+/// `Fence::value`, saving CPU time on the render thread and eliminating
+/// `Sleep(1)` wake-up jitter. Disable with `VIVIVI_FENCE_WAIT_ON_ADDR=0`.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if std::env::var("VIVIVI_FENCE_WAIT_ON_ADDR")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    {
+        return;
+    }
+    let Some(f) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe {
+        vivivi_loader::detour(base + f.rva, f.entry, f.rip_relative, fence_waited as *const () as usize, &FENCE_WAIT)
+    } {
+        Ok(()) => tracing::info!("hook: rdev_fence_wait_q at title+{:#x} uses WaitOnAddress (VIVIVI_FENCE_WAIT_ON_ADDR)", f.rva),
+        Err(e) => tracing::warn!("hook: rdev_fence_wait_q at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`vivivi_game::hooks::Hooks::constant_alignments`): a table's

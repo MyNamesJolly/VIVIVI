@@ -3,8 +3,98 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+type WaitOnAddressFn = unsafe extern "system" fn(
+    address: *const c_void,
+    compare_address: *const c_void,
+    address_size: usize,
+    milliseconds: u32,
+) -> i32;
+type WakeByAddressAllFn = unsafe extern "system" fn(address: *const c_void);
+
+#[cfg(windows)]
+fn synch() -> Option<(WaitOnAddressFn, WakeByAddressAllFn)> {
+    static FNS: OnceLock<Option<(WaitOnAddressFn, WakeByAddressAllFn)>> = OnceLock::new();
+    *FNS.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+        let dll = b"api-ms-win-core-synch-l1-2-0.dll\0";
+        // SAFETY: NUL-terminated ASCII DLL and symbol names.
+        unsafe {
+            let mut module = GetModuleHandleA(dll.as_ptr());
+            if module.is_null() {
+                module = LoadLibraryA(dll.as_ptr());
+            }
+            if module.is_null() {
+                return None;
+            }
+            let wait = GetProcAddress(module, b"WaitOnAddress\0".as_ptr())?;
+            let wake = GetProcAddress(module, b"WakeByAddressAll\0".as_ptr())?;
+            Some((
+                std::mem::transmute::<_, WaitOnAddressFn>(wait),
+                std::mem::transmute::<_, WakeByAddressAllFn>(wake),
+            ))
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn synch() -> Option<(WaitOnAddressFn, WakeByAddressAllFn)> {
+    None
+}
+
+#[inline]
+fn wake_value(value: &AtomicU64) {
+    if let Some((_, wake)) = synch() {
+        // SAFETY: `value` is a live 8-byte aligned address.
+        unsafe { wake(std::ptr::from_ref(value).cast()) };
+    }
+}
+
+/// Replaces the title's `monitorx`/`mwaitx` + `Sleep(1)` GPU fence spin loop
+/// (`rdev_fence_wait_q`) with `WaitOnAddress` directly on `Fence::value`.
+/// Returns `true` if handled (fence reached `target` under 56-bit wrap
+/// comparison), or `false` to fall through to the original function (e.g.
+/// non-ours fence, device-removed `u64::MAX`, or missing OS synch API).
+pub fn wait_if_ours(this: *const c_void, target: u64) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let Some((wait_on_address, _)) = synch() else {
+        return false;
+    };
+    // SAFETY: `this` is a COM object pointer passed to `rdev_fence_wait_q`;
+    // its first qword is its vtable pointer, which matches `FUNCTIONS.0.as_ptr()`
+    // if and only if it is one of our `Fence` objects.
+    let vtbl = unsafe { *(this as *const *const *const ()) };
+    if vtbl != FUNCTIONS.0.as_ptr() {
+        return false;
+    }
+    let fence = fence(this.cast());
+    let target56 = target & ((1u64 << 56) - 1);
+    loop {
+        let cur = fence.value.load(Ordering::Acquire);
+        if cur == u64::MAX {
+            // Fall through to the title's device-removed path.
+            return false;
+        }
+        // Matches title's 56-bit wrap comparator (`sub rdx, rsi; bt rdx, 0x37`).
+        if ((cur.wrapping_sub(target56)) >> 55) & 1 == 0 {
+            return true;
+        }
+        // SAFETY: `fence.value` stays alive for the duration of the title's wait;
+        // `cur` is a local 8-byte value; 50 ms safety timeout prevents lost wakeups.
+        unsafe {
+            wait_on_address(
+                std::ptr::from_ref(&fence.value).cast(),
+                std::ptr::from_ref(&cur).cast(),
+                8,
+                50,
+            );
+        }
+    }
+}
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -81,7 +171,7 @@ pub(crate) fn value(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = vivivi_tracy::zone!("fence: SetEventOnCompletion");
-    let fence = fence(this);
+    let fence = fence(this.cast());
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
@@ -114,9 +204,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
-    let fence = fence(this);
+    let fence = fence(this.cast());
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    wake_value(&fence.value);
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;

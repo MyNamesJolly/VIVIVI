@@ -1046,7 +1046,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     // `VIVIVI_FEED_DIRECT`: the copy direct writes hold while they write (its
     // write lock let go before the feed's lock is taken).
     if direct_asked() {
-        CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()).clone_from(&joined);
+        CARDS_OWN.write_clone(&joined);
     }
     feed().cards_own = joined;
 }
@@ -1076,19 +1076,96 @@ fn direct() -> Option<usize> {
     }
 }
 
-/// With `VIVIVI_FEED_DIRECT`: the card's own ranges as [`cards_own`] last set
-/// them. A direct write holds it read-locked from its cut to its last byte, so
-/// a flip cannot give a range to the card while a write into it is under way,
-/// as the feed's lock keeps it otherwise.
-static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+/// Cache-line-aligned lock wrapper to prevent false sharing between adjacent
+/// shards/stripes across recording threads.
+#[repr(align(64))]
+struct PaddedMutex(Mutex<()>);
 
-/// The heap's bytes in stripes of 64 KiB from its start, stripe `i` locked by
-/// `STRIPES[i % STRIPE_COUNT]`. A direct write holds the locks of every stripe
-/// its range covers, taken in ascending order (no two writers wait on each
-/// other in a circle), so two ranges that share a byte share a lock.
-const STRIPE_COUNT: usize = 256;
-const STRIPE_SHIFT: u32 = 16;
-static STRIPES: [Mutex<()>; STRIPE_COUNT] = [const { Mutex::new(()) }; STRIPE_COUNT];
+#[repr(align(64))]
+struct PaddedRwLock(std::sync::RwLock<()>);
+
+/// Sharded reader-writer lock for `CARDS_OWN`: readers (~10k+/frame across 13
+/// threads) acquire only their thread-local shard with zero cross-core cache
+/// line bouncing; writers (`cards_own` once/frame at `frameheap_flip`) lock
+/// all shards in order before replacing the range vector.
+const OWN_SHARDS: usize = 16;
+
+struct ShardedCardsOwn {
+    shards: [PaddedRwLock; OWN_SHARDS],
+    data: std::cell::UnsafeCell<Vec<(usize, usize)>>,
+}
+
+// SAFETY: `data` is mutated only while all `shards` are write-locked and read
+// only while at least one shard is read-locked.
+unsafe impl Sync for ShardedCardsOwn {}
+
+impl ShardedCardsOwn {
+    const fn new() -> Self {
+        Self {
+            shards: [const { PaddedRwLock(std::sync::RwLock::new(())) }; OWN_SHARDS],
+            data: std::cell::UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    fn shard_index() -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static IDX: usize = NEXT.fetch_add(1, Ordering::Relaxed) & (OWN_SHARDS - 1);
+        }
+        IDX.with(|&i| i)
+    }
+
+    fn read(&self) -> ShardedOwnGuard<'_> {
+        let guard = self.shards[Self::shard_index()]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        ShardedOwnGuard { _guard: guard, data: self.data.get() }
+    }
+
+    fn write_clone(&self, src: &[(usize, usize)]) {
+        let mut guards = Vec::with_capacity(OWN_SHARDS);
+        for shard in &self.shards {
+            guards.push(shard.0.write().unwrap_or_else(|e| e.into_inner()));
+        }
+        // SAFETY: all shards are write-locked, so no reader or other writer holds access.
+        unsafe {
+            let v = &mut *self.data.get();
+            v.clear();
+            v.extend_from_slice(src);
+        }
+        drop(guards);
+    }
+}
+
+struct ShardedOwnGuard<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+    data: *const Vec<(usize, usize)>,
+}
+
+impl std::ops::Deref for ShardedOwnGuard<'_> {
+    type Target = [(usize, usize)];
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `_guard` holds a shard read lock preventing any writer from mutating `data`.
+        unsafe { (*self.data).as_slice() }
+    }
+}
+
+/// With `VIVIVI_FEED_DIRECT`: the card's own ranges as [`cards_own`] last set
+/// them. A direct write holds a shard read-lock from its cut to its last byte,
+/// so a flip cannot give a range to the card while a write into it is under way,
+/// as the feed's lock keeps it otherwise.
+static CARDS_OWN: ShardedCardsOwn = ShardedCardsOwn::new();
+
+/// The heap's bytes in stripes of 4 KiB from its start, stripe `i` locked by
+/// `STRIPES[i % STRIPE_COUNT]`, each padded to a 64-byte cache line. A direct
+/// write holds the locks of every stripe its range covers, taken in ascending
+/// order (no two writers wait on each other in a circle), so two ranges that
+/// share a byte share a lock without colliding on disjoint 4 KiB chunks inside
+/// the same 64 KiB transient page.
+const STRIPE_COUNT: usize = 1024;
+const STRIPE_SHIFT: u32 = 12;
+static STRIPES: [PaddedMutex; STRIPE_COUNT] = [const { PaddedMutex(Mutex::new(())) }; STRIPE_COUNT];
 
 /// The locks of the stripes covering heap offsets `[a, b)` (`a < b`), as a set
 /// of [`STRIPE_COUNT`] bits: all of them for a range of that many stripes.
@@ -1131,7 +1208,7 @@ static DIRECT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let set = stripes(a, b);
     let count: usize = set.iter().map(|w| w.count_ones() as usize).sum();
-    let mut inline: [Option<std::sync::MutexGuard<'static, ()>>; 8] = [const { None }; 8];
+    let mut inline: [Option<std::sync::MutexGuard<'static, ()>>; 16] = [const { None }; 16];
     let mut overflow: Vec<std::sync::MutexGuard<'static, ()>> = if count > inline.len() {
         Vec::with_capacity(count - inline.len())
     } else {
@@ -1140,12 +1217,12 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let mut inline_len = 0usize;
     let mut waited: Option<std::time::Instant> = None;
     for i in stripe_order(set) {
-        let guard = match STRIPES[i].try_lock() {
+        let guard = match STRIPES[i].0.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 waited.get_or_insert_with(std::time::Instant::now);
-                STRIPES[i].lock().unwrap_or_else(|e| e.into_inner())
+                STRIPES[i].0.lock().unwrap_or_else(|e| e.into_inner())
             }
         };
         if inline_len < inline.len() {
@@ -1178,7 +1255,7 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
     if from >= to {
         return;
     }
-    let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    let own = CARDS_OWN.read();
     #[cfg(feature = "diagnostics")]
     let mut checked = if check_on() { Some(feed()) } else { None };
     let mut kept = 0;
@@ -2524,8 +2601,8 @@ mod tests {
         assert_eq!(set_of(0, k), vec![0]);
         assert_eq!(set_of(k - 1, k + 1), vec![0, 1]);
         assert_eq!(set_of(3 * k + 5, 5 * k), vec![3, 4]);
-        // Stripe 256 is lock 0 again: in ascending order of the locks.
-        assert_eq!(set_of(255 * k, 257 * k), vec![0, 255]);
+        // Stripe STRIPE_COUNT is lock 0 again: in ascending order of the locks.
+        assert_eq!(set_of((STRIPE_COUNT - 1) * k, (STRIPE_COUNT + 1) * k), vec![0, STRIPE_COUNT - 1]);
         // A range of 256 stripes or more takes every lock.
         assert_eq!(set_of(7, 7 + STRIPE_COUNT * k), (0..STRIPE_COUNT).collect::<Vec<_>>());
         assert_eq!(set_of(k, (STRIPE_COUNT + 1) * k), (0..STRIPE_COUNT).collect::<Vec<_>>());

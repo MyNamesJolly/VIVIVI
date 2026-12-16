@@ -15,9 +15,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, fence};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -46,6 +47,21 @@ const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 fn convolve_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VIVIVI_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+/// Whether mono convolutions run asynchronously on a dedicated `vivivi-dsp`
+/// worker (`VIVIVI_DSP_ASYNC=0`: run synchronously on the calling audio thread).
+/// The title checks `status.completed` one 1024-sample block (21.33 ms) later.
+fn dsp_async_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VIVIVI_DSP_ASYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        if on {
+            tracing::info!("audio DSP: async convolution worker enabled (VIVIVI_DSP_ASYNC)");
+        }
+        on
+    })
 }
 
 /// What the computed convolutions are scaled by on top of the title's own gains
@@ -203,8 +219,77 @@ fn fft_half_parts(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse:
             im.swap(i, j);
         }
     }
+    // Stage 0 (half = 1, step = 2): twiddle is (1, 0) — zero multiplies.
+    for i in (0..HALF_BINS).step_by(2) {
+        let (ur, ui) = (re[i], im[i]);
+        let (vr, vi) = (re[i + 1], im[i + 1]);
+        re[i] = ur + vr;
+        im[i] = ui + vi;
+        re[i + 1] = ur - vr;
+        im[i + 1] = ui - vi;
+    }
+    // Stage 1 (half = 2, step = 4): twiddles are (1, 0) and (0, +-1) — zero multiplies.
+    if inverse {
+        for i in (0..HALF_BINS).step_by(4) {
+            let (u0r, u0i) = (re[i], im[i]);
+            let (v0r, v0i) = (re[i + 2], im[i + 2]);
+            re[i] = u0r + v0r;
+            im[i] = u0i + v0i;
+            re[i + 2] = u0r - v0r;
+            im[i + 2] = u0i - v0i;
+
+            let (u1r, u1i) = (re[i + 1], im[i + 1]);
+            let (v1r, v1i) = (re[i + 3], im[i + 3]);
+            // w = (0, +1) -> t = (-v1i, +v1r)
+            re[i + 1] = u1r - v1i;
+            im[i + 1] = u1i + v1r;
+            re[i + 3] = u1r + v1i;
+            im[i + 3] = u1i - v1r;
+        }
+    } else {
+        for i in (0..HALF_BINS).step_by(4) {
+            let (u0r, u0i) = (re[i], im[i]);
+            let (v0r, v0i) = (re[i + 2], im[i + 2]);
+            re[i] = u0r + v0r;
+            im[i] = u0i + v0i;
+            re[i + 2] = u0r - v0r;
+            im[i + 2] = u0i - v0i;
+
+            let (u1r, u1i) = (re[i + 1], im[i + 1]);
+            let (v1r, v1i) = (re[i + 3], im[i + 3]);
+            // w = (0, -1) -> t = (+v1i, -v1r)
+            re[i + 1] = u1r + v1i;
+            im[i + 1] = u1i - v1r;
+            re[i + 3] = u1r - v1i;
+            im[i + 3] = u1i + v1r;
+        }
+    }
     let [w_re_all, w_im_all] = if inverse { &plan.half_inv_parts } else { &plan.half_fwd_parts };
-    for stage in 0..HALF_LOG2 {
+    // Stage 2 (half = 4, step = 8).
+    {
+        let w_re = &w_re_all[3..7];
+        let w_im = &w_im_all[3..7];
+        for (block_re, block_im) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)) {
+            let (lo_re, hi_re) = block_re.split_at_mut(4);
+            let (lo_im, hi_im) = block_im.split_at_mut(4);
+            for k in 0..4 {
+                let t_re = hi_re[k] * w_re[k] - hi_im[k] * w_im[k];
+                let t_im = hi_re[k] * w_im[k] + hi_im[k] * w_re[k];
+                let (u_re, u_im) = (lo_re[k], lo_im[k]);
+                lo_re[k] = u_re + t_re;
+                lo_im[k] = u_im + t_im;
+                hi_re[k] = u_re - t_re;
+                hi_im[k] = u_im - t_im;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 + FMA runtime-checked above.
+        unsafe { fft_half_stages_3_to_9_avx2(re, im, w_re_all, w_im_all) };
+        return;
+    }
+    for stage in 3..HALF_LOG2 {
         let half = 1usize << stage;
         let step = half << 1;
         let w_re = &w_re_all[(half - 1)..(half - 1 + half)];
@@ -222,6 +307,140 @@ fn fft_half_parts(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse:
                 hi_im[k] = u_im - t_im;
             }
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fft_half_stages_3_to_9_avx2(
+    re: &mut [f32; HALF_BINS],
+    im: &mut [f32; HALF_BINS],
+    w_re_all: &[f32],
+    w_im_all: &[f32],
+) {
+    use std::arch::x86_64::*;
+    for stage in 3..HALF_LOG2 {
+        let half = 1usize << stage;
+        let step = half << 1;
+        let w_re_ptr = unsafe { w_re_all.as_ptr().add(half - 1) };
+        let w_im_ptr = unsafe { w_im_all.as_ptr().add(half - 1) };
+        let mut base = 0usize;
+        while base < HALF_BINS {
+            let mut k = 0usize;
+            while k < half {
+                unsafe {
+                    let lo_r_p = re.as_mut_ptr().add(base + k);
+                    let lo_i_p = im.as_mut_ptr().add(base + k);
+                    let hi_r_p = re.as_mut_ptr().add(base + k + half);
+                    let hi_i_p = im.as_mut_ptr().add(base + k + half);
+
+                    let wr = _mm256_loadu_ps(w_re_ptr.add(k));
+                    let wi = _mm256_loadu_ps(w_im_ptr.add(k));
+                    let hr = _mm256_loadu_ps(hi_r_p);
+                    let hi = _mm256_loadu_ps(hi_i_p);
+                    let ur = _mm256_loadu_ps(lo_r_p);
+                    let ui = _mm256_loadu_ps(lo_i_p);
+
+                    let tr = _mm256_fmsub_ps(hr, wr, _mm256_mul_ps(hi, wi));
+                    let ti = _mm256_fmadd_ps(hr, wi, _mm256_mul_ps(hi, wr));
+
+                    _mm256_storeu_ps(lo_r_p, _mm256_add_ps(ur, tr));
+                    _mm256_storeu_ps(lo_i_p, _mm256_add_ps(ui, ti));
+                    _mm256_storeu_ps(hi_r_p, _mm256_sub_ps(ur, tr));
+                    _mm256_storeu_ps(hi_i_p, _mm256_sub_ps(ui, ti));
+                }
+                k += 8;
+            }
+            base += step;
+        }
+    }
+}
+
+/// Register-tiled AVX2+FMA partitioned frequency-domain MAC: processes 32 bins
+/// at a time keeping 8 YMM accumulators (`acc_re[0..4]`, `acc_im[0..4]`) in
+/// registers across all active partitions, eliminating L1/L2 write traffic per
+/// partition and emitting true FMA instructions.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn partition_mac_avx2(
+    active: &[(usize, usize)],
+    ring_re: &[f32],
+    ring_im: &[f32],
+    ir_re: &[f32],
+    ir_im: &[f32],
+    sum_re: &mut [f32; HALF_BINS],
+    sum_im: &mut [f32; HALF_BINS],
+) {
+    use std::arch::x86_64::*;
+    let mut b = 0usize;
+    while b < HALF_BINS {
+        let mut ar0 = _mm256_setzero_ps();
+        let mut ar1 = _mm256_setzero_ps();
+        let mut ar2 = _mm256_setzero_ps();
+        let mut ar3 = _mm256_setzero_ps();
+        let mut ai0 = _mm256_setzero_ps();
+        let mut ai1 = _mm256_setzero_ps();
+        let mut ai2 = _mm256_setzero_ps();
+        let mut ai3 = _mm256_setzero_ps();
+
+        for &(x_off, h_off) in active {
+            unsafe {
+                let xr_p = ring_re.as_ptr().add(x_off + b);
+                let xi_p = ring_im.as_ptr().add(x_off + b);
+                let hr_p = ir_re.as_ptr().add(h_off + b);
+                let hi_p = ir_im.as_ptr().add(h_off + b);
+
+                let xr0 = _mm256_loadu_ps(xr_p);
+                let xi0 = _mm256_loadu_ps(xi_p);
+                let hr0 = _mm256_loadu_ps(hr_p);
+                let hi0 = _mm256_loadu_ps(hi_p);
+                ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+                let xr1 = _mm256_loadu_ps(xr_p.add(8));
+                let xi1 = _mm256_loadu_ps(xi_p.add(8));
+                let hr1 = _mm256_loadu_ps(hr_p.add(8));
+                let hi1 = _mm256_loadu_ps(hi_p.add(8));
+                ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+                ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+                ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+                ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+                let xr2 = _mm256_loadu_ps(xr_p.add(16));
+                let xi2 = _mm256_loadu_ps(xi_p.add(16));
+                let hr2 = _mm256_loadu_ps(hr_p.add(16));
+                let hi2 = _mm256_loadu_ps(hi_p.add(16));
+                ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
+                ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
+                ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
+                ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
+
+                let xr3 = _mm256_loadu_ps(xr_p.add(24));
+                let xi3 = _mm256_loadu_ps(xi_p.add(24));
+                let hr3 = _mm256_loadu_ps(hr_p.add(24));
+                let hi3 = _mm256_loadu_ps(hi_p.add(24));
+                ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
+                ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
+                ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
+                ai3 = _mm256_fmadd_ps(xi3, hr3, ai3);
+            }
+        }
+
+        unsafe {
+            let sr_p = sum_re.as_mut_ptr().add(b);
+            let si_p = sum_im.as_mut_ptr().add(b);
+            _mm256_storeu_ps(sr_p, ar0);
+            _mm256_storeu_ps(sr_p.add(8), ar1);
+            _mm256_storeu_ps(sr_p.add(16), ar2);
+            _mm256_storeu_ps(sr_p.add(24), ar3);
+            _mm256_storeu_ps(si_p, ai0);
+            _mm256_storeu_ps(si_p.add(8), ai1);
+            _mm256_storeu_ps(si_p.add(16), ai2);
+            _mm256_storeu_ps(si_p.add(24), ai3);
+        }
+        b += 32;
     }
 }
 
@@ -273,12 +492,14 @@ fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
 struct ConvolutionState {
     ir_re: Vec<f32>,
     ir_im: Vec<f32>,
+    ir_nonzero: Vec<bool>,
     num_partitions: usize,
     ring_re: Vec<f32>,
     ring_im: Vec<f32>,
     ring_nonzero: Vec<bool>,
     nonzero_count: usize,
     ring_head: usize,
+    active_pairs: Vec<(usize, usize)>,
     sum_re: Box<[f32; HALF_BINS]>,
     sum_im: Box<[f32; HALF_BINS]>,
     half_re: Box<[f32; HALF_BINS]>,
@@ -307,22 +528,30 @@ impl ConvolutionState {
         }
         let mut ir_re = Vec::with_capacity(num_partitions * HALF_BINS);
         let mut ir_im = Vec::with_capacity(num_partitions * HALF_BINS);
+        let mut ir_nonzero = Vec::with_capacity(num_partitions);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
+            let mut any = false;
             for b in 0..HALF_BINS {
-                ir_re.push(part[2 * b]);
-                ir_im.push(part[2 * b + 1]);
+                let re_v = part[2 * b];
+                let im_v = part[2 * b + 1];
+                any |= re_v != 0.0 || im_v != 0.0;
+                ir_re.push(re_v);
+                ir_im.push(im_v);
             }
+            ir_nonzero.push(any);
         }
         Some(Self {
             ir_re,
             ir_im,
+            ir_nonzero,
             num_partitions,
             ring_re: vec![0.0; num_partitions * HALF_BINS],
             ring_im: vec![0.0; num_partitions * HALF_BINS],
             ring_nonzero: vec![false; num_partitions],
             nonzero_count: 0,
             ring_head: 0,
+            active_pairs: Vec::with_capacity(num_partitions),
             sum_re: Box::new([0.0; HALF_BINS]),
             sum_im: Box::new([0.0; HALF_BINS]),
             half_re: Box::new([0.0; HALF_BINS]),
@@ -393,22 +622,55 @@ impl ConvolutionState {
             self.ring_im[head_offset..head_offset + HALF_BINS].fill(0.0);
         }
 
-        // Per bin, over non-silent partitions in their order: sum += x * h.
-        let (sum_re, sum_im) = (&mut *self.sum_re, &mut *self.sum_im);
-        sum_re.fill(0.0);
-        sum_im.fill(0.0);
+        // Per bin, over non-silent input & IR partitions in their order: sum += x * h.
+        self.active_pairs.clear();
         for k in 0..self.num_partitions {
-            let slot = (head + self.num_partitions - k) % self.num_partitions;
-            if !self.ring_nonzero[slot] {
+            if !self.ir_nonzero[k] {
                 continue;
             }
-            let x_re: &[f32; HALF_BINS] = self.ring_re[slot * HALF_BINS..(slot + 1) * HALF_BINS].try_into().unwrap();
-            let x_im: &[f32; HALF_BINS] = self.ring_im[slot * HALF_BINS..(slot + 1) * HALF_BINS].try_into().unwrap();
-            let h_re: &[f32; HALF_BINS] = self.ir_re[k * HALF_BINS..(k + 1) * HALF_BINS].try_into().unwrap();
-            let h_im: &[f32; HALF_BINS] = self.ir_im[k * HALF_BINS..(k + 1) * HALF_BINS].try_into().unwrap();
-            for b in 0..HALF_BINS {
-                sum_re[b] += x_re[b] * h_re[b] - x_im[b] * h_im[b];
-                sum_im[b] += x_re[b] * h_im[b] + x_im[b] * h_re[b];
+            let slot = (head + self.num_partitions - k) % self.num_partitions;
+            if self.ring_nonzero[slot] {
+                self.active_pairs.push((slot * HALF_BINS, k * HALF_BINS));
+            }
+        }
+        let (sum_re, sum_im) = (&mut *self.sum_re, &mut *self.sum_im);
+        if self.active_pairs.is_empty() {
+            self.ring_head = (head + 1) % self.num_partitions;
+            output[..BLOCK_SIZE].fill(0.0);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        let used_avx2 = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 + FMA runtime-checked above.
+            unsafe {
+                partition_mac_avx2(
+                    &self.active_pairs,
+                    &self.ring_re,
+                    &self.ring_im,
+                    &self.ir_re,
+                    &self.ir_im,
+                    sum_re,
+                    sum_im,
+                );
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let used_avx2 = false;
+        if !used_avx2 {
+            sum_re.fill(0.0);
+            sum_im.fill(0.0);
+            for &(x_off, h_off) in &self.active_pairs {
+                let x_re: &[f32; HALF_BINS] = self.ring_re[x_off..x_off + HALF_BINS].try_into().unwrap();
+                let x_im: &[f32; HALF_BINS] = self.ring_im[x_off..x_off + HALF_BINS].try_into().unwrap();
+                let h_re: &[f32; HALF_BINS] = self.ir_re[h_off..h_off + HALF_BINS].try_into().unwrap();
+                let h_im: &[f32; HALF_BINS] = self.ir_im[h_off..h_off + HALF_BINS].try_into().unwrap();
+                for b in 0..HALF_BINS {
+                    sum_re[b] += x_re[b] * h_re[b] - x_im[b] * h_im[b];
+                    sum_im[b] += x_re[b] * h_im[b] + x_im[b] * h_re[b];
+                }
             }
         }
 
@@ -484,6 +746,97 @@ pub struct Stream {
     channels: u32,
     status: Box<Status>,
     convolution: Option<ConvolutionState>,
+    /// In-flight async jobs referencing this stream; `XDspDeactivate` waits
+    /// until this reaches 0 before freeing `Stream`.
+    pending: Arc<(AtomicU32, Mutex<()>, Condvar)>,
+}
+
+struct AsyncJob {
+    /// Raw pointer to `Stream`; kept valid until `pending` drops to 0.
+    stream: usize,
+    output: usize,
+    input: Box<[f32; BLOCK_SIZE]>,
+    gains: [f32; 2],
+    ticket: u32,
+}
+
+struct DspWorker {
+    queue: Mutex<(VecDeque<AsyncJob>, Vec<Box<[f32; BLOCK_SIZE]>>)>,
+    wake: Condvar,
+}
+
+impl DspWorker {
+    fn get() -> &'static Self {
+        static WORKER: OnceLock<DspWorker> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let w = DspWorker {
+                queue: Mutex::new((VecDeque::with_capacity(64), Vec::with_capacity(32))),
+                wake: Condvar::new(),
+            };
+            let _ = std::thread::Builder::new()
+                .name("vivivi-dsp".into())
+                .spawn(|| dsp_worker_loop());
+            w
+        })
+    }
+
+    fn take_buf(&self) -> Box<[f32; BLOCK_SIZE]> {
+        let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        g.1.pop().unwrap_or_else(|| Box::new([0.0f32; BLOCK_SIZE]))
+    }
+
+    fn enqueue(&self, job: AsyncJob) {
+        let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = g.0.is_empty();
+        g.0.push_back(job);
+        drop(g);
+        if was_empty {
+            self.wake.notify_one();
+        }
+    }
+}
+
+fn dsp_worker_loop() {
+    vivivi_gpu::phasetimes::thread_role("audio (dsp convolution)");
+    let worker = DspWorker::get();
+    let mut batch: Vec<AsyncJob> = Vec::with_capacity(32);
+    loop {
+        {
+            let mut g = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while g.0.is_empty() {
+                g = worker.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            batch.extend(g.0.drain(..));
+        }
+        for job in batch.drain(..) {
+            let _measured = vivivi_gpu::drawmeas::audio(vivivi_gpu::drawmeas::Audio::Processor);
+            // SAFETY: `Stream` stays allocated until `pending` reaches 0 (`XDspDeactivate`);
+            // single worker guarantees exclusive mutable access to `stream.convolution`.
+            let stream = unsafe { &mut *(job.stream as *mut Stream) };
+            if let Some(conv) = stream.convolution.as_mut() {
+                // SAFETY: title provides one `BLOCK_SIZE` output block and does not
+                // read it until `status.completed == job.ticket` (one block / 21.3 ms later).
+                let output = unsafe { std::slice::from_raw_parts_mut(job.output as *mut f32, BLOCK_SIZE) };
+                conv.process(&job.input[..], output, job.gains);
+            }
+            let status = &mut *stream.status;
+            // SAFETY: release fence ensures output samples are visible before `completed`.
+            unsafe {
+                std::ptr::write_volatile(&mut status.result, S_OK);
+                fence(Ordering::Release);
+                std::ptr::write_volatile(&mut status.completed, job.ticket);
+            }
+            let pending = Arc::clone(&stream.pending);
+            if pending.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _lock = pending.1.lock().unwrap_or_else(|e| e.into_inner());
+                pending.2.notify_all();
+            }
+            let mut g = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if g.1.len() < 32 {
+                g.1.push(job.input);
+            }
+        }
+    }
 }
 
 /// One block of work.
@@ -597,6 +950,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolution: ConvolutionState::from_desc(desc),
+        pending: Arc::new((AtomicU32::new(0), Mutex::new(()), Condvar::new())),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -610,7 +964,19 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspActivate`; deactivated once.
+    // Wait for any in-flight async convolution jobs on this stream to finish
+    // before freeing `Stream` and its `Status` block.
+    {
+        // SAFETY: valid stream from `XDspActivate` until we reclaim it below.
+        let pending = Arc::clone(&unsafe { &*stream }.pending);
+        if pending.0.load(Ordering::Acquire) != 0 {
+            let mut g = pending.1.lock().unwrap_or_else(|e| e.into_inner());
+            while pending.0.load(Ordering::Acquire) != 0 {
+                g = pending.2.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+    // SAFETY: made by `XDspActivate`; deactivated once, all async jobs drained.
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
@@ -619,7 +985,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 }
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// runs asynchronously on `vivivi-dsp` (with AVX2+FMA); unsupported modes write
+/// silence synchronously.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -628,10 +995,43 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // Measurements (`vivivi_gpu::drawmeas`), off unless asked for.
-    let _measured = vivivi_gpu::drawmeas::audio(vivivi_gpu::drawmeas::Audio::Processor);
+    let stream_ptr = stream as usize;
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let status = &mut *stream.status;
+    let next = status.submitted.wrapping_add(1);
+    // Async fast path for mono 1024-sample convolution: copy 4 KB input into a
+    // pooled buffer and hand off to `vivivi-dsp` (~15-25 us vs 21.3 ms deadline).
+    if !command.output.is_null()
+        && !command.input.is_null()
+        && stream.convolution.is_some()
+        && convolve_on()
+        && dsp_async_on()
+    {
+        let worker = DspWorker::get();
+        let mut buf = worker.take_buf();
+        // SAFETY: title provides one `BLOCK_SIZE` input block.
+        let src = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
+        buf.copy_from_slice(src);
+        let gain = dsp_gain();
+        // SAFETY: publish `submitted` before enqueuing so `submitted >= completed`.
+        unsafe { std::ptr::write_volatile(&mut status.submitted, next) };
+        stream.pending.0.fetch_add(1, Ordering::AcqRel);
+        worker.enqueue(AsyncJob {
+            stream: stream_ptr,
+            output: command.output as usize,
+            input: buf,
+            gains: command.gains.map(|g| g * gain),
+            ticket: next,
+        });
+        if !ticket.is_null() {
+            // SAFETY: optional out parameter.
+            unsafe { ticket.write(next) };
+        }
+        return S_OK;
+    }
+    // Measurements (`vivivi_gpu::drawmeas`), off unless asked for.
+    let _measured = vivivi_gpu::drawmeas::audio(vivivi_gpu::drawmeas::Audio::Processor);
     if !command.output.is_null() {
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
@@ -653,8 +1053,6 @@ pub extern "system" fn XDspSubmitCommand(
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
     // SAFETY: the status block is read by title code on other threads; the
     // release fence ensures output samples are visible before `completed`.
     unsafe {

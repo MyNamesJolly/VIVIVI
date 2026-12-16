@@ -332,6 +332,11 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
                 MARKS.job_wrote(i, base, address + len);
             }
         }
+        // `xmem_cache_writeback_range` only runs a `clwb` cache-line flush loop
+        // for Xbox unified-memory coherency and returns `address + len - 1`.
+        // On PC `heapfeed::written` has already copied the modified range to the
+        // host GPU upload mapping, so flushing CPU caches is pure wasted work.
+        return address.wrapping_add(len).wrapping_sub(1) as u64;
     }
     original(address, len)
 }

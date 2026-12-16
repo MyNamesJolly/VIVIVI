@@ -972,9 +972,10 @@ impl Xma {
         wake_decoder();
     }
 
-    /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
-    fn pump(&self, busy: &mut Vec<u32>) {
+    /// Fill enabled contexts up to 4 blocks per round, releasing the voice's
+    /// lock between rounds. Reuse the worker's list between passes.
+    /// Returns `true` if any XMA slot was active.
+    fn pump(&self, busy: &mut Vec<u32>) -> bool {
         let start = Instant::now();
         busy.clear();
         for (i, slot) in self.slots.iter().enumerate() {
@@ -983,7 +984,7 @@ impl Xma {
             }
         }
         if busy.is_empty() {
-            return;
+            return false;
         }
         let mut active = 0;
         let mut first = true;
@@ -998,7 +999,7 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                step(context, voice, &slot.ring)
+                step(context, voice, &slot.ring, if first { 1 } else { 4 })
             });
             first = false;
         }
@@ -1006,76 +1007,102 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        true
     }
 }
 
-/// Decode and publish at most one output block. The mixer can advance its
-/// read position throughout decoding; shared words are read from a snapshot.
-fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+/// Decode and publish up to 4 output blocks per lock cycle. The mixer can
+/// advance its read position throughout decoding; shared words are read from a
+/// snapshot, and `publish` rechecks the live read position once per batch.
+fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, max_blocks: u32) -> bool {
     let mut decoding = DecoderContext::new(context, ring);
     let size = decoding.field(0, 22, 5);
     if size == 0 || decoding.field(1, 31, 1) == 0 {
         return false;
     }
-    // Preserve complete-block publication and the bounded empty-step guard
-    // for skipped frames, input boundaries and malformed looping streams.
-    for _ in 0..8 {
-        if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(&mut decoding, voice) {
+    let ring_base = decoding.get(7) as usize;
+    let read_snap = decoding.field(9, 0, 5) % size;
+    let mut write = decoding.field(0, 27, 5) % size;
+    let track_peak = tracing::enabled!(tracing::Level::DEBUG);
+    let channels = decoding.channels();
+    let mut blocks = 0u32;
+
+    while blocks < max_blocks {
+        // Preserve complete-block publication and the bounded empty-step guard
+        // for skipped frames, input boundaries and malformed looping streams.
+        for _ in 0..8 {
+            if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(&mut decoding, voice) {
+                break;
+            }
+        }
+        if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+            break;
+        }
+        let address = ring_base + write as usize * BLOCK_BYTES;
+        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+            break;
+        };
+        let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
+        let (a, b) = voice.pcm.as_slices();
+        let n_a = a.len().min(take);
+        let n_b = take - n_a;
+        if cfg!(target_endian = "little") {
+            // SAFETY: `a[..n_a]` and `b[..n_b]` are valid little-endian i16 slices,
+            // and `take * 2 <= BLOCK_BYTES`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.as_ptr().cast::<u8>(), out.as_mut_ptr(), n_a * 2);
+                if n_b > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        b.as_ptr().cast::<u8>(),
+                        out.as_mut_ptr().add(n_a * 2),
+                        n_b * 2,
+                    );
+                }
+            }
+            if track_peak {
+                let mut peak = voice.trace.peak;
+                for &s in &a[..n_a] {
+                    peak = peak.max(s.saturating_abs());
+                }
+                for &s in &b[..n_b] {
+                    peak = peak.max(s.saturating_abs());
+                }
+                voice.trace.peak = peak;
+            }
+            if take < SAMPLES_PER_BLOCK {
+                out[take * 2..].fill(0);
+            }
+        } else {
+            let mut peak = voice.trace.peak;
+            let mut idx = 0usize;
+            for &s in a[..n_a].iter().chain(&b[..n_b]) {
+                if track_peak {
+                    peak = peak.max(s.saturating_abs());
+                }
+                out[idx..idx + 2].copy_from_slice(&s.to_le_bytes());
+                idx += 2;
+            }
+            if idx < BLOCK_BYTES {
+                out[idx..].fill(0);
+            }
+            if track_peak {
+                voice.trace.peak = peak;
+            }
+        }
+        voice.pcm.drain(..take);
+        voice.trace.produced += SAMPLES_PER_BLOCK / channels;
+        write = (write + 1) % size;
+        blocks += 1;
+        // If we caught up to the snapshotted read cursor, stop batching so
+        // `publish` rechecks the live read cursor before writing further.
+        if write == read_snap {
             break;
         }
     }
-    if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+    if blocks == 0 {
         return false;
     }
-    // Keep our out-of-range ring-offset fix. Only the decoder moves this
-    // write position; samples are ready before the ring lock is taken.
-    let write = decoding.field(0, 27, 5) % size;
-    let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
-        return false;
-    };
-    let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
-    let (a, b) = voice.pcm.as_slices();
-    let n_a = a.len().min(take);
-    let n_b = take - n_a;
-    let mut peak = voice.trace.peak;
-    if cfg!(target_endian = "little") {
-        // SAFETY: `a[..n_a]` and `b[..n_b]` are valid little-endian i16 slices,
-        // and `take * 2 <= BLOCK_BYTES`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(a.as_ptr().cast::<u8>(), out.as_mut_ptr(), n_a * 2);
-            if n_b > 0 {
-                std::ptr::copy_nonoverlapping(
-                    b.as_ptr().cast::<u8>(),
-                    out.as_mut_ptr().add(n_a * 2),
-                    n_b * 2,
-                );
-            }
-        }
-        for &s in &a[..n_a] {
-            peak = peak.max(s.saturating_abs());
-        }
-        for &s in &b[..n_b] {
-            peak = peak.max(s.saturating_abs());
-        }
-        if take < SAMPLES_PER_BLOCK {
-            out[take * 2..].fill(0);
-        }
-    } else {
-        let mut idx = 0usize;
-        for &s in a[..n_a].iter().chain(&b[..n_b]) {
-            peak = peak.max(s.saturating_abs());
-            out[idx..idx + 2].copy_from_slice(&s.to_le_bytes());
-            idx += 2;
-        }
-        if idx < BLOCK_BYTES {
-            out[idx..].fill(0);
-        }
-    }
-    voice.trace.peak = peak;
-    voice.pcm.drain(..take);
-    voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
-    publish(context, size, (write + 1) % size, ring);
+    publish(context, size, write, ring);
     true
 }
 
@@ -1327,12 +1354,16 @@ fn wake_decoder() {
                     DECODER_WOKEN.store(false, std::sync::atomic::Ordering::Release);
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());
-                    xma().pump(&mut busy);
+                    let had_active = xma().pump(&mut busy);
                     if DECODER_WOKEN.load(std::sync::atomic::Ordering::Acquire) {
                         continue;
                     }
-                    // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                    std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    if had_active {
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    } else {
+                        std::thread::park();
+                    }
                 }
             })
             .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
@@ -1514,10 +1545,14 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if command < 64 {
+        let bit = 1u64 << command;
+        if SEEN.load(std::sync::atomic::Ordering::Relaxed) & bit == 0
+            && SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0
+        {
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
@@ -1545,10 +1580,10 @@ extern "system" fn submit(
         state.post(COMMAND_COMPLETED, &done);
     }
     if notification != 0
-        && let Some(word) = heap_unmap(notification)
+        && let Some(bytes) = heap_bytes(notification, 4)
     {
         // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+        unsafe { bytes.as_mut_ptr().cast::<u32>().write_volatile(1) };
     }
     S_OK
 }
