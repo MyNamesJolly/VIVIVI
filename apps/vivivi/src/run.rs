@@ -232,6 +232,10 @@ pub fn run(
     vivivi_hle::modules::waits::name_places(&hash);
     // `VIVIVI_JOIN_WAKE`: the job workers woken at the main thread's task-graph joins.
     crate::joinwake::install(&hash, image.base());
+    // `VIVIVI_JOB_POOL_WAKE` & `VIVIVI_DEDUP_MERGE`: placed AFTER `joinwake` so `joinwake`
+    // validates original bytes first and then automatically rides the fast atomic wake path.
+    crate::hooks::job_pool_wake(&hash, image.base());
+    crate::hooks::dedup_merge(&hash, image.base());
     // Mouse and keyboard (`VIVIVI_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vivivi_hle::mousehook::install(image.base()) };

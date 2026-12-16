@@ -1363,6 +1363,24 @@ pub struct Hooks {
     /// `monitorx`/`mwaitx` + `Sleep(1)` GPU fence spin with `WaitOnAddress`
     /// directly on `Fence::value`.
     pub fence_wait: Option<Function>,
+    /// `job_pool_wake_workers` + `job_worker_main` wait + `job_pool_destroy` wake:
+    /// replaces the title's non-atomic busy-flag race + `SetEvent` storm with
+    /// atomic CAS + `WaitOnAddress`/`WakeByAddressSingle`.
+    pub job_pool_wake: Option<JobPoolWake>,
+    /// `fn_50A1190(bucket)`: replaces the title's O(N^2) pointer-dedup merge loop
+    /// with a bit-exact O(N) flat hash table.
+    pub dedup_merge: Option<Function>,
+}
+
+/// The title's job pool wake / worker idle wait / pool destroy wake sites.
+#[derive(Debug, Clone, Copy)]
+pub struct JobPoolWake {
+    /// `job_pool_wake_workers(pool, want)` entry.
+    pub wake: Function,
+    /// `job_worker_main`'s `call wait_infinite(worker->event)`.
+    pub worker_wait: CallSite,
+    /// `job_pool_destroy`'s `call SetEvent(worker->event)`.
+    pub destroy_wake: CallSite,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2148,6 +2166,24 @@ const HOOKS: &[Hooks] = &[Hooks {
     fence_wait: Some(Function {
         rva: 0x4FB_0A90,
         entry: &[0x48, 0x83, 0xEC, 0x48, 0x45, 0x89, 0xC1, 0x4C, 0x8D, 0x44, 0x24, 0x28],
+        rip_relative: &[],
+    }),
+    job_pool_wake: Some(JobPoolWake {
+        // push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 20h
+        wake: Function {
+            rva: 0x4DA_4240,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // call 0x1401784D0 (wait_infinite(worker->event))
+        worker_wait: CallSite { rva: 0x221_C3BD, bytes: [0xE8, 0x0E, 0xC1, 0xF5, 0xFD] },
+        // call 0x140005930 (SetEvent(worker->event))
+        destroy_wake: CallSite { rva: 0x221_C417, bytes: [0xE8, 0x14, 0x95, 0xDE, 0xFD] },
+    }),
+    // push rsi; push rdi; push rbx; mov r9d, dword ptr [rcx+24h]
+    dedup_merge: Some(Function {
+        rva: 0x50A_1190,
+        entry: &[0x56, 0x57, 0x53, 0x44, 0x8B, 0x49, 0x24],
         rip_relative: &[],
     }),
 }];

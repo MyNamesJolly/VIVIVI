@@ -295,7 +295,12 @@ fn lock_queue(shared: &Shared) -> std::sync::MutexGuard<'_, QueueState> {
     shared.queue.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn execute_work(shared: &Shared, scratch: &mut WorkerScratch, slot: &mut Option<Stream>, item: WorkItem) {
+fn execute_work_inner(
+    shared: &Shared,
+    scratch: &mut WorkerScratch,
+    slot: &mut Option<Stream>,
+    item: WorkItem,
+) -> (ApuResult, bool) {
     let stream = item.id.stream as usize;
     let handle = item.handle_id as *const Connection;
     let mut result = ApuResult {
@@ -366,12 +371,17 @@ fn execute_work(shared: &Shared, scratch: &mut WorkerScratch, slot: &mut Option<
         }
     }
     report(&item.id, shared.process, &result);
+    (result, item.id.options & SIGNAL != 0)
+}
+
+fn execute_work(shared: &Shared, scratch: &mut WorkerScratch, slot: &mut Option<Stream>, item: WorkItem) {
+    let (result, signal) = execute_work_inner(shared, scratch, slot, item);
     {
         let mut q = lock_queue(shared);
         q.results.push_back(result);
         shared.ready_count.fetch_add(1, Ordering::Release);
     }
-    if item.id.options & SIGNAL != 0 && !shared.event.is_null() {
+    if signal && !shared.event.is_null() {
         // SAFETY: our event; kept alive until all workers are joined in `XApuDisconnect`.
         unsafe { SetEvent(shared.event) };
     }
@@ -467,11 +477,27 @@ pub extern "system" fn XApuConnect(
                 let mut local_streams: Vec<Option<Stream>> = (0..shard_len).map(|_| None).collect();
                 let mut scratch = WorkerScratch::new();
                 let mut batch = Vec::with_capacity(64);
+                let mut done = Vec::with_capacity(64);
                 while queue_w.drain_into(&mut batch) {
                     let _measured = vivivi_gpu::drawmeas::audio(vivivi_gpu::drawmeas::Audio::Decoder);
+                    let mut need_signal = false;
                     for item in batch.drain(..) {
                         let idx = item.id.stream as usize / worker_count;
-                        execute_work(&shared_w, &mut scratch, &mut local_streams[idx], item);
+                        let (res, sig) = execute_work_inner(&shared_w, &mut scratch, &mut local_streams[idx], item);
+                        done.push(res);
+                        need_signal |= sig;
+                    }
+                    if !done.is_empty() {
+                        let count = done.len() as u32;
+                        {
+                            let mut q = lock_queue(&shared_w);
+                            q.results.extend(done.drain(..));
+                            shared_w.ready_count.fetch_add(count, Ordering::Release);
+                        }
+                        if need_signal && !shared_w.event.is_null() {
+                            // SAFETY: our event; kept alive until all workers are joined in `XApuDisconnect`.
+                            unsafe { SetEvent(shared_w.event) };
+                        }
                     }
                 }
             }) {

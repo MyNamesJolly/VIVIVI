@@ -47,9 +47,9 @@ pub enum Order {
     /// The title's.
     Title,
     /// These phases' tasks first, in this order (256: none), the rest as
-    /// the title put them. Up to 5 phases (leaving >=3 of 8 workers in title
+    /// the title put them. Up to 6 phases (leaving >=2 of 8 workers in title
     /// order so the earliest unfinished task always makes chunk-budget progress).
-    First([u32; 5]),
+    First([u32; 6]),
 }
 
 /// What `VIVIVI_PHASE_ORDER` says.
@@ -59,7 +59,7 @@ pub fn order() -> Order {
         let asked = std::env::var("VIVIVI_PHASE_ORDER").unwrap_or_default();
         let order = parse_order(&asked);
         if order == Order::Title && !asked.trim().is_empty() {
-            tracing::warn!("VIVIVI_PHASE_ORDER: not one to five phase numbers by commas, the title's order stays");
+            tracing::warn!("VIVIVI_PHASE_ORDER: not one to six phase numbers by commas, the title's order stays");
         }
         if order != Order::Title {
             tracing::info!(
@@ -72,13 +72,13 @@ pub fn order() -> Order {
     })
 }
 
-/// `VIVIVI_PHASE_ORDER`'s value read: one to five different phase numbers.
+/// `VIVIVI_PHASE_ORDER`'s value read: one to six different phase numbers.
 fn parse_order(asked: &str) -> Order {
-    let mut first = [256u32; 5];
+    let mut first = [256u32; 6];
     let mut n = 0;
     for part in asked.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         match part.parse::<u32>() {
-            Ok(id) if id < 256 && n < 5 && !first.contains(&id) => {
+            Ok(id) if id < 256 && n < 6 && !first.contains(&id) => {
                 first[n] = id;
                 n += 1;
             }
@@ -255,7 +255,7 @@ pub fn set_ring(ring: Ring) {
 fn ordered_into(ids: &[u32], order: Order, places: &mut [usize]) -> bool {
     let Order::First(first) = order else { return false };
     let n = ids.len();
-    let mut ahead = [usize::MAX; 5];
+    let mut ahead = [usize::MAX; 6];
     let mut ahead_len = 0usize;
     for &id in &first {
         if id >= 256 {
@@ -507,7 +507,7 @@ mod tests {
 
     #[test]
     fn the_named_phases_go_first_in_the_order_named_and_the_rest_keep_theirs() {
-        let order = Order::First([1, 11, 256, 256, 256]);
+        let order = Order::First([1, 11, 256, 256, 256, 256]);
         // Phases 23, 24, 11, 25, 1 wait: lighting, then water, then the rest as they were.
         assert_eq!(ordered(&[23, 24, 11, 25, 1], order), Some(vec![4, 2, 0, 1, 3]));
         assert_eq!(ordered(&[23, 24, 1, 25], order), Some(vec![2, 0, 1, 3]));
@@ -515,16 +515,17 @@ mod tests {
         assert_eq!(ordered(&[23, 24], order), None);
         assert_eq!(ordered(&[23, 1], Order::Title), None);
         // Of several tasks of one phase only the first goes ahead.
-        assert_eq!(ordered(&[21, 1, 21, 1], Order::First([1, 256, 256, 256, 256])), Some(vec![1, 0, 2, 3]));
+        assert_eq!(ordered(&[21, 1, 21, 1], Order::First([1, 256, 256, 256, 256, 256])), Some(vec![1, 0, 2, 3]));
     }
 
     #[test]
-    fn the_order_is_one_to_five_different_phase_numbers() {
-        assert_eq!(parse_order("1"), Order::First([1, 256, 256, 256, 256]));
-        assert_eq!(parse_order(" 1, 11 ,78"), Order::First([1, 11, 78, 256, 256]));
-        assert_eq!(parse_order("1,78,25,11"), Order::First([1, 78, 25, 11, 256]));
-        assert_eq!(parse_order("1,78,25,11,24"), Order::First([1, 78, 25, 11, 24]));
-        for bad in ["", "longest", "1,1", "1,11,78,25,24,69", "300", "1,x"] {
+    fn the_order_is_one_to_six_different_phase_numbers() {
+        assert_eq!(parse_order("1"), Order::First([1, 256, 256, 256, 256, 256]));
+        assert_eq!(parse_order(" 1, 11 ,78"), Order::First([1, 11, 78, 256, 256, 256]));
+        assert_eq!(parse_order("1,78,25,11"), Order::First([1, 78, 25, 11, 256, 256]));
+        assert_eq!(parse_order("1,78,25,11,24"), Order::First([1, 78, 25, 11, 24, 256]));
+        assert_eq!(parse_order("1,78,25,11,14,24"), Order::First([1, 78, 25, 11, 14, 24]));
+        for bad in ["", "longest", "1,1", "1,11,78,25,14,24,69", "300", "1,x"] {
             assert_eq!(parse_order(bad), Order::Title, "{bad}");
         }
     }

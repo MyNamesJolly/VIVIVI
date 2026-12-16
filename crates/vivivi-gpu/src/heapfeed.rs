@@ -358,7 +358,42 @@ const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    // Batch per-thread counter increments in TLS and flush every 64 calls to avoid
+    // ~23k/fr cross-core atomic cache-line bounces on `COUNTS`.
+    use std::cell::RefCell;
+    struct TlsCounts {
+        vals: [u64; 2 * EVENTS + 6],
+        pending: u32,
+    }
+    impl Drop for TlsCounts {
+        fn drop(&mut self) {
+            for (i, v) in self.vals.iter_mut().enumerate() {
+                if *v != 0 {
+                    COUNTS[i].fetch_add(*v, Ordering::Relaxed);
+                    *v = 0;
+                }
+            }
+        }
+    }
+    thread_local! {
+        static TLS: RefCell<TlsCounts> = const {
+            RefCell::new(TlsCounts { vals: [0; 2 * EVENTS + 6], pending: 0 })
+        };
+    }
+    TLS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        tls.vals[at] += n;
+        tls.pending += 1;
+        if tls.pending >= 64 {
+            tls.pending = 0;
+            for (i, v) in tls.vals.iter_mut().enumerate() {
+                if *v != 0 {
+                    COUNTS[i].fetch_add(*v, Ordering::Relaxed);
+                    *v = 0;
+                }
+            }
+        }
+    });
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -874,20 +909,26 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
-/// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Calls `f(a, b)` for each subrange of `[from, to)` outside `skip` (sorted and apart),
+/// in order, with zero heap allocations (fast-path returns immediately when `skip` has no overlap).
+#[inline]
+fn for_each_outside(from: usize, to: usize, skip: &[(usize, usize)], mut f: impl FnMut(usize, usize) -> bool) {
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
-        if a > at {
-            out.push((at, a));
+    for &(a, b) in skip {
+        if b <= from {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
+        if a > at && !f(at, a) {
+            return;
         }
         at = at.max(b);
     }
     if at < to {
-        out.push((at, to));
+        let _ = f(at, to);
     }
-    out
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -952,9 +993,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         let mut wanted: Option<(Want, usize)> = None;
         let mut fills: Vec<Arc<Fill>> = Vec::new();
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
+            let mut process_piece = |feed: &mut Feed, a: usize, b: usize| -> bool {
                 // Mapped: the bytes go where the shaders read them, with no
                 // copy queued and nothing for the copy queue to wait for.
                 if feed.write_mapped(a, b).is_some() {
@@ -963,10 +1003,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                     count(2 * event as usize + 1, (b - a) as u64);
                     // With the check: the differing runs this covers are stated.
                     #[cfg(feature = "diagnostics")]
-                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                    if let Feed { follow, model: Some(model), .. } = feed {
                         follow.stated(a, b, event, model, start);
                     }
-                    continue;
+                    return true;
                 }
                 match feed.reserve(start, a, b, &mut made) {
                     Ok(fill) => {
@@ -976,15 +1016,24 @@ pub fn written(address: usize, len: usize, event: Event) {
                         count(2 * event as usize + 1, (b - a) as u64);
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        if let Feed { follow, model: Some(model), .. } = feed {
                             follow.stated(a, b, event, model, start);
                         }
+                        true
                     }
                     Err(want) => {
                         wanted = Some((want, a));
-                        break;
+                        false
                     }
                 }
+            };
+            // Fast path (zero allocations): common case where `cards_own` has no overlap with `[from, to)`.
+            let has_overlap = feed.cards_own.iter().any(|&(a, b)| a < to && b > from);
+            if !has_overlap {
+                let _ = process_piece(&mut feed, from, to);
+            } else {
+                let skip = feed.cards_own.clone();
+                for_each_outside(from, to, &skip, |a, b| process_piece(&mut feed, a, b));
             }
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
@@ -1157,14 +1206,11 @@ impl std::ops::Deref for ShardedOwnGuard<'_> {
 /// as the feed's lock keeps it otherwise.
 static CARDS_OWN: ShardedCardsOwn = ShardedCardsOwn::new();
 
-/// The heap's bytes in stripes of 4 KiB from its start, stripe `i` locked by
-/// `STRIPES[i % STRIPE_COUNT]`, each padded to a 64-byte cache line. A direct
-/// write holds the locks of every stripe its range covers, taken in ascending
-/// order (no two writers wait on each other in a circle), so two ranges that
-/// share a byte share a lock without colliding on disjoint 4 KiB chunks inside
-/// the same 64 KiB transient page.
-const STRIPE_COUNT: usize = 1024;
-const STRIPE_SHIFT: u32 = 12;
+/// The heap's bytes in stripes of 512 B from its start, stripe `i` locked by
+/// `STRIPES[i % STRIPE_COUNT]`, each padded to a 64-byte cache line. Finer 512 B
+/// stripes avoid false collisions between small 48-92 B concurrent records.
+const STRIPE_COUNT: usize = 4096;
+const STRIPE_SHIFT: u32 = 9;
 static STRIPES: [PaddedMutex; STRIPE_COUNT] = [const { PaddedMutex(Mutex::new(())) }; STRIPE_COUNT];
 
 /// The locks of the stripes covering heap offsets `[a, b)` (`a < b`), as a set
@@ -1259,7 +1305,7 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
     #[cfg(feature = "diagnostics")]
     let mut checked = if check_on() { Some(feed()) } else { None };
     let mut kept = 0;
-    for (a, b) in outside(from, to, &own) {
+    for_each_outside(from, to, &own, |a, b| {
         kept += b - a;
         count(2 * event as usize, 1);
         count(2 * event as usize + 1, (b - a) as u64);
@@ -1273,15 +1319,51 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
             // SAFETY: `[a, b)` lies in `[hs, he)`, inside the mapping, apart from `now`.
             direct_write(base, a - hs, b - hs, |dst| unsafe { std::ptr::copy_nonoverlapping(now.as_ptr(), dst, b - a) });
             follow.stated(a, b, event, model, hs);
-            continue;
+            return true;
         }
         #[cfg(feature = "diagnostics")]
         if verify_on() {
             direct_verified(base, hs, a, b);
-            continue;
+            return true;
         }
-        direct_write(base, a - hs, b - hs, |dst| take(a, dst, b - a));
-    }
+        // Chunk large writes (>8 KiB) one stripe at a time so multi-MB uploads never
+        // lock all stripes simultaneously and stall the 8 concurrent render threads.
+        const CHUNK_THRESHOLD: usize = 8192;
+        if b - a > CHUNK_THRESHOLD {
+            let mut pos = a;
+            let mut total_held = 0u64;
+            let mut total_wait_us = 0u64;
+            while pos < b {
+                let off = pos - hs;
+                let next_stripe = ((off >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT;
+                let chunk_end = (hs + next_stripe).min(b);
+                let idx = (off >> STRIPE_SHIFT) % STRIPE_COUNT;
+                let guard = match STRIPES[idx].0.try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let began = std::time::Instant::now();
+                        let g = STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+                        total_held += 1;
+                        total_wait_us += began.elapsed().as_micros() as u64;
+                        g
+                    }
+                };
+                take(pos, (base + off) as *mut u8, chunk_end - pos);
+                drop(guard);
+                pos = chunk_end;
+            }
+            crate::host::drain_write_combined();
+            DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            if total_held > 0 {
+                DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                DIRECT_COUNTS[2].fetch_add(total_wait_us, Ordering::Relaxed);
+            }
+        } else {
+            direct_write(base, a - hs, b - hs, |dst| take(a, dst, b - a));
+        }
+        true
+    });
     if kept < to - from {
         count(REFUSED, 1);
         count(REFUSED + 1, (to - from - kept) as u64);

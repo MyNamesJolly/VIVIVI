@@ -40,6 +40,495 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave 7C #1: Job-pool wake / idle-wait replacement (`VIVIVI_JOB_POOL_WAKE`)
+// ---------------------------------------------------------------------------
+
+mod job_wake {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    type WaitOnAddressFn = unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+    type WakeByAddressFn = unsafe extern "system" fn(*const c_void);
+
+    struct SynchFns {
+        wait: WaitOnAddressFn,
+        wake_one: WakeByAddressFn,
+        wake_all: WakeByAddressFn,
+    }
+
+    fn synch() -> Option<&'static SynchFns> {
+        static FNS: OnceLock<Option<SynchFns>> = OnceLock::new();
+        FNS.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+            let dll = b"api-ms-win-core-synch-l1-2-0.dll\0";
+            // SAFETY: NUL-terminated ASCII DLL and symbol names.
+            unsafe {
+                let mut module = GetModuleHandleA(dll.as_ptr());
+                if module.is_null() {
+                    module = LoadLibraryA(dll.as_ptr());
+                }
+                if module.is_null() {
+                    return None;
+                }
+                let wait = GetProcAddress(module, b"WaitOnAddress\0".as_ptr())?;
+                let wake_one = GetProcAddress(module, b"WakeByAddressSingle\0".as_ptr())?;
+                let wake_all = GetProcAddress(module, b"WakeByAddressAll\0".as_ptr())?;
+                Some(SynchFns {
+                    wait: std::mem::transmute::<_, WaitOnAddressFn>(wait),
+                    wake_one: std::mem::transmute::<_, WakeByAddressFn>(wake_one),
+                    wake_all: std::mem::transmute::<_, WakeByAddressFn>(wake_all),
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    const MAX_SLOTS: usize = 128;
+
+    #[repr(align(64))]
+    struct WorkerWake {
+        handle: AtomicUsize,
+        signal: AtomicU32,
+        parked: AtomicU32,
+    }
+
+    impl WorkerWake {
+        const fn new() -> Self {
+            Self {
+                handle: AtomicUsize::new(0),
+                signal: AtomicU32::new(0),
+                parked: AtomicU32::new(0),
+            }
+        }
+    }
+
+    static SLOTS: [WorkerWake; MAX_SLOTS] = [const { WorkerWake::new() }; MAX_SLOTS];
+    static ORIG_WAKE: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static TLS_SLOT: Cell<(usize, usize)> = const { Cell::new((0, usize::MAX)) };
+    }
+
+    #[inline]
+    fn slot_for(event: usize) -> Option<&'static WorkerWake> {
+        if event == 0 {
+            return None;
+        }
+        let (cached_h, cached_idx) = TLS_SLOT.get();
+        if cached_h == event && cached_idx < MAX_SLOTS {
+            return Some(&SLOTS[cached_idx]);
+        }
+        for (idx, s) in SLOTS.iter().enumerate() {
+            let h = s.handle.load(Ordering::Acquire);
+            if h == event {
+                TLS_SLOT.set((event, idx));
+                return Some(s);
+            }
+            if h == 0
+                && s.handle
+                    .compare_exchange(0, event, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                TLS_SLOT.set((event, idx));
+                return Some(s);
+            }
+            // Another thread claimed this slot with the same event just now.
+            if s.handle.load(Ordering::Acquire) == event {
+                TLS_SLOT.set((event, idx));
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn find_slot(event: usize) -> Option<&'static WorkerWake> {
+        if event == 0 {
+            return None;
+        }
+        for s in &SLOTS {
+            let h = s.handle.load(Ordering::Acquire);
+            if h == event {
+                return Some(s);
+            }
+            if h == 0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    extern "system" fn wake_workers(pool: *const u8, want: i32) {
+        if pool.is_null() || want <= 0 {
+            return;
+        }
+        // SAFETY: `pool` is a valid title `JobPool` (+0x00 workers, +0x14 n).
+        let (workers, n) = unsafe {
+            let n = pool.add(0x14).cast::<u32>().read_volatile();
+            if n == 0 {
+                return;
+            }
+            let workers = pool.cast::<usize>().read_volatile();
+            (workers, n)
+        };
+        if workers == 0 {
+            return;
+        }
+        let want_u = (want as u32).min(n);
+        let mut busy = 0u32;
+        for k in 0..n as usize {
+            // SAFETY: each worker entry is 0x40 bytes; +0x10 is `busy` (0 or 1).
+            let b = unsafe { &*((workers + k * 0x40 + 0x10) as *const AtomicU32) };
+            if b.load(Ordering::Acquire) != 0 {
+                busy += 1;
+            }
+        }
+        if want_u <= busy {
+            return;
+        }
+        let mut need = want_u - busy;
+        let synch = synch();
+        for k in 0..n as usize {
+            if need == 0 {
+                break;
+            }
+            let w_ptr = workers + k * 0x40;
+            // SAFETY: valid worker entry in `workers[0..n]`.
+            let b = unsafe { &*((w_ptr + 0x10) as *const AtomicU32) };
+            if b.load(Ordering::Relaxed) != 0 {
+                continue;
+            }
+            // Atomic CAS eliminates multi-pusher duplicate wake storms on the same idle worker.
+            if b.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                continue;
+            }
+            need -= 1;
+            // SAFETY: +0x18 is the worker's Windows event handle.
+            let event = unsafe { ((w_ptr + 0x18) as *const usize).read_volatile() };
+            if let (Some(fns), Some(slot)) = (synch, slot_for(event)) {
+                slot.signal.store(1, Ordering::SeqCst);
+                if slot.parked.load(Ordering::SeqCst) != 0 {
+                    // SAFETY: valid address of `slot.signal`.
+                    unsafe { (fns.wake_one)(slot.signal.as_ptr().cast()) };
+                }
+            } else if event != 0 {
+                // SAFETY: fallback to the original Windows event handle.
+                unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
+            }
+        }
+    }
+
+    extern "system" fn worker_idle_wait(event: usize) -> u32 {
+        let Some(fns) = synch() else {
+            let orig: extern "system" fn(usize) -> u32 =
+                unsafe { std::mem::transmute(ORIG_WAIT.load(Ordering::Acquire)) };
+            return orig(event);
+        };
+        let Some(slot) = slot_for(event) else {
+            let orig: extern "system" fn(usize) -> u32 =
+                unsafe { std::mem::transmute(ORIG_WAIT.load(Ordering::Acquire)) };
+            return orig(event);
+        };
+        // Fast path: already signalled while finishing the previous job (0 syscalls).
+        if slot.signal.swap(0, Ordering::AcqRel) != 0 {
+            return 0;
+        }
+        // Tiny ~0.2 us spin catches immediate child-job wakes without entering the kernel.
+        for _ in 0..16 {
+            std::hint::spin_loop();
+            if slot.signal.load(Ordering::Acquire) != 0 && slot.signal.swap(0, Ordering::AcqRel) != 0 {
+                return 0;
+            }
+        }
+        // Park with Dekker `SeqCst` handshake so no wake can ever be lost.
+        let zero: u32 = 0;
+        loop {
+            slot.parked.store(1, Ordering::SeqCst);
+            if slot.signal.swap(0, Ordering::SeqCst) != 0 {
+                slot.parked.store(0, Ordering::Relaxed);
+                return 0;
+            }
+            // SAFETY: valid 4-byte atomic address and compare value; INFINITE wait.
+            unsafe {
+                (fns.wait)(
+                    slot.signal.as_ptr().cast(),
+                    (&raw const zero).cast(),
+                    4,
+                    windows_sys::Win32::System::Threading::INFINITE,
+                );
+            }
+        }
+    }
+
+    extern "system" fn destroy_wake(event: usize) -> i32 {
+        if let (Some(fns), Some(slot)) = (synch(), find_slot(event)) {
+            slot.signal.store(1, Ordering::SeqCst);
+            // SAFETY: valid address of `slot.signal`.
+            unsafe { (fns.wake_all)(slot.signal.as_ptr().cast()) };
+            1
+        } else if event != 0 {
+            // SAFETY: original Windows event handle.
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) }
+        } else {
+            0
+        }
+    }
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        if std::env::var("VIVIVI_JOB_POOL_WAKE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        {
+            return;
+        }
+        let Some(jp) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.job_pool_wake) else {
+            return;
+        };
+        if synch().is_none() {
+            tracing::warn!("hook: job_pool_wake skipped: WaitOnAddress unavailable");
+            return;
+        }
+        // Verify all 3 sites match exact bytes before patching any of them.
+        // SAFETY: mapped title image; no title thread runs yet.
+        let checks = [
+            ("wake", jp.wake.rva, jp.wake.entry),
+            ("worker_wait", jp.worker_wait.rva, jp.worker_wait.bytes.as_slice()),
+            ("destroy_wake", jp.destroy_wake.rva, jp.destroy_wake.bytes.as_slice()),
+        ];
+        for (name, rva, want) in checks {
+            let got = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
+            if got != want {
+                tracing::warn!("hook: job_pool_wake ({name}) at title+{rva:#x} bytes mismatch; nothing placed");
+                return;
+            }
+        }
+        // Decode original wait_infinite target from the rel32 call at `worker_wait` for fallback.
+        let rel = i32::from_le_bytes([
+            jp.worker_wait.bytes[1],
+            jp.worker_wait.bytes[2],
+            jp.worker_wait.bytes[3],
+            jp.worker_wait.bytes[4],
+        ]);
+        let orig_wait = (base + jp.worker_wait.rva + 5).wrapping_add(rel as isize as usize);
+        ORIG_WAIT.store(orig_wait, Ordering::Release);
+        // SAFETY: verified entry and call sites; no title threads running yet.
+        unsafe {
+            if let Err(e) = vivivi_loader::call_site(
+                base + jp.worker_wait.rva,
+                &jp.worker_wait.bytes,
+                worker_idle_wait as *const () as usize,
+            ) {
+                tracing::warn!("hook: job_pool_wake worker_wait not placed: {e}");
+                return;
+            }
+            if let Err(e) = vivivi_loader::call_site(
+                base + jp.destroy_wake.rva,
+                &jp.destroy_wake.bytes,
+                destroy_wake as *const () as usize,
+            ) {
+                tracing::warn!("hook: job_pool_wake destroy_wake not placed: {e}");
+                return;
+            }
+            if let Err(e) = vivivi_loader::detour(
+                base + jp.wake.rva,
+                jp.wake.entry,
+                jp.wake.rip_relative,
+                wake_workers as *const () as usize,
+                &ORIG_WAKE,
+            ) {
+                tracing::warn!("hook: job_pool_wake wake not placed: {e}");
+                return;
+            }
+        }
+        tracing::info!(
+            "hook: job_pool_wake_workers (title+{:#x}) + worker_wait (title+{:#x}) use atomic CAS + WaitOnAddress (VIVIVI_JOB_POOL_WAKE)",
+            jp.wake.rva,
+            jp.worker_wait.rva
+        );
+    }
+}
+
+pub fn job_pool_wake(blake3_hex: &str, base: usize) {
+    job_wake::install(blake3_hex, base);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 7C #2: O(N^2) -> O(N) pointer-dedup merge (`fn_50A1190`, `VIVIVI_DEDUP_MERGE`)
+// ---------------------------------------------------------------------------
+
+mod dedup_merge_hook {
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicUsize;
+
+    static ORIG_DEDUP: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct Entry {
+        _pad0: u64,
+        ptr: usize,
+        _pad10: u16,
+        f12: u16,
+        f14: u32,
+        _pad18: u32,
+        f1c: u16,
+        f1e: u16,
+    }
+
+    struct HashSlot {
+        key: usize,
+        first_idx: u32,
+        epoch: u32,
+    }
+
+    struct DedupTable {
+        slots: Vec<HashSlot>,
+        epoch: u32,
+    }
+
+    impl DedupTable {
+        fn new() -> Self {
+            Self { slots: Vec::new(), epoch: 0 }
+        }
+
+        #[inline]
+        fn reset(&mut self, count: usize) {
+            let need = (count * 2).next_power_of_two().max(64);
+            if self.slots.len() < need {
+                self.slots.resize_with(need, || HashSlot { key: 0, first_idx: 0, epoch: 0 });
+                self.epoch = 1;
+            } else {
+                self.epoch = self.epoch.wrapping_add(1);
+                if self.epoch == 0 {
+                    for s in &mut self.slots {
+                        s.epoch = 0;
+                    }
+                    self.epoch = 1;
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TABLE: RefCell<DedupTable> = RefCell::new(DedupTable::new());
+    }
+
+    #[inline(always)]
+    unsafe fn eligible(p: usize) -> bool {
+        // Original: `test rsi, rsi; je skip; cmp word ptr [rsi+0x14], 0; jns skip`
+        p != 0 && unsafe { *((p + 0x14) as *const i16) } < 0
+    }
+
+    extern "system" fn dedup_merge_fast(bucket: *mut u8) {
+        if bucket.is_null() {
+            return;
+        }
+        // SAFETY: `bucket` has `count: u32` at +0x24 and `arr: *mut Entry` at +0x28.
+        let (count, arr) = unsafe {
+            let count = bucket.add(0x24).cast::<u32>().read() as usize;
+            if count < 2 {
+                return;
+            }
+            let arr = bucket.add(0x28).cast::<*mut Entry>().read();
+            (count, arr)
+        };
+        if arr.is_null() {
+            return;
+        }
+        // Small bucket fast path: register-hoisted loop without touching TLS table.
+        if count <= 16 {
+            // SAFETY: `arr[0..count]` are valid 32-byte entries.
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(arr, count);
+                for i in 0..count - 1 {
+                    let p = slice[i].ptr;
+                    if !eligible(p) {
+                        continue;
+                    }
+                    let mut f12 = slice[i].f12;
+                    let mut f14 = slice[i].f14;
+                    let mut f1c = slice[i].f1c;
+                    let mut f1e = slice[i].f1e;
+                    for j in (i + 1)..count {
+                        if slice[j].ptr == p {
+                            f12 |= slice[j].f12;
+                            f14 |= slice[j].f14;
+                            f1c |= slice[j].f1c;
+                            f1e |= slice[j].f1e & 0x1f;
+                            slice[j].ptr = 0;
+                        }
+                    }
+                    slice[i].f12 = f12;
+                    slice[i].f14 = f14;
+                    slice[i].f1c = f1c;
+                    slice[i].f1e = f1e;
+                }
+            }
+            return;
+        }
+        // O(N) bit-exact left-to-right dedup merge using a TLS open-addressed hash table.
+        TABLE.with(|cell| {
+            let mut tbl = cell.borrow_mut();
+            tbl.reset(count);
+            let epoch = tbl.epoch;
+            let mask = tbl.slots.len() - 1;
+            let slots = tbl.slots.as_mut_slice();
+            // SAFETY: `arr[0..count]` are valid 32-byte entries.
+            let slice = unsafe { std::slice::from_raw_parts_mut(arr, count) };
+            for i in 0..count {
+                let p = slice[i].ptr;
+                if unsafe { !eligible(p) } {
+                    continue;
+                }
+                let mut h = ((p >> 4) ^ (p >> 16)).wrapping_mul(0x9E37_79B9_7F4A_7C15) & mask;
+                loop {
+                    let slot = &mut slots[h];
+                    if slot.epoch != epoch {
+                        slot.epoch = epoch;
+                        slot.key = p;
+                        slot.first_idx = i as u32;
+                        break;
+                    }
+                    if slot.key == p {
+                        let first = slot.first_idx as usize;
+                        slice[first].f12 |= slice[i].f12;
+                        slice[first].f14 |= slice[i].f14;
+                        slice[first].f1c |= slice[i].f1c;
+                        slice[first].f1e |= slice[i].f1e & 0x1f;
+                        slice[i].ptr = 0;
+                        break;
+                    }
+                    h = (h + 1) & mask;
+                }
+            }
+        });
+    }
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        if std::env::var("VIVIVI_DEDUP_MERGE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        {
+            return;
+        }
+        let Some(f) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.dedup_merge) else {
+            return;
+        };
+        // SAFETY: exact verified leaf function; no title threads running yet.
+        match unsafe {
+            vivivi_loader::detour(base + f.rva, f.entry, f.rip_relative, dedup_merge_fast as *const () as usize, &ORIG_DEDUP)
+        } {
+            Ok(()) => tracing::info!("hook: fn_50A1190 at title+{:#x} uses O(N) flat hash dedup (VIVIVI_DEDUP_MERGE)", f.rva),
+            Err(e) => tracing::warn!("hook: fn_50A1190 at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
+}
+
+pub fn dedup_merge(blake3_hex: &str, base: usize) {
+    dedup_merge_hook::install(blake3_hex, base);
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`vivivi_game::hooks::Hooks::constant_alignments`): a table's
@@ -2889,12 +3378,11 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// or why it did nothing. Wrapped: one argument in rcx, nothing read above
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
-extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "system" fn planes_written_back(player: u64, _b: u64, _c: u64, _d: u64) -> u64 {
     use vivivi_hle::texevents::VideoSkip;
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
-    let result = original(player, b, c, d);
+    // Skip `tex_bink_writeback_frame_planes`'s Xbox `clwb` cache-writeback loops
+    // (coherent on PC x86; void function, we upload planes via `video_written` below).
+    let result = 0u64;
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
         std::array::from_fn(field);

@@ -182,6 +182,7 @@ fn hook(hwnd: HWND) {
     }
     super::theme::apply(hwnd);
     super::gameinput::mnk::register_raw_mouse(hwnd);
+    super::gameinput::register_raw_keyboard(hwnd);
 }
 
 /// Mouse and keyboard's share of the window's messages
@@ -262,6 +263,16 @@ extern "system" fn window_proc(
     }
     if vivivi_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
+    }
+    match message {
+        wm::WM_INPUT => {
+            if super::gameinput::on_raw_keyboard_input(lparam) {
+                return 0;
+            }
+        }
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => super::gameinput::clear_raw_keys(),
+        wm::WM_SETFOCUS => super::gameinput::sync_raw_keys(),
+        _ => {}
     }
     // Darner's mouse and keyboard (`VIVIVI_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.

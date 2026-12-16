@@ -227,10 +227,12 @@ fn raise_if(p: &'static Policy, on: bool) -> Raised {
         if depth > 0 {
             return Raised { counted: true, ..Raised::NONE };
         }
-        // Background threads explicitly set below NORMAL (`dstorage`, `mip textures ahead`,
-        // `vivivi-reaper`) must not linger at THREAD_PRIORITY_HIGHEST (+2) for up to 4 ms,
-        // or streaming bursts preempt the 8 render workers on 6C/12T CPUs. Raise them only
-        // to NORMAL (0) for the exact lock scope and restore immediately on Drop.
+        if p.linger > 0 {
+            let linger = linger_enter(p).then_some(p);
+            return Raised { counted: true, linger, ..Raised::NONE };
+        }
+        // Without linger: raise below-normal background threads only to NORMAL (0)
+        // so streaming bursts never preempt HIGHEST (+2) render workers.
         if kind() == 2 {
             let base = base_now(p);
             if base != UNKNOWN && base < 0 {
@@ -238,10 +240,6 @@ fn raise_if(p: &'static Policy, on: bool) -> Raised {
                 let was = (unsafe { SetThreadPriority(GetCurrentThread(), 0) } != 0).then_some(base);
                 return Raised { was, counted: true, ..Raised::NONE };
             }
-        }
-        if p.linger > 0 {
-            let linger = linger_enter(p).then_some(p);
-            return Raised { counted: true, linger, ..Raised::NONE };
         }
         return Raised { was: raise_now(p), counted: true, ..Raised::NONE };
     }
@@ -403,8 +401,12 @@ fn linger_enter(p: &'static Policy) -> bool {
         }
     }
     let base = base_now(p);
+    // Below-normal background threads (`dstorage`, `mip textures ahead`, `vivivi-reaper`)
+    // linger at NORMAL (0) instead of HIGHEST (+2): eliminates per-call `SetThreadPriority`
+    // storms without ever preempting HIGHEST (+2) render workers on 6C/12T CPUs.
+    let target = if base < 0 { 0 } else { FLOOR };
     // SAFETY: calling thread's pseudo handle.
-    if base == UNKNOWN || base >= FLOOR || unsafe { SetThreadPriority(GetCurrentThread(), FLOOR) } == 0 {
+    if base == UNKNOWN || base >= target || unsafe { SetThreadPriority(GetCurrentThread(), target) } == 0 {
         return false;
     }
     s.base.store(base, Ordering::Relaxed);
