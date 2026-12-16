@@ -53,6 +53,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
@@ -60,14 +63,21 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
-    } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
-        packed_indices_len(d0, d1, &[])
+    let need = (blocks * 16) as usize;
+    if need == 0 {
+        return packed_indices_len(d0, d1, &[]);
     }
+    RECORDS.with(|cell| {
+        let mut records = cell.borrow_mut();
+        records.resize(need, 0);
+        if crate::host::read_into((ib + 12) as *const u8, &mut records) {
+            packed_indices_len(d0, d1, &records)
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        }
+    })
 }
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the

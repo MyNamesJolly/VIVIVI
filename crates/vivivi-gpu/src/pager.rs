@@ -587,6 +587,11 @@ struct State {
     /// committed pages; [`later_on`]): neither handed out nor free until the decommitting thread
     /// (or a hand-out that finds no room) has given their pages back.
     limbo: Vec<(u32, usize, u32)>,
+    /// Bounded hot pool of already-committed free blocks by buddy order:
+    /// `(page, committed_pages)`. Recycled directly without `VirtualFree(MEM_DECOMMIT)`
+    /// TLB shootdowns or `VirtualAlloc(MEM_COMMIT)` + demand-zero OS page faults.
+    hot: Vec<Vec<(u32, u32)>>,
+    hot_bytes: usize,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -609,6 +614,8 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             limbo: Vec::new(),
+            hot: Vec::new(),
+            hot_bytes: 0,
             counted: 0,
         }
     }
@@ -648,9 +655,20 @@ impl State {
         }
     }
 
-    /// A block nothing holds or writes any more goes back to the free ones: its pages to the
-    /// system first, now or (with [`later_on`]) by the decommitting thread, with no lock held.
+    /// A block nothing holds or writes any more goes back to the free ones:
+    /// kept in the bounded hot committed pool when within `hot_cap_bytes()`,
+    /// otherwise decommitted now or via `vivivi-decommit` ([`later_on`]).
     fn free(&mut self, page: u32, order: usize, committed: u32) {
+        let cap = hot_cap_bytes();
+        let bytes = committed as usize * PAGE;
+        if cap > 0 && committed > 0 && self.hot_bytes.saturating_add(bytes) <= cap {
+            if self.hot.len() <= order {
+                self.hot.resize_with(order + 1, Vec::new);
+            }
+            self.hot[order].push((page, committed));
+            self.hot_bytes += bytes;
+            return;
+        }
         if later_on() {
             self.limbo.push((page, order, committed));
             LIMBO_NOW.store(self.limbo.len(), Relaxed);
@@ -661,20 +679,43 @@ impl State {
         }
     }
 
-    /// A free block of 2^`order` pages; the blocks waiting for their decommit go back first
-    /// if there is none (so the room handed out is never less than without [`later_on`]).
-    fn take(&mut self, order: usize) -> Option<u32> {
-        self.buddy.take(order).or_else(|| {
-            if self.limbo.is_empty() {
-                return None;
-            }
-            LIMBO_NOW.store(0, Relaxed);
-            for (page, order, committed) in std::mem::take(&mut self.limbo) {
-                self.decommit(page, committed);
+    /// Drains all blocks from the hot committed pool back into `buddy`
+    /// (decommitting them) when the buddy allocator runs out of room.
+    fn drain_hot(&mut self) {
+        if self.hot_bytes == 0 {
+            return;
+        }
+        let base = self.base;
+        for (order, list) in self.hot.iter_mut().enumerate() {
+            for (page, committed) in list.drain(..) {
+                decommit_at(base + page as usize * PAGE, committed);
                 self.buddy.give(page, order);
             }
-            add(LIMBO_DRAINED_HERE, 1);
-            self.buddy.take(order)
+        }
+        self.hot_bytes = 0;
+    }
+
+    /// A free block of 2^`order` pages; blocks waiting in `limbo` or `hot` go
+    /// back first if the buddy allocator has none (so available room is never
+    /// less than without them).
+    fn take(&mut self, order: usize) -> Option<u32> {
+        self.buddy.take(order).or_else(|| {
+            if !self.limbo.is_empty() {
+                LIMBO_NOW.store(0, Relaxed);
+                for (page, order, committed) in std::mem::take(&mut self.limbo) {
+                    self.decommit(page, committed);
+                    self.buddy.give(page, order);
+                }
+                add(LIMBO_DRAINED_HERE, 1);
+                if let Some(p) = self.buddy.take(order) {
+                    return Some(p);
+                }
+            }
+            if self.hot_bytes > 0 {
+                self.drain_hot();
+                return self.buddy.take(order);
+            }
+            None
         })
     }
 
@@ -730,17 +771,34 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
+        let needed = (round64k(bytes) / PAGE as u64) as u32;
+        if let Some((page, prev_committed)) = self.hot.get_mut(order).and_then(Vec::pop) {
+            self.hot_bytes = self.hot_bytes.saturating_sub(prev_committed as usize * PAGE);
+            let committed = if needed > prev_committed {
+                if !self.commit(page + prev_committed, needed - prev_committed) {
+                    self.decommit(page, prev_committed);
+                    self.buddy.give(page, order);
+                    add(REFUSED_ROOM, 1);
+                    return None;
+                }
+                needed
+            } else {
+                prev_committed
+            };
+            self.blocks.insert(page, Block { order: order as u8, kind, committed });
+            self.counted += round64k(bytes);
+            return Some(self.address(page));
+        }
         let Some(page) = self.take(order) else {
             add(REFUSED_ROOM, 1);
             return None;
         };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
-        if !self.commit(page, committed) {
+        if !self.commit(page, needed) {
             self.buddy.give(page, order);
             add(REFUSED_ROOM, 1);
             return None;
         }
-        self.blocks.insert(page, Block { order: order as u8, kind, committed });
+        self.blocks.insert(page, Block { order: order as u8, kind, committed: needed });
         self.counted += round64k(bytes);
         Some(self.address(page))
     }
@@ -813,15 +871,21 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.take(0) else {
-            add(REFUSED_ROOM, 1);
-            return None;
+        let page = if let Some((page, prev_committed)) = self.hot.get_mut(0).and_then(Vec::pop) {
+            self.hot_bytes = self.hot_bytes.saturating_sub(prev_committed as usize * PAGE);
+            page
+        } else {
+            let Some(page) = self.take(0) else {
+                add(REFUSED_ROOM, 1);
+                return None;
+            };
+            if !self.commit(page, 1) {
+                self.buddy.give(page, 0);
+                add(REFUSED_ROOM, 1);
+                return None;
+            }
+            page
         };
-        if !self.commit(page, 1) {
-            self.buddy.give(page, 0);
-            add(REFUSED_ROOM, 1);
-            return None;
-        }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -901,6 +965,23 @@ impl State {
 /// locks meanwhile (the title's unraised). Until then the block is neither handed out nor free
 /// ([`State::take`] gives them back itself if a hand-out finds no room); its pages stay
 /// committed a moment longer.
+/// Bounded hot pool of already-committed arena blocks kept across free/alloc
+/// cycles (`VIVIVI_PAGER_HOT_MB`, default 128 MiB, `0` disables).
+fn hot_cap_bytes() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VIVIVI_PAGER_HOT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(128)
+            .min(1024);
+        if mb > 0 {
+            tracing::info!(mb, "perf: streamed arena hot committed recycle pool (VIVIVI_PAGER_HOT_MB)");
+        }
+        mb << 20
+    })
+}
+
 fn later_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

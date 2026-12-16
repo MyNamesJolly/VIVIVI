@@ -1381,35 +1381,36 @@ impl Lease {
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
-            None
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
-        };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = s.next;
-                s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
-                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
+        if len <= SLAB_OWN {
+            let mut s = slabs();
+            let hit = s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)));
+            if let Some((id, at)) = hit {
+                let b = s.by_id.get_mut(&id)?;
+                b.used += len;
+                let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+                s.leases += 1;
+                s.leased += len;
+                return Some(Lease { slab: id, at, len, resource, gpu });
             }
-        };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+        }
+        // Allocate the new slab buffer outside `SLABS` so other threads never
+        // stall behind D3D12 resource/heap creation.
+        let whole = if len > SLAB_OWN { len } else { SLAB };
+        let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
+        crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        let mut free = Runs::new(whole);
+        let at = free.take(len)?;
+        let mut s = slabs();
+        let id = s.next;
+        s.next += 1;
+        let lease_res = resource.clone();
+        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len });
+        C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        Some(Lease { slab: id, at, len, resource: lease_res, gpu: gpu + at })
     }
 }
 
@@ -2223,10 +2224,13 @@ pub(crate) use marks::{HEAD as FRAME_HEAD, frame_columns, report as marks_report
 /// were rehydrated before in this session. `desc` the call's description (its source at
 /// +0x20), `header` the packed structure's header where the call gave one apart.
 fn mark_rehydrate(job: &Job, desc: u64, header: u64) {
-    // Only where a file or the card report reads the counts.
+    // Only when explicitly requested (`VIVIVI_RT_MARKS=1` or `VIVIVI_CARD_TIMES`):
+    // avoids up to 9 SEH `read_title` calls + global `KEYS` mutex per rehydrate
+    // during normal play with `VIVIVI_SLOW_FRAMES` enabled.
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| {
-        std::env::var_os("VIVIVI_CARD_TIMES").is_some() || std::env::var_os("VIVIVI_SLOW_FRAMES").is_some()
+        std::env::var_os("VIVIVI_CARD_TIMES").is_some()
+            || std::env::var("VIVIVI_RT_MARKS").is_ok_and(|v| v.trim() == "1")
     }) {
         return;
     }
@@ -3467,8 +3471,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 Some((at, _)) => scratch_at.push(Ok(at)),
                 None => {
-                    scratch_at.push(Err(scratch_len));
-                    scratch_len += need.max(1).next_multiple_of(256);
+                    let aligned = need.max(1).next_multiple_of(256);
+                    scratch_at.push(Err(aligned));
+                    scratch_len += aligned;
                 }
             }
             // (a range of a slab keeps its size; an update keeps the structure's)
@@ -3623,12 +3628,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
-    SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len == 0 {
+    // The layer's scratch, for a rehydrate call's builds. Cap the allocated
+    // scratch buffer at 32 MiB (`heaps::MOST`, or the largest single build)
+    // and reuse it across waves separated by a UAV barrier so large rehydrate
+    // bursts stay in placed heaps instead of falling back to committed buffers.
+    const SCRATCH_CHUNK: u64 = 32 << 20;
+    let max_single_scratch = scratch_at.iter().filter_map(|r| r.err()).max().unwrap_or(0);
+    let scratch_cap = if scratch_len <= SCRATCH_CHUNK {
+        scratch_len
+    } else {
+        SCRATCH_CHUNK.max(max_single_scratch)
+    };
+    SCRATCH_MOST.fetch_max(scratch_cap, Ordering::Relaxed);
+    let scratch = if scratch_cap == 0 {
         None
     } else {
-        let Some(scratch) = brief_buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = brief_buffer(scratch_cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3673,10 +3688,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        let mut cursor = 0u64;
         for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
-                Err(offset) => base + offset,
+                Err(need) => {
+                    if cursor > 0 && cursor + need > scratch_cap {
+                        l4.ResourceBarrier(&[uav_barrier()]);
+                        cursor = 0;
+                    }
+                    let offset = cursor;
+                    cursor += need;
+                    base + offset
+                }
             };
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
