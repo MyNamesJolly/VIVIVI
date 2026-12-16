@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -73,6 +73,7 @@ thread_local! {
     /// textures its views move to unordered access, and those it reads
     /// through a view in another format that is a view of the texture
     /// itself (`crate::formatviews`).
+    static CAST_USE_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CAST_USE: std::cell::RefCell<CastUse> = const {
         std::cell::RefCell::new(CastUse {
             written: Vec::new(),
@@ -496,10 +497,8 @@ pub(crate) struct State {
     /// ([`SlotTable`]).
     table_slots: [Vec<SlotTable>; 2],
     /// The lists of the title's persistent tables, by the table's index in
-    /// its array (`crate::tablefill`): a persistent table is bound again
-    /// at whatever slot with no fill, and its list stands while nothing
-    /// wrote into it.
-    persistent: crate::host::FastMap<u32, Box<Built>>,
+    /// its array (`crate::tablefill`): dense Vec indexed by `i` (O(1) array access).
+    persistent: Vec<Option<Box<Built>>>,
     /// Recycled [`Built`] allocations for [`State::persistent`], capped so
     /// idle lists do not retain per-table scratch buffers indefinitely.
     built_pool: Vec<Box<Built>>,
@@ -1012,13 +1011,15 @@ impl State {
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
-        for (_, mut b) in self.persistent.drain() {
-            b.reuse();
-            if self.built_pool.len() < BUILT_POOL_MOST {
-                self.built_pool.push(b);
+        for slot in &mut self.persistent {
+            if let Some(mut b) = slot.take() {
+                b.reuse();
+                if self.built_pool.len() < BUILT_POOL_MOST {
+                    self.built_pool.push(b);
+                }
             }
         }
-        crate::host::Reuse::reuse(&mut self.persistent);
+        self.persistent.clear();
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
@@ -2886,10 +2887,12 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        for (_, mut b) in persistent.drain() {
-            b.reuse();
-            if built_pool.len() < BUILT_POOL_MOST {
-                built_pool.push(b);
+        for slot in persistent.iter_mut() {
+            if let Some(mut b) = slot.take() {
+                b.reuse();
+                if built_pool.len() < BUILT_POOL_MOST {
+                    built_pool.push(b);
+                }
             }
         }
         persistent.reuse();
@@ -3162,24 +3165,40 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = false;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                *slot = *v;
+                if *slot != *v {
+                    *slot = *v;
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let mut changed = false;
+        let def = VertexView::default();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != def {
+                *slot = def;
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.input_index = None;
+            self.index = next;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -3639,32 +3658,42 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
+            let mut views = [std::mem::MaybeUninit::<D3D12_VERTEX_BUFFER_VIEW>::uninit(); 32];
+            let mut count = 0usize;
+            let mut bits = slots;
+            while bits != 0 {
+                let slot = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if slot >= self.vertex.len() {
+                    break;
+                }
+                for fill in count..slot {
+                    views[fill].write(D3D12_VERTEX_BUFFER_VIEW::default());
                 }
                 count = slot + 1;
+                let v = self.vertex[slot];
                 if v.address == 0 || v.size == 0 {
+                    views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
                     continue;
                 }
                 let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
+                    views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
                     whole = false;
                     continue;
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
+                views[slot].write(D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
-                };
+                });
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
+            // SAFETY: `views[..count]` was fully initialized above; an open list and live host buffers.
             unsafe {
                 if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                    let init = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
+                    l.IASetVertexBuffers(0, Some(init));
                 }
             }
             if whole {
@@ -3774,7 +3803,9 @@ impl State {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
-        CAST_USE.with_borrow_mut(CastUse::clear);
+        if CAST_USE_DIRTY.replace(false) {
+            CAST_USE.with_borrow_mut(CastUse::clear);
+        }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
@@ -3934,9 +3965,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -5988,7 +6021,14 @@ impl State {
                 // slot as in the table's list.
                 let kinds: Vec<Option<ResourceType>> = twins
                     .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
+                    .map(|(k, ..)| {
+                        built
+                            .at
+                            .get(*k as usize)
+                            .and_then(|&p| usize::from(p).checked_sub(1))
+                            .and_then(|i| built.entries.get(i))
+                            .map(|&e| entry_kind(e))
+                    })
                     .collect();
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
@@ -6396,10 +6436,12 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            let mut next_bytes = 0usize;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
-                // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                // (Bytes named by their place lie there for the run; `built.bytes` is in `entries` order.)
+                if built.bytes.get(next_bytes).copied() == Some(k as TableSlot) {
+                    next_bytes += 1;
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -6610,8 +6652,12 @@ impl State {
         match at {
             At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
+                let idx = i as usize;
+                if idx >= self.persistent.len() {
+                    self.persistent.resize_with(idx + 1, || None);
+                }
                 let pool = &mut self.built_pool;
-                self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
+                self.persistent[idx].get_or_insert_with(|| pool.pop().unwrap_or_default())
             }
         }
     }
@@ -6620,7 +6666,7 @@ impl State {
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
-            At::Persistent(i) => &self.persistent[&i],
+            At::Persistent(i) => self.persistent[i as usize].as_deref().expect("built_mut made it"),
         }
     }
 
@@ -8093,7 +8139,7 @@ fn readable(
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
                 // reads the memory as it is.
-                let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
+                let written_here = side.cast && CAST_USE_DIRTY.get() && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
@@ -8148,7 +8194,10 @@ fn readable(
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
                     Some(twin) => list.holds_twin(twin),
-                    None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
+                    None => {
+                        CAST_USE_DIRTY.set(true);
+                        CAST_USE.with_borrow_mut(|c| c.wrote(*resource));
+                    }
                 }
             }
         }

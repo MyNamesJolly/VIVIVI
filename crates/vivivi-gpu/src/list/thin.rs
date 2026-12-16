@@ -250,9 +250,10 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Small ring cache of recently retained COM pointers for this recording
+    /// (avoids redundant AddRef/Release atomics on alternating PSO/heap/resource binds).
+    recent_refs: [usize; 8],
+    recent_idx: u8,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -276,13 +277,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if self.recent_refs.contains(&addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.recent_refs[usize::from(self.recent_idx & 7)] = addr;
+        self.recent_idx = self.recent_idx.wrapping_add(1);
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -294,7 +296,8 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.recent_refs = [0; 8];
+        self.recent_idx = 0;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);

@@ -378,7 +378,7 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -390,28 +390,61 @@ fn drain_held(all: bool) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let host_q = crate::queues::for_kind(kind);
+                            // Coalesce consecutive already-met Held::Run parts on the same queue
+                            // into one host submission (provided the following part does not
+                            // force waiting on a newer cross-queue fence than `after`).
+                            loop {
+                                let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                                let Some(Held::Run(_, _, next_after)) = held.get(waits) else {
+                                    break;
+                                };
+                                let mut combined = *next_after;
+                                let mut all_met = true;
+                                for h in &held[..waits] {
+                                    let Held::Value(w) = h else { unreachable!() };
+                                    let Some(a) = value_met(w) else {
+                                        all_met = false;
+                                        break;
+                                    };
+                                    for (b, x) in combined.iter_mut().zip(a) {
+                                        *b = (*b).max(x);
+                                    }
+                                }
+                                if !all_met {
+                                    break;
+                                }
+                                if combined
+                                    .iter()
+                                    .zip(after.iter())
+                                    .enumerate()
+                                    .any(|(qi, (&c, &a))| qi != host_q && c > a)
+                                {
+                                    break;
+                                }
+                                #[cfg(feature = "diagnostics")]
+                                if waits > 0 {
+                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                }
+                                for (b, x) in after.iter_mut().zip(combined) {
+                                    *b = (*b).max(x);
+                                }
+                                held.drain(..waits);
+                                let Held::Run(more_lists, more_order, _) = held.remove(0) else {
+                                    unreachable!()
+                                };
+                                let base = lists.len();
+                                lists.extend(more_lists);
+                                order.extend(more_order.into_iter().map(|i| i + base));
+                            }
+                            // Not waited for: the host keeps the lists
+                            // until they are settled.
+                            host.execute_late(lists, order, host_q, after);
                         } else {
                             let _ = after;
                             let ran = {

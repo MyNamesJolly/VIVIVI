@@ -105,6 +105,7 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`VIVIVI_CARD_TIMES`
 /// set and not 0).
+#[inline]
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VIVIVI_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))

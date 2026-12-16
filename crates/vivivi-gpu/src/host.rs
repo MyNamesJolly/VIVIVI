@@ -1085,6 +1085,12 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `vivivi-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Per-frame microsecond budget for `z_texsend` (mips + mirrors + due flips)
+/// across all ~10-12 submissions in a frame so massive bursts stay smooth.
+static TEXSEND_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static TEXSEND_USED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const TEXSEND_FRAME_BUDGET_US: u64 = 3_500;
+
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
@@ -7273,6 +7279,23 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
+    /// Per-frame budget (microseconds) across all ~10-12 submissions in a frame
+    /// for `mips_send`, `texture_drain` mirrors, and `due` flips so massive streaming
+    /// bursts cannot stack 12 × 1.5 ms = 18 ms into one frame.
+    fn texsend_frame_used() -> u64 {
+        let frame = crate::frame::current();
+        if TEXSEND_FRAME.load(Ordering::Relaxed) != frame {
+            TEXSEND_FRAME.store(frame, Ordering::Relaxed);
+            TEXSEND_USED_US.store(0, Ordering::Relaxed);
+            return 0;
+        }
+        TEXSEND_USED_US.load(Ordering::Relaxed)
+    }
+
+    fn texsend_charge(us: u64) {
+        TEXSEND_USED_US.fetch_add(us, Ordering::Relaxed);
+    }
+
     fn texture_send(&self, number: u64) {
         let _zone = vivivi_tracy::zone!("texture_send");
         use crate::slowframes::{time, Part};
@@ -7286,7 +7309,8 @@ impl Host {
             let _timed = time(Part::TexDrainList);
             self.texture_drain(number, drained);
         }
-        let due = crate::texevents::due();
+        let max_due = if Self::texsend_frame_used() < TEXSEND_FRAME_BUDGET_US { 192 } else { 32 };
+        let due = crate::texevents::due_paced(max_due);
         if !due.is_empty() {
             let _timed = time(Part::TexMirror);
             let began = std::time::Instant::now();
@@ -7294,7 +7318,9 @@ impl Host {
                 crate::descriptor::mirror_now(handle);
                 crate::texevents::tried(handle);
             }
-            crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+            let elapsed = began.elapsed().as_micros() as u64;
+            Self::texsend_charge(elapsed);
+            crate::texevents::flips_took(elapsed);
         }
         let _timed = time(Part::TexLinger);
         // Last, so that a slot held on a released texture is flipped
@@ -7409,8 +7435,9 @@ impl Host {
                 crate::descriptor::mirror_now(handle);
             }
         } else {
-            const MIN_MIRRORS: usize = 64;
-            const BUDGET_US: u128 = 1_500;
+            let frame_used = Self::texsend_frame_used();
+            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_500));
+            let min_mirrors: usize = if rem_us == 0 { 16 } else { 48 };
             let began = std::time::Instant::now();
             let mut seen = FastSet::default();
             seen.reserve(drained.mirrors.len());
@@ -7419,7 +7446,7 @@ impl Host {
                 if seen.insert(handle) {
                     crate::descriptor::mirror_now(handle);
                     done += 1;
-                    if done >= MIN_MIRRORS && (done & 31) == 0 && began.elapsed().as_micros() >= BUDGET_US {
+                    if done >= min_mirrors && (done & 15) == 0 && began.elapsed().as_micros() >= rem_us {
                         if idx + 1 < drained.mirrors.len() {
                             crate::texevents::requeue_mirrors(&drained.mirrors[idx + 1..]);
                         }
@@ -7427,6 +7454,7 @@ impl Host {
                     }
                 }
             }
+            Self::texsend_charge(began.elapsed().as_micros() as u64);
         }
     }
 
@@ -7449,12 +7477,19 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
+        let mips_began = std::time::Instant::now();
+        let frame_used = Self::texsend_frame_used();
         let mut pending_remakes = crate::mips::take_pending_remakes();
-        let ops = crate::mips::take_paced(64, 256);
+        let (max_shows, max_ops) = if frame_used < TEXSEND_FRAME_BUDGET_US {
+            (48, 192)
+        } else {
+            (8, 32)
+        };
+        let ops = crate::mips::take_paced(max_shows, max_ops);
         if ops.is_empty() {
             if !pending_remakes.is_empty() {
-                const MIN_REMAKES: usize = 64;
-                const BUDGET_US: u128 = 1_500;
+                let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_500));
+                let min_remakes: usize = if rem_us == 0 { 16 } else { 48 };
                 let began = std::time::Instant::now();
                 let mut seen_slots = FastSet::default();
                 seen_slots.reserve(pending_remakes.len());
@@ -7463,7 +7498,7 @@ impl Host {
                     if seen_slots.insert(slot) {
                         crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
                         done += 1;
-                        if done >= MIN_REMAKES && (done & 31) == 0 && began.elapsed().as_micros() >= BUDGET_US {
+                        if done >= min_remakes && (done & 15) == 0 && began.elapsed().as_micros() >= rem_us {
                             if idx + 1 < pending_remakes.len() {
                                 crate::mips::requeue_remakes(&pending_remakes[idx + 1..]);
                             }
@@ -7471,6 +7506,7 @@ impl Host {
                         }
                     }
                 }
+                Self::texsend_charge(began.elapsed().as_micros() as u64);
             }
             return;
         }
@@ -7688,9 +7724,13 @@ impl Host {
             for slot in pending_remakes {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
+            Self::texsend_charge(mips_began.elapsed().as_micros() as u64);
         } else {
-            const MIN_REMAKES: usize = 64;
-            const BUDGET_US: u128 = 1_500;
+            let so_far = mips_began.elapsed().as_micros() as u64;
+            Self::texsend_charge(so_far);
+            let used_now = Self::texsend_frame_used();
+            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(used_now).min(1_500));
+            let min_remakes: usize = if rem_us == 0 { 16 } else { 48 };
             let began = std::time::Instant::now();
             let mut seen_slots = FastSet::default();
             seen_slots.reserve(pending_remakes.len());
@@ -7699,7 +7739,7 @@ impl Host {
                 if seen_slots.insert(slot) {
                     crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
                     done += 1;
-                    if done >= MIN_REMAKES && (done & 31) == 0 && began.elapsed().as_micros() >= BUDGET_US {
+                    if done >= min_remakes && (done & 15) == 0 && began.elapsed().as_micros() >= rem_us {
                         if idx + 1 < pending_remakes.len() {
                             crate::mips::requeue_remakes(&pending_remakes[idx + 1..]);
                         }
@@ -7707,6 +7747,7 @@ impl Host {
                     }
                 }
             }
+            Self::texsend_charge(began.elapsed().as_micros() as u64);
         }
     }
 

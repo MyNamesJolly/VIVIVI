@@ -2447,17 +2447,15 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 /// [`hold`] decides it from its record.
 /// Maximum held slots flipped per submission so a large burst of mip completions
 /// spreads smoothly across consecutive submissions without causing a multi-ms stall.
-const DUE_PER_SUBMISSION: usize = 192;
-
-pub(crate) fn due() -> Vec<u64> {
+pub(crate) fn due_paced(max_flips: usize) -> Vec<u64> {
     let mut due = Vec::new();
-    if HOLDING.load(Relaxed) > 0 {
+    if HOLDING.load(Relaxed) > 0 && max_flips > 0 {
         let mut held = held();
         for (&handle, h) in held.iter_mut() {
             if !h.due && (h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()) {
                 h.due = true;
                 due.push(handle);
-                if due.len() >= DUE_PER_SUBMISSION {
+                if due.len() >= max_flips {
                     break;
                 }
             }

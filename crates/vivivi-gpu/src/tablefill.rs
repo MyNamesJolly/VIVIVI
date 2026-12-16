@@ -443,6 +443,20 @@ const TOGETHER: u32 = 256;
 /// additions each); and only where a report is printed (a diagnostics
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
+#[cold]
+fn flush_local(l: &Local) {
+    l.adds.set(0);
+    for (total, mine) in TOTAL.iter().zip(&l.counts) {
+        match mine.replace(0) {
+            0 => {}
+            v => {
+                total.fetch_add(v, Relaxed);
+            }
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
@@ -460,17 +474,11 @@ pub(crate) fn add(n: N, by: u64) {
     LOCAL.with(|l| {
         let c = &l.counts[n as usize];
         c.set(c.get() + by);
-        l.adds.set(l.adds.get() + 1);
-        if l.adds.get() == TOGETHER {
-            l.adds.set(0);
-            for (total, mine) in TOTAL.iter().zip(&l.counts) {
-                match mine.replace(0) {
-                    0 => {}
-                    v => {
-                        total.fetch_add(v, Relaxed);
-                    }
-                }
-            }
+        let next = l.adds.get() + 1;
+        if next == TOGETHER {
+            flush_local(l);
+        } else {
+            l.adds.set(next);
         }
     });
 }

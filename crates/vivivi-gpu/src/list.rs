@@ -150,7 +150,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
-    let Some(list) = host_list(this) else { return };
+    let Some(list) = host_list_resolved(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -192,14 +192,19 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
-pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    let this = thin::for_external(this);
+/// The host list behind an already-resolved internal title list pointer.
+#[inline]
+fn host_list_resolved<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// The host list behind a title list, if there is a host GPU.
+pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    host_list_resolved(thin::for_external(this))
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
