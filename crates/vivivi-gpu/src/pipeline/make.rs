@@ -2992,12 +2992,29 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Whether an AMD card's PCI device id is RDNA 3 or newer (RX 7000 `0x74xx`,
+/// RX 9000 `0x75xx`), excluding RDNA 2 (`0x73xx`, e.g. RX 6800 XT `0x73bf`).
+fn amd_rdna3_or_newer(device_id: u32) -> bool {
+    device_id >= 0x7400
+}
+
+fn amd_glass_skip_host() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        if let Some(v) = std::env::var_os("VIVIVI_AMD_GLASS_PREPASS") {
+            let s = v.to_string_lossy();
+            return matches!(s.trim(), "0" | "off" | "false");
+        }
+        match crate::host::host().and_then(|h| h.adapter_ids()) {
+            Some((0x1002, device)) => amd_rdna3_or_newer(device),
+            None => amd_host(),
+            _ => false,
+        }
+    })
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("VIVIVI_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    amd_host() && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    amd_glass_skip_host() && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// The host's GPU is AMD's (`crate::host::Host::is_amd`).
@@ -3089,10 +3106,9 @@ fn say_left_out() {
                 out.push(format!("{h} ({})", amd_leave_out_why(h)));
             }
         }
-        let glass_kept = std::env::var_os("VIVIVI_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+        if amd_glass_skip_host() {
             out.push(format!(
-                "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, VIVIVI_AMD_GLASS_PREPASS=1 keeps it)"
+                "{AMD_GLASS_PREPASS} (AMD RDNA 3/4 amdxc64 breakable-glass prepass crash workaround, VIVIVI_AMD_GLASS_PREPASS=1 keeps it)"
             ));
         }
         if out.is_empty() {

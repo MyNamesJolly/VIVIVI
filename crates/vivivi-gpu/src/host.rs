@@ -7409,11 +7409,22 @@ impl Host {
                 crate::descriptor::mirror_now(handle);
             }
         } else {
+            const MIN_MIRRORS: usize = 64;
+            const BUDGET_US: u128 = 1_500;
+            let began = std::time::Instant::now();
             let mut seen = FastSet::default();
             seen.reserve(drained.mirrors.len());
-            for handle in drained.mirrors {
+            let mut done = 0usize;
+            for (idx, &handle) in drained.mirrors.iter().enumerate() {
                 if seen.insert(handle) {
                     crate::descriptor::mirror_now(handle);
+                    done += 1;
+                    if done >= MIN_MIRRORS && (done & 31) == 0 && began.elapsed().as_micros() >= BUDGET_US {
+                        if idx + 1 < drained.mirrors.len() {
+                            crate::texevents::requeue_mirrors(&drained.mirrors[idx + 1..]);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -7438,8 +7449,29 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let mut pending_remakes = crate::mips::take_pending_remakes();
+        let ops = crate::mips::take_paced(64, 256);
         if ops.is_empty() {
+            if !pending_remakes.is_empty() {
+                const MIN_REMAKES: usize = 64;
+                const BUDGET_US: u128 = 1_500;
+                let began = std::time::Instant::now();
+                let mut seen_slots = FastSet::default();
+                seen_slots.reserve(pending_remakes.len());
+                let mut done = 0usize;
+                for (idx, &slot) in pending_remakes.iter().enumerate() {
+                    if seen_slots.insert(slot) {
+                        crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                        done += 1;
+                        if done >= MIN_REMAKES && (done & 31) == 0 && began.elapsed().as_micros() >= BUDGET_US {
+                            if idx + 1 < pending_remakes.len() {
+                                crate::mips::requeue_remakes(&pending_remakes[idx + 1..]);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             return;
         }
         let _zone = vivivi_tracy::zone!("mips: the handles' copies");
@@ -7647,8 +7679,34 @@ impl Host {
         drop(ops);
         drop(shows);
         crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        if !pending_remakes.is_empty() {
+            pending_remakes.extend(slots);
+        } else {
+            pending_remakes = slots;
+        }
+        if pending_remakes.len() <= 1 {
+            for slot in pending_remakes {
+                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
+        } else {
+            const MIN_REMAKES: usize = 64;
+            const BUDGET_US: u128 = 1_500;
+            let began = std::time::Instant::now();
+            let mut seen_slots = FastSet::default();
+            seen_slots.reserve(pending_remakes.len());
+            let mut done = 0usize;
+            for (idx, &slot) in pending_remakes.iter().enumerate() {
+                if seen_slots.insert(slot) {
+                    crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                    done += 1;
+                    if done >= MIN_REMAKES && (done & 31) == 0 && began.elapsed().as_micros() >= BUDGET_US {
+                        if idx + 1 < pending_remakes.len() {
+                            crate::mips::requeue_remakes(&pending_remakes[idx + 1..]);
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 

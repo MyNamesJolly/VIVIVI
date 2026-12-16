@@ -1591,9 +1591,9 @@ impl HostHeap {
         if let Some(slot) = self.kept.get(index as usize) {
             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
             // A running submission may still read the old resource through
-            // this slot.
+            // this slot; COM Release runs on the background reaper once done.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
         }
     }
@@ -1619,7 +1619,7 @@ impl HostHeap {
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
         }
     }
@@ -3066,6 +3066,10 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    in_texture_desc(&d, words, at, unordered)
+}
+
+fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
@@ -3127,10 +3131,14 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
-    use crate::resource::{DEPTH_FORMATS, family};
+fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    fits_desc(&d, format, unordered, casts)
+}
+
+fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+    use crate::resource::{DEPTH_FORMATS, family};
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -3567,7 +3575,8 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let tex_desc = hosted.desc();
+    if !fits_desc(tex_desc, Some(&mut desc.Format), false, &[]) || !in_texture_desc(tex_desc, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;

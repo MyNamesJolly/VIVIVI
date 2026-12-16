@@ -596,6 +596,8 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 static OPS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static PENDING_REMAKES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static REMAKES_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 /// Whether a change's host texture is made on the thread that landed its
 /// last bytes, once they are detiled (`VIVIVI_MIPS_PREMAKE`, on unless
@@ -618,14 +620,62 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-/// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
+/// What waits for the submission about to start, in order, paced on `Op::Shows`
+/// boundaries so a massive streaming burst spreads across consecutive submissions
+/// without starving frame submit.
+pub(crate) fn take_paced(max_shows: usize, max_ops: usize) -> Vec<Op> {
     if !OPS_NONEMPTY.load(Acquire) {
         return Vec::new();
     }
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    OPS_NONEMPTY.store(false, Release);
-    std::mem::take(&mut *queued)
+    if queued.is_empty() {
+        OPS_NONEMPTY.store(false, Release);
+        return Vec::new();
+    }
+    let mut shows = 0usize;
+    let mut cut = queued.len();
+    for (i, op) in queued.iter().enumerate() {
+        if matches!(op, Op::Shows { .. }) {
+            shows += 1;
+            if shows >= max_shows || i + 1 >= max_ops {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    if cut >= queued.len() {
+        OPS_NONEMPTY.store(false, Release);
+        std::mem::take(&mut *queued)
+    } else {
+        let rest = queued.split_off(cut);
+        let taken = std::mem::replace(&mut *queued, rest);
+        OPS_NONEMPTY.store(true, Release);
+        taken
+    }
+}
+
+/// Takes any overflow slot remakes left over from a paced `mips_send` burst.
+pub(crate) fn take_pending_remakes() -> Vec<u64> {
+    if !REMAKES_NONEMPTY.load(Acquire) {
+        return Vec::new();
+    }
+    let mut pending = PENDING_REMAKES.lock().unwrap_or_else(|e| e.into_inner());
+    REMAKES_NONEMPTY.store(false, Release);
+    std::mem::take(&mut *pending)
+}
+
+/// Pushes overflow slot remakes back so the next submission drains them via
+/// `descriptor::remake(..., By::Drain)`.
+pub(crate) fn requeue_remakes(rest: &[u64]) {
+    if rest.is_empty() {
+        return;
+    }
+    let mut pending = PENDING_REMAKES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = Vec::with_capacity(rest.len() + pending.len());
+    next.extend_from_slice(rest);
+    next.append(&mut pending);
+    *pending = next;
+    REMAKES_NONEMPTY.store(true, Release);
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a

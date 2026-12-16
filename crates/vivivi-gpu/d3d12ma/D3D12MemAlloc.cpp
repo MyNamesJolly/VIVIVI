@@ -8742,7 +8742,9 @@ void BlockVector::Free(Allocation* hAllocation)
     NormalBlock* pBlockToDelete = NULL;
 
     bool budgetExceeded = false;
-    if (IsHeapTypeStandard(m_HeapProps.Type))
+    // (The layer's: when fast/pre-warmed mode is active, skip kernel QueryVideoMemoryInfo
+    // on every free and let `m_ViviviKeepEmpty` govern empty block retention instead.)
+    if (IsHeapTypeStandard(m_HeapProps.Type) && (vivivi_d3d12ma_flags.load(std::memory_order_relaxed) & 2) == 0)
     {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);

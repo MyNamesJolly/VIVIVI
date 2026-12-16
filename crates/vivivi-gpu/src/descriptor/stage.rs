@@ -2255,15 +2255,22 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
+    const SWEEP_SLICES: usize = 4;
     static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static SLICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let step = (SWEEP_FRAMES / SWEEP_SLICES as u64).max(1);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    if frame < last + step || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    let slice = SLICE.fetch_add(1, Relaxed) % SWEEP_SLICES;
     let now = frame + 1;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
+            if p % SWEEP_SLICES != slice {
+                continue;
+            }
             let Some(page) = page.get() else { continue };
             for (n, e) in page.iter().enumerate() {
                 let used = e.used.load(Relaxed);
@@ -2297,7 +2304,10 @@ pub(crate) fn sweep() {
             }
         }
     }
-    for shared in &SHARED {
+    for (s_idx, shared) in SHARED.iter().enumerate() {
+        if s_idx % SWEEP_SLICES != slice {
+            continue;
+        }
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
@@ -2319,12 +2329,14 @@ pub(crate) fn sweep() {
         retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for mine in mines {
-        let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
-            mine.next_set(frame);
+    if slice == 0 {
+        // Threads that make views of per-frame memory no more: their sets end.
+        let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for mine in mines {
+            let Ok(mut mine) = mine.try_lock() else { continue };
+            if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+                mine.next_set(frame);
+            }
         }
     }
 }

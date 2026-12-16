@@ -2246,7 +2246,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let new = match &texture.texture {
+            Ok((hosted, _)) => Some(hosted.clone()),
+            Err(Miss::Other) if address != 0 => r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()),
+            Err(_) => None,
+        };
+        let Some(new) = new else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
@@ -2440,16 +2445,23 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 /// read them, or whose texture left the registry, marked due: the drain
 /// makes each again (`Host::texture_send`, at every submission), and
 /// [`hold`] decides it from its record.
+/// Maximum held slots flipped per submission so a large burst of mip completions
+/// spreads smoothly across consecutive submissions without causing a multi-ms stall.
+const DUE_PER_SUBMISSION: usize = 192;
+
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
+        for (&handle, h) in held.iter_mut() {
+            if !h.due && (h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()) {
                 h.due = true;
-                handle
-            },
-        ));
+                due.push(handle);
+                if due.len() >= DUE_PER_SUBMISSION {
+                    break;
+                }
+            }
+        }
     }
     due
 }
@@ -4076,6 +4088,21 @@ pub(crate) fn take() -> Option<Drained> {
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
     Some(Drained { unbind, uploads, mirrors })
+}
+
+/// Pushes unpaced mirror slot handles back to the front of `QUEUE.mirrors` so the
+/// next submission drains them without losing any mirror update.
+pub(crate) fn requeue_mirrors(rest: &[u64]) {
+    if rest.is_empty() {
+        return;
+    }
+    with_queue(|q| {
+        let mut next = Vec::with_capacity(rest.len() + q.mirrors.len());
+        next.extend_from_slice(rest);
+        next.append(&mut q.mirrors);
+        q.mirrors = next;
+        QUEUE_NONEMPTY.store(true, Release);
+    });
 }
 
 /// The host state of the registry's textures after a drain.

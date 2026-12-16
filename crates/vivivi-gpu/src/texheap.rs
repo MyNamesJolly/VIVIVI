@@ -89,11 +89,19 @@ pub(crate) fn block() -> u64 {
         if !crate::vramlean::on() {
             return 64 << 20;
         }
+        // On 16+ GB cards (budget >= 14 GiB), keep 64 MiB blocks even under
+        // `VIVIVI_VRAM_LEAN=1` so D3D12MA scans 4x fewer blocks under `m_Mutex`
+        // and calls CreateHeap 4x less often; still overridable via `VIVIVI_TEX_BLOCK_MB`.
+        let default_mb = if crate::cardmem::figures().is_some_and(|f| f.budget >= 14 << 30) {
+            64
+        } else {
+            16
+        };
         std::env::var("VIVIVI_TEX_BLOCK_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|mb| (4..=256).contains(mb))
-            .unwrap_or(16)
+            .unwrap_or(default_mb)
             << 20
     })
 }
@@ -193,6 +201,31 @@ pub(crate) fn ahead_made() -> [u64; 2] {
     std::array::from_fn(|i| AHEAD_MADE[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Wake signal for `vivivi-heaps` so it immediately refills spare heaps during
+/// placement bursts instead of waiting up to 2 ms on `thread::sleep`.
+static AHEAD_WAKE_NEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AHEAD_WAKE_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AHEAD_WAKE: OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+
+fn ahead_wake_pair() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
+    AHEAD_WAKE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+fn wake_ahead_thread() {
+    if !AHEAD_WAKE_NEEDED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if (AHEAD_WAKE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 7) != 0 {
+        return;
+    }
+    if AHEAD_WAKE_NEEDED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let (lock, cvar) = ahead_wake_pair();
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cvar.notify_one();
+    }
+}
+
 /// The allocator is made: with [`ahead`] set, its pools keep that many empty heaps and a
 /// thread makes them ahead.
 fn ahead_start(allocator: &Allocator) {
@@ -217,6 +250,7 @@ fn ahead_start(allocator: &Allocator) {
             use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
+        let (lock, cvar) = ahead_wake_pair();
         loop {
             for (pool, &want) in wants.iter().enumerate() {
                 let target_want = if crate::cardmem::may_grow(block()) {
@@ -245,7 +279,10 @@ fn ahead_start(allocator: &Allocator) {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            let seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+            AHEAD_WAKE_NEEDED.store(true, std::sync::atomic::Ordering::Release);
+            let _ = cvar.wait_timeout(seq, std::time::Duration::from_millis(2));
+            AHEAD_WAKE_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     });
     match made {
@@ -322,6 +359,7 @@ pub(crate) fn texture_with_bytes(
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
+    wake_ahead_thread();
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
