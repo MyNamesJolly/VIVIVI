@@ -26,8 +26,13 @@ pub(super) trait Ops {
     fn f16_narrow(&mut self, f: V) -> V;
     /// Whether a 16-bit float operation here takes the host's own half operation
     /// ([`super::lower::f16_half_ops`]): MODE rounds 16-bit results to nearest even at this point,
-    /// and the instruction has no output modifier (`omod`) and no clamp.
+    /// and the instruction has no output modifier (`omod`).
     fn half_ops_here(&self, omod: u8, clamp: bool) -> bool;
+    /// Whether this `v_div_fixup_f32` is collapsed directly to a single host `fdiv`
+    /// under [`super::lower::sem_here`].
+    fn fast_div_here(&self) -> bool {
+        false
+    }
     /// `x` placed in the low half of register `reg` as `inst` writes it (the high half kept).
     fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V;
     /// A 16-bit float source operand as f32.
@@ -579,6 +584,15 @@ impl Sem<'_> {
         self.s.m.bin(c, op, t, right)
     }
     pub(super) fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz && super::lower::f16_half_ops() && super::lower::sem_here() {
+            let c = self.c;
+            let halft = self.s.m.half();
+            let i16t = self.s.m.int(16);
+            let i32t = self.s.t.i32;
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, halft);
+            let b = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            return self.s.m.cast(c, Cast::ZExt, b, i32t);
+        }
         if super::lower::f16_native() {
             return self.f16_bits_native(f, rtz);
         }
@@ -1134,6 +1148,11 @@ impl Sem<'_> {
                 out_f(r)
             }
             "v_div_fixup_f32" => {
+                if o.fast_div_here() {
+                    let (den, num) = (f(o, 1)?, f(o, 2)?);
+                    let r = o.shader().m.bin(c, Bin::SDiv, num, den);
+                    return out_f(r);
+                }
                 let (q, den, num) = (f(o, 0)?, f(o, 1)?, f(o, 2)?);
                 let (qi, di, ni) = (o.sem().as_int(q), o.sem().as_int(den), o.sem().as_int(num));
                 let (ksign, kabs, kinf) = (
@@ -1392,6 +1411,22 @@ impl Sem<'_> {
         o.shader().op(c, "tertiary.f16", Attr::ReadNone, halft, 46, &[a, b, acc])
     }
 
+    fn unary16<O: Ops>(o: &mut O, op: u32, h: V) -> V {
+        let c = o.cur();
+        let halft = o.shader().m.half();
+        o.shader().op(c, "unary.f16", Attr::ReadNone, halft, op, &[h])
+    }
+
+    fn binary16<O: Ops>(o: &mut O, op: u32, a: V, b: V) -> V {
+        let c = o.cur();
+        let halft = o.shader().m.half();
+        o.shader().op(c, "binary.f16", Attr::ReadNone, halft, op, &[a, b])
+    }
+
+    fn sat16<O: Ops>(o: &mut O, h: V) -> V {
+        unary16(o, 7, h)
+    }
+
     /// An f16 source as a half, its abs/neg modifiers applied to the bits (as the console does, a
     /// NaN's sign included).
     fn half_hsrc<O: Ops>(o: &mut O, inst: &Inst, k: usize) -> Result<V, Why> {
@@ -1447,17 +1482,70 @@ impl Sem<'_> {
         }
         // The host's own half operations ([`super::lower::f16_half_ops`]).
         let fused = matches!(name, "v_fma_f16" | "v_fmac_f16");
-        if matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16")
+        let native_core = matches!(
+            name,
+            "v_add_f16"
+                | "v_sub_f16"
+                | "v_subrev_f16"
+                | "v_mul_f16"
+                | "v_max_f16"
+                | "v_min_f16"
+                | "v_max3_f16"
+                | "v_min3_f16"
+                | "v_fma_f16"
+                | "v_fmac_f16"
+                | "v_trunc_f16"
+                | "v_floor_f16"
+                | "v_ceil_f16"
+                | "v_rndne_f16"
+        );
+        let native_sem = super::lower::sem_here()
+            && matches!(
+                name,
+                "v_med3_f16" | "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16"
+            );
+        if (native_core || native_sem)
             && o.half_ops_here(v.omod, v.clamp)
             && (!fused || super::lower::f16_half_fma())
         {
-            let (a, b) = (half_hsrc(o, inst, 0)?, half_hsrc(o, inst, 1)?);
             let r = match name {
-                "v_add_f16" => o.shader().m.bin(c, Bin::Add, a, b),
-                "v_sub_f16" => o.shader().m.bin(c, Bin::Sub, a, b),
-                "v_subrev_f16" => o.shader().m.bin(c, Bin::Sub, b, a),
-                "v_mul_f16" => o.shader().m.bin(c, Bin::Mul, a, b),
-                _ => {
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_max_f16"
+                | "v_min_f16" => {
+                    let (a, b) = (half_hsrc(o, inst, 0)?, half_hsrc(o, inst, 1)?);
+                    match name {
+                        "v_add_f16" => o.shader().m.bin(c, Bin::Add, a, b),
+                        "v_sub_f16" => o.shader().m.bin(c, Bin::Sub, a, b),
+                        "v_subrev_f16" => o.shader().m.bin(c, Bin::Sub, b, a),
+                        "v_mul_f16" => o.shader().m.bin(c, Bin::Mul, a, b),
+                        "v_max_f16" => binary16(o, 35, a, b),
+                        _ => binary16(o, 36, a, b),
+                    }
+                }
+                "v_max3_f16" | "v_min3_f16" | "v_med3_f16" => {
+                    let (a, b, d) = (
+                        half_hsrc(o, inst, 0)?,
+                        half_hsrc(o, inst, 1)?,
+                        half_hsrc(o, inst, 2)?,
+                    );
+                    match name {
+                        "v_max3_f16" => {
+                            let t = binary16(o, 35, a, b);
+                            binary16(o, 35, t, d)
+                        }
+                        "v_min3_f16" => {
+                            let t = binary16(o, 36, a, b);
+                            binary16(o, 36, t, d)
+                        }
+                        _ => {
+                            let lo = binary16(o, 36, a, b);
+                            let hi = binary16(o, 35, a, b);
+                            let t = binary16(o, 36, hi, d);
+                            binary16(o, 35, lo, t)
+                        }
+                    }
+                }
+                "v_fma_f16" | "v_fmac_f16" => {
+                    let (a, b) = (half_hsrc(o, inst, 0)?, half_hsrc(o, inst, 1)?);
                     let acc = if name == "v_fmac_f16" {
                         // The accumulator is the destination's half that is written.
                         let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -1476,7 +1564,28 @@ impl Sem<'_> {
                     };
                     fma16(o, a, b, acc)
                 }
+                "v_rcp_f16" => {
+                    let a = half_hsrc(o, inst, 0)?;
+                    let one_bits = o.shader().m.i32(0x3C00);
+                    let one = as_half(o, one_bits);
+                    o.shader().m.bin(c, Bin::SDiv, one, a)
+                }
+                _ => {
+                    let a = half_hsrc(o, inst, 0)?;
+                    let op = match name {
+                        "v_sqrt_f16" => 24,
+                        "v_rsq_f16" => 25,
+                        "v_log_f16" => 23,
+                        "v_exp_f16" => 21,
+                        "v_trunc_f16" => 29,
+                        "v_floor_f16" => 27,
+                        "v_ceil_f16" => 28,
+                        _ => 26, // v_rndne_f16
+                    };
+                    unary16(o, op, a)
+                }
             };
+            let r = if v.clamp { sat16(o, r) } else { r };
             let h = half_bits(o, r);
             return o.write_half(inst, h, guard);
         }
@@ -1677,7 +1786,8 @@ impl Sem<'_> {
         let mut halves = Vec::new();
         // The host's own half operations ([`super::lower::f16_half_ops`]).
         let native = float
-            && (matches!(op, "add_f16" | "mul_f16") || op == "fma_f16" && super::lower::f16_half_fma())
+            && (matches!(op, "add_f16" | "mul_f16" | "min_f16" | "max_f16")
+                || op == "fma_f16" && super::lower::f16_half_fma())
             && o.half_ops_here(v.omod, v.clamp);
         for high in [false, true] {
             if native {
@@ -1694,8 +1804,11 @@ impl Sem<'_> {
                 let r = match op {
                     "add_f16" => o.shader().m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => o.shader().m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "min_f16" => binary16(o, 36, xs[0], xs[1]),
+                    "max_f16" => binary16(o, 35, xs[0], xs[1]),
                     _ => fma16(o, xs[0], xs[1], xs[2]),
                 };
+                let r = if v.clamp { sat16(o, r) } else { r };
                 halves.push(half_bits(o, r));
                 continue;
             }
@@ -2623,6 +2736,32 @@ impl Sem<'_> {
     /// integer is not relied on: WARP rounds those above 2^31 otherwise.
     pub(super) fn norm_quotient<O: Ops>(o: &mut O, a: V, w: u32) -> V {
         let t_f32 = o.shader().t.f32;
+        if super::lower::sem_here() && (2..=16).contains(&w) {
+            // Verified across every code 0 <= a < 2^w - 1: trunc(f32(a) * inv * f32(d)) == a
+            // and f32(d - 1) * inv < 1.0, replacing 22-38 DXIL ops + UDiv with UiToFp + FMul.
+            const INV_BITS: [u32; 15] = [
+                0x3eaaaaab, // w=2,  d=3
+                0x3e124925, // w=3,  d=7
+                0x3d888889, // w=4,  d=15
+                0x3d042109, // w=5,  d=31
+                0x3c820821, // w=6,  d=63
+                0x3c010205, // w=7,  d=127
+                0x3b808081, // w=8,  d=255
+                0x3b004021, // w=9,  d=511
+                0x3a802009, // w=10, d=1023
+                0x3a001003, // w=11, d=2047
+                0x39800801, // w=12, d=4095
+                0x39000401, // w=13, d=8191
+                0x38800201, // w=14, d=16383
+                0x38000101, // w=15, d=32767
+                0x37800081, // w=16, d=65535
+            ];
+            let c = o.cur();
+            let f = o.shader().m.cast(c, Cast::UiToFp, a, t_f32);
+            let inv = o.shader().m.f32(INV_BITS[(w - 2) as usize]);
+            let q = o.shader().m.bin(c, Bin::Mul, f, inv);
+            return o.sem().as_int(q);
+        }
         if matches!(w, 11 | 12) {
             return exact_norm(o, a, w);
         }

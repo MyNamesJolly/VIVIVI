@@ -2940,4 +2940,118 @@ mod gpu {
             }
         }
     }
+
+    /// Wave 2 validation: every new native `f16` op (`FpTrunc`, `sat16`, `binary.f16`,
+    /// `unary.f16`, `fdiv half`), collapsed `v_div_fixup_f32` division chains, per-barrier
+    /// UAV fence modes (`1|8`, `1|4|8`, `1|2|8`), and fast float `norm_quotient` must
+    /// validate with `dxil.dll`, shrink DXIL, compile on the RX 6800 XT, and compute
+    /// accurate results.
+    #[test]
+    fn wave2_dxil_and_gpu_validation() {
+        let vop3_2 = |op: u32, dst: u8, s0: u16, s1: u16, clamp: bool| -> [u32; 2] {
+            [
+                0x35 << 26 | op << 16 | u32::from(clamp) << 15 | u32::from(dst),
+                u32::from(s0) | u32::from(s1) << 9,
+            ]
+        };
+        let vop3_3 = |op: u32, dst: u8, s0: u16, s1: u16, s2: u16, clamp: bool| -> [u32; 2] {
+            [
+                0x35 << 26 | op << 16 | u32::from(clamp) << 15 | u32::from(dst),
+                u32::from(s0) | u32::from(s1) << 9 | u32::from(s2) << 18,
+            ]
+        };
+        let vop3b = |op: u32, dst: u8, sdst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+            [
+                0x35 << 26 | op << 16 | u32::from(sdst) << 8 | u32::from(dst),
+                u32::from(s0) | u32::from(s1) << 9 | u32::from(s2) << 18,
+            ]
+        };
+        let vop3p = |op: u32, dst: u8, s0: u16, s1: u16, clamp: bool| -> [u32; 2] {
+            [
+                0xCC00_0000 | op << 16 | u32::from(clamp) << 15 | 0x4000 | u32::from(dst),
+                u32::from(s0) | u32::from(s1) << 9 | 0x1800_0000,
+            ]
+        };
+
+        // 1. All new native f16 operations under f16_half_ops + shader_sem
+        let f16_cases: [(&str, Vec<u32>, [u32; 4]); 19] = [
+            ("v_cvt_f16_f32", vec![vop1(0x0A, 0, vgpr(1))], [0x3FC0_0000, 0, 0, 0]),
+            ("v_add_f16 clamp", vop3_2(0x132, 0, vgpr(1), vgpr(2), true).to_vec(), [0x3C00, 0x3C00, 0, 0]),
+            ("v_max_f16", vop3_2(0x139, 0, vgpr(1), vgpr(2), false).to_vec(), [0x3C00, 0x4000, 0, 0]),
+            ("v_min_f16", vop3_2(0x13A, 0, vgpr(1), vgpr(2), false).to_vec(), [0x3C00, 0x4000, 0, 0]),
+            ("v_max3_f16", vop3_3(0x354, 0, vgpr(1), vgpr(2), vgpr(3), false).to_vec(), [0x3C00, 0x4200, 0x4000, 0]),
+            ("v_min3_f16", vop3_3(0x351, 0, vgpr(1), vgpr(2), vgpr(3), false).to_vec(), [0x3C00, 0x4200, 0x4000, 0]),
+            ("v_med3_f16", vop3_3(0x357, 0, vgpr(1), vgpr(2), vgpr(3), false).to_vec(), [0x3C00, 0x4200, 0x4000, 0]),
+            ("v_rcp_f16", vec![vop1(0x54, 0, vgpr(1))], [0x4000, 0, 0, 0]),
+            ("v_sqrt_f16", vec![vop1(0x55, 0, vgpr(1))], [0x4400, 0, 0, 0]),
+            ("v_rsq_f16", vec![vop1(0x56, 0, vgpr(1))], [0x4400, 0, 0, 0]),
+            ("v_log_f16", vec![vop1(0x57, 0, vgpr(1))], [0x4400, 0, 0, 0]),
+            ("v_exp_f16", vec![vop1(0x58, 0, vgpr(1))], [0x4000, 0, 0, 0]),
+            ("v_floor_f16", vec![vop1(0x5B, 0, vgpr(1))], [0x3E00, 0, 0, 0]),
+            ("v_ceil_f16", vec![vop1(0x5C, 0, vgpr(1))], [0x3E00, 0, 0, 0]),
+            ("v_trunc_f16", vec![vop1(0x5D, 0, vgpr(1))], [0xBE00, 0, 0, 0]),
+            ("v_rndne_f16", vec![vop1(0x5E, 0, vgpr(1))], [0x4200, 0, 0, 0]),
+            ("v_pk_min_f16", vop3p(0x11, 0, vgpr(1), vgpr(2), false).to_vec(), [0x4000_3C00, 0x3C00_4000, 0, 0]),
+            ("v_pk_max_f16", vop3p(0x12, 0, vgpr(1), vgpr(2), false).to_vec(), [0x4000_3C00, 0x3C00_4000, 0, 0]),
+            ("v_pk_add_f16 clamp", vop3p(0x0F, 0, vgpr(1), vgpr(2), true).to_vec(), [0x3C00_3C00, 0x3C00_3C00, 0, 0]),
+        ];
+        for (what, words, input) in f16_cases {
+            lower::force_f16_half_ops(Some(false));
+            lower::force_shader_sem(Some(false));
+            let off = build_valu_cs(&words);
+            lower::force_f16_half_ops(Some(true));
+            lower::force_shader_sem(Some(true));
+            let on = build_valu_cs(&words);
+            lower::force_f16_half_ops(None);
+            lower::force_shader_sem(None);
+            assert_ne!(off.dxil, on.dxil, "{what}: wave2 switch changed nothing");
+            assert!(on.dxil.len() < off.dxil.len(), "{what}: {} >= {} bytes", on.dxil.len(), off.dxil.len());
+            let mut off_out = 0u32;
+            let mut on_out = 0u32;
+            run_cases(&off, &[input], |b, _, got| if b == "hardware" { off_out = got; });
+            run_cases(&on, &[input], |b, _, got| if b == "hardware" { on_out = got; });
+            assert_eq!(on_out, off_out, "{what}: hardware on {on_out:#010x} != off {off_out:#010x}");
+        }
+
+        // 2. Full f32 software division chain collapsed to hardware fdiv
+        // v1 = num, v2 = den -> compute num / den via v_div_scale + v_rcp + v_fma + v_div_fmas + v_div_fixup
+        let mut div_words = Vec::new();
+        div_words.extend_from_slice(&vop3b(0x16D, 4, 106, vgpr(2), vgpr(2), vgpr(1))); // v4 = div_scale(den, den, num)
+        div_words.push(vop1(0x2A, 5, vgpr(4))); // v5 = rcp(v4)
+        div_words.extend_from_slice(&vop3b(0x16D, 6, 106, vgpr(1), vgpr(2), vgpr(1))); // v6, vcc = div_scale(num, den, num)
+        div_words.extend_from_slice(&vop3_3(0x16F, 7, vgpr(6), vgpr(5), vgpr(5), false)); // v7 = div_fmas(...)
+        div_words.extend_from_slice(&vop3_3(0x15F, 0, vgpr(7), vgpr(2), vgpr(1), false)); // v0 = div_fixup(v7, den, num)
+        lower::force_shader_sem(Some(false));
+        let div_off = build_valu_cs(&div_words);
+        lower::force_shader_sem(Some(true));
+        let div_on = build_valu_cs(&div_words);
+        lower::force_shader_sem(None);
+        assert!(
+            div_on.dxil.len() + 400 < div_off.dxil.len(),
+            "fast_div did not shrink DXIL: on={} off={}",
+            div_on.dxil.len(),
+            div_off.dxil.len()
+        );
+        let mut div_got = 0u32;
+        run_cases(
+            &div_on,
+            &[[7.5f32.to_bits(), 2.5f32.to_bits(), 0, 0]],
+            |b, _, got| if b == "hardware" { div_got = got; },
+        );
+        assert_eq!(f32::from_bits(div_got), 3.0f32, "fast_div 7.5/2.5 got {}", f32::from_bits(div_got));
+
+        // 3. Per-barrier UAV fence modes: s_barrier before buffer_store_dword validates and runs on hardware
+        let bar_words = vec![
+            0xBF8A_0000, // s_barrier (after load from input buffer, before store -> 1|4|8)
+            vop1(0x01, 0, vgpr(1)),
+        ];
+        let bar_shader = build_valu_cs(&bar_words);
+        let mut bar_got = 0u32;
+        run_cases(&bar_shader, &[[0x1234_5678, 0, 0, 0]], |b, _, got| {
+            if b == "hardware" {
+                bar_got = got;
+            }
+        });
+        assert_eq!(bar_got, 0x1234_5678, "s_barrier shader failed");
+    }
 }

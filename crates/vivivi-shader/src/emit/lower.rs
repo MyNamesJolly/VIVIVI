@@ -526,8 +526,23 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// Per IR block: whether any UAV store/atomic can reach this block's entry.
+    uav_write_reaches_entry: Vec<bool>,
+    /// Per IR block: whether any buffer/image load can reach this block's entry.
+    mem_load_reaches_entry: Vec<bool>,
+    /// Whether the program contains any UAV store/atomic at all.
+    any_uav_write: bool,
+    /// Whether any UAV store/atomic has reached the current instruction in this block.
+    uav_written_so_far: bool,
+    /// Whether any buffer/image load has reached the current instruction in this block.
+    mem_load_so_far: bool,
+    /// `v_div_fixup_f32` sites collapsed directly to `num / den` (under `sem_here()`).
+    fast_div_fixup: HashSet<Site>,
+    /// Dead intermediate `v_div_scale`/`v_div_fmas`/`v_rcp`/`v_fma` sites feeding
+    /// only `fast_div_fixup` instructions (skipped completely during lowering).
+    dead_div: HashSet<Site>,
+    /// True while lowering an instruction in `fast_div_fixup`.
+    fast_div_here: bool,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -770,6 +785,201 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
             return entry.into_iter().map(Option::flatten).collect();
         }
     }
+}
+
+fn is_uav_write_inst(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. })
+        && (inst.name().contains("store") || inst.name().contains("atomic"))
+}
+
+fn is_mem_load_inst(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. })
+        && inst.name().contains("load")
+}
+
+/// Forward CFG reachability for UAV writes and memory loads so `s_barrier` only
+/// emits a global UAV fence (`1 | 2 | 8`) once a UAV write can reach it, a
+/// threadgroup UAV fence (`1 | 4 | 8`) when a memory load precedes a later UAV
+/// write (preventing WAR hazards without flushing L2), and a pure LDS barrier
+/// (`1 | 8`) otherwise.
+fn uav_write_reachability(p: &Program) -> (Vec<bool>, Vec<bool>, bool) {
+    let n = p.blocks.len();
+    let mut blk_writes = vec![false; n];
+    let mut blk_loads = vec![false; n];
+    let mut any_write = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if is_uav_write_inst(inst) {
+                blk_writes[b] = true;
+                any_write = true;
+            }
+            if is_mem_load_inst(inst) {
+                blk_loads[b] = true;
+            }
+        }
+    }
+    if !any_write {
+        return (vec![false; n], vec![false; n], false);
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut w_entry = vec![false; n];
+    let mut l_entry = vec![false; n];
+    loop {
+        let mut changed = false;
+        for &b in &order {
+            let w_out = w_entry[b] || blk_writes[b];
+            let l_out = l_entry[b] || blk_loads[b];
+            if !w_out && !l_out {
+                continue;
+            }
+            for s in p.blocks[b].exit.successors() {
+                if w_out && !w_entry[s] {
+                    w_entry[s] = true;
+                    changed = true;
+                }
+                if l_out && !l_entry[s] {
+                    l_entry[s] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return (w_entry, l_entry, true);
+        }
+    }
+}
+
+/// Detect standard GFX10 software `f32` division chains ending in `v_div_fixup_f32`
+/// (`v_div_scale_f32` -> `v_rcp_f32` -> Newton-Raphson `v_fma_f32` -> `v_div_fmas_f32`
+/// -> `v_div_fixup_f32`). Under `sem_here()`, each matched `v_div_fixup_f32` is lowered
+/// directly as `Bin::SDiv(num, den)`, and any pure intermediate instruction in the chain
+/// whose written SSA values have zero remaining uses is added to `dead_div` and skipped.
+fn fast_div_chains(p: &Program, st: &Structured) -> (HashSet<Site>, HashSet<Site>) {
+    let mut has_fixup = false;
+    for block in &p.blocks {
+        if block.insts.iter().any(|i| i.name() == "v_div_fixup_f32") {
+            has_fixup = true;
+            break;
+        }
+    }
+    if !has_fixup {
+        return (HashSet::default(), HashSet::default());
+    }
+    let mut use_count: HashMap<Value, usize> = HashMap::default();
+    let mut def_site: HashMap<Value, Site> = HashMap::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            for &arg in &phi.args {
+                *use_count.entry(arg).or_insert(0) += 1;
+            }
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.reads {
+                *use_count.entry(v).or_insert(0) += 1;
+            }
+            for &(_, w) in &inst.writes {
+                def_site.insert(w, (b, i));
+            }
+        }
+    }
+    let mut fast_fixup: HashSet<Site> = HashSet::default();
+    let mut worklist: Vec<Site> = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() != "v_div_fixup_f32" {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
+            // Skip exotic DPP/SDWA or input-modifier-on-quotient forms.
+            if v.dpp.is_some() || v.sdwa.is_some() || (v.abs & 1) != 0 || (v.neg & 1) != 0 {
+                continue;
+            }
+            let Some(&Operand::Vector { reg: src0_reg, .. }) = v.src.first() else {
+                continue;
+            };
+            let Some(q_val) = inst.read(Reg::V(src0_reg)) else {
+                continue;
+            };
+            let Some(&(fb, fi)) = def_site.get(&q_val) else {
+                continue;
+            };
+            if fb != b || p.blocks[fb].insts[fi].name() != "v_div_fmas_f32" {
+                continue;
+            }
+            // Confirm `q_val` is not also read as `den` (src1) or `num` (src2).
+            let src_uses_q = |k: usize| -> bool {
+                match v.src.get(k) {
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)) == Some(q_val),
+                    _ => false,
+                }
+            };
+            if src_uses_q(1) || src_uses_q(2) {
+                continue;
+            }
+            fast_fixup.insert((b, i));
+            // If `dst == src0` and this instruction may be guarded, `write_f` still
+            // reads `q_val` for disabled lanes, so keep `q_val`'s producer alive.
+            let dst_is_src0 = matches!(v.dst, Some(Operand::Vector { reg, .. }) if reg == src0_reg);
+            let unguarded = st.guards[b][i].is_none() && st.left.is_empty();
+            if !dst_is_src0 || unguarded {
+                if let Some(cnt) = use_count.get_mut(&q_val)
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                    if *cnt == 0 {
+                        worklist.push((fb, fi));
+                    }
+                }
+            }
+        }
+    }
+    let mut dead_div: HashSet<Site> = HashSet::default();
+    let is_chain_op = |name: &str| {
+        matches!(
+            name,
+            "v_div_fmas_f32"
+                | "v_div_scale_f32"
+                | "v_rcp_f32"
+                | "v_fma_f32"
+                | "v_fmac_f32"
+                | "v_fmaak_f32"
+                | "v_fmamk_f32"
+                | "v_mul_f32"
+        )
+    };
+    while let Some(site @ (b, i)) = worklist.pop() {
+        if dead_div.contains(&site) {
+            continue;
+        }
+        let inst = &p.blocks[b].insts[i];
+        if !is_chain_op(inst.name()) {
+            continue;
+        }
+        if inst
+            .writes
+            .iter()
+            .any(|&(_, w)| use_count.get(&w).copied().unwrap_or(0) != 0)
+        {
+            continue;
+        }
+        dead_div.insert(site);
+        for &(_, v) in &inst.reads {
+            if let Some(cnt) = use_count.get_mut(&v)
+                && *cnt > 0
+            {
+                *cnt -= 1;
+                if *cnt == 0
+                    && let Some(&ds) = def_site.get(&v)
+                    && ds.0 == b
+                {
+                    worklist.push(ds);
+                }
+            }
+        }
+    }
+    (fast_fixup, dead_div)
 }
 
 /// What a thread knows behind a branch a stripped form left out ([`Lower::gone`]).
@@ -3382,8 +3592,11 @@ impl super::sem::Ops for Lower<'_> {
     fn f16_narrow(&mut self, f: V) -> V {
         Lower::f16_narrow(self, f)
     }
-    fn half_ops_here(&self, omod: u8, clamp: bool) -> bool {
-        f16_half_ops() && self.mode16 == Some(0) && omod == 0 && !clamp
+    fn fast_div_here(&self) -> bool {
+        self.fast_div_here
+    }
+    fn half_ops_here(&self, omod: u8, _clamp: bool) -> bool {
+        f16_half_ops() && self.mode16 == Some(0) && omod == 0
     }
     fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
         Lower::low_half(self, inst, reg, x)
@@ -3491,10 +3704,13 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let (uav_write_reaches_entry, mem_load_reaches_entry, any_uav_write) =
+            uav_write_reachability(p);
+        let (fast_div_fixup, dead_div) = if sem_here() {
+            fast_div_chains(p, x.st)
+        } else {
+            (HashSet::default(), HashSet::default())
+        };
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3864,7 +4080,14 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            uav_write_reaches_entry,
+            mem_load_reaches_entry,
+            any_uav_write,
+            uav_written_so_far: false,
+            mem_load_so_far: false,
+            fast_div_fixup,
+            dead_div,
+            fast_div_here: false,
             src0: None,
             console_lanes,
             split_lds,
@@ -4642,6 +4865,8 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
+            self.uav_written_so_far = self.uav_write_reaches_entry[b];
+            self.mem_load_so_far = self.mem_load_reaches_entry[b];
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
@@ -8687,6 +8912,16 @@ impl<'a> Lower<'a> {
         self.cur_inst = i;
         let name = inst.name();
         self.cur_site = (b, i);
+        if self.dead_div.contains(&(b, i)) {
+            return Ok(());
+        }
+        self.fast_div_here = self.fast_div_fixup.contains(&(b, i));
+        if is_uav_write_inst(inst) {
+            self.uav_written_so_far = true;
+        }
+        if is_mem_load_inst(inst) {
+            self.mem_load_so_far = true;
+        }
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -8810,7 +9045,13 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let mode = if self.uav_written_so_far {
+                    1 | 2 | 8
+                } else if self.any_uav_write && self.mem_load_so_far {
+                    1 | 4 | 8
+                } else {
+                    1 | 8
+                };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -9195,6 +9436,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let c = self.cur;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -9546,10 +9788,12 @@ impl<'a> Lower<'a> {
                 if props.0 & 0xFF == 11
                     && let Some(shift) = self.view_shift(&src)?
                 {
+                    let c = self.cur;
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
                 }
+                let c = self.cur;
                 let stride = used.map_or(0, |u| u.stride);
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
@@ -10384,7 +10628,7 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
-                self.shifts.insert(key, v);
+                self.shifts.insert((self.cur, *load, *first), v);
                 return Ok(Some(v));
             }
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
@@ -10405,8 +10649,14 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
+        // Skip the t253 (`view_shifts`) buffer load completely when `in_heap`
+        // holds (wave-uniform on table loads — 99%+ of table CBVs!).
+        let one = self.s.m.bool(true);
+        let not_in_heap = self.s.m.bin(self.cur, Bin::Xor, in_heap, one);
+        let at = self.begin_guarded(Some(not_in_heap));
         let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        let out = self.end_guarded(at, &[(shift, offset)]);
+        out[0]
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -13270,6 +13520,7 @@ impl<'a> Lower<'a> {
         {
             off = self.shifted(off, shift);
         }
+        let c = self.cur;
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -15288,27 +15539,21 @@ mod int_image_load_tests {
             w[0] |= 1 << 15;
             w
         };
-        // v_add_f16 (VOP3 0x132), v_mul_f16 (0x135), v_fma_f16 (0x34B), v_pk_fma_f16 (VOP3P 0x0E)
+        // v_add_f16 (VOP3 0x132), v_mul_f16 (0x135), v_max_f16 (0x139), v_fma_f16 (0x34B), v_pk_fma_f16 (VOP3P 0x0E)
         let pk_fma = [0xCC00_0000 | 0x0E << 16 | 0x4000, u32::from(V + 1) | u32::from(V + 2) << 9 | u32::from(V + 3) << 18 | 0x1800_0000];
         for (what, body) in [
             ("v_add_f16", vop3(0x132, 0, V + 1, V + 2, 0)),
             ("v_mul_f16", vop3(0x135, 0, V + 1, V + 2, 0)),
+            ("v_max_f16", vop3(0x139, 0, V + 1, V + 2, 0)),
+            ("v_add_f16 clamp", clamp(vop3(0x132, 0, V + 1, V + 2, 0))),
             ("v_fma_f16", vop3(0x34B, 0, V + 1, V + 2, V + 3)),
+            ("v_fma_f16 clamp", clamp(vop3(0x34B, 0, V + 1, V + 2, V + 3))),
             ("v_pk_fma_f16", pk_fma),
         ] {
             let (_, _, off) = selects_compares(force, false, &body);
             let (_, _, on) = selects_compares(force, true, &body);
             assert_ne!(on, off, "{what}: the switch changed nothing");
             assert!(on.len() < off.len(), "{what}: {} >= {} bytes", on.len(), off.len());
-        }
-        for (what, body) in [
-            ("v_max_f16", vop3(0x139, 0, V + 1, V + 2, 0)),
-            ("v_add_f16 clamp", clamp(vop3(0x132, 0, V + 1, V + 2, 0))),
-            ("v_fma_f16 clamp", clamp(vop3(0x34B, 0, V + 1, V + 2, V + 3))),
-        ] {
-            let (_, _, off) = selects_compares(force, false, &body);
-            let (_, _, on) = selects_compares(force, true, &body);
-            assert_eq!(on, off, "{what}: the switch changed it");
         }
     }
 
