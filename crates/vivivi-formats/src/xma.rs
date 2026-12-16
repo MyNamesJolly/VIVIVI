@@ -63,6 +63,37 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
+/// One frame's metadata after [`read_frame_into`] writes its bits into a
+/// caller-owned buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub bits: usize,
+    /// Bit offset in the buffer where it starts, and where the next frame
+    /// starts (`None` when the buffer has no further frame).
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
+/// Remembers the frame index within the current packet so sequential
+/// [`read_frame_into`] calls find the next frame in O(1) without rescanning
+/// the packet from `first_frame_bit`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameCursor {
+    buf_ptr: usize,
+    buf_len: usize,
+    packet_index: usize,
+    packet_header: u32,
+    expected_start: usize,
+    frame_in_packet: u32,
+    valid: bool,
+}
+
+impl FrameCursor {
+    pub fn reset(&mut self) {
+        self.valid = false;
+    }
+}
+
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -127,12 +158,38 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let info = read_frame_into(data, start, &mut out, None)?;
+    Some(Frame {
+        data: out,
+        bits: info.bits,
+        start: info.start,
+        next: info.next,
+    })
+}
+
+/// Like [`read_frame`], writing the frame's bytes into `out` (reusing its
+/// allocation) and using `frame_cursor` to avoid rescanning the current packet
+/// from `first_frame_bit` on sequential reads.
+pub fn read_frame_into(
+    data: &[u8],
+    start: usize,
+    out: &mut Vec<u8>,
+    frame_cursor: Option<&mut FrameCursor>,
+) -> Option<FrameInfo> {
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        if let Some(fc) = frame_cursor {
+            fc.reset();
+        }
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    let need_bytes = bits.div_ceil(8);
+    out.clear();
+    if out.capacity() < need_bytes {
+        out.reserve(need_bytes - out.capacity());
+    }
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -170,35 +227,66 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
     let end = cursor.pos;
-    let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    let next = next_frame_with_cursor(data, start, end, frame_cursor);
+    Some(FrameInfo { bits, start, next })
+}
+
+/// Raw 32-bit big-endian header of packet `index`.
+#[inline]
+fn packet_raw(data: &[u8], index: usize) -> Option<u32> {
+    let start = index.checked_mul(PACKET_BYTES)?;
+    let b = data.get(start..)?.get(..4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+fn next_frame_with_cursor(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    frame_cursor: Option<&mut FrameCursor>,
+) -> Option<usize> {
     let index = start / PACKET_BITS;
-    let header = packet(data, index)?;
-    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
-    while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
-            return None;
+    let raw_header = packet_raw(data, index)?;
+    let header = Packet {
+        frames: raw_header >> 26,
+        first_frame_bit: (raw_header >> 11) & 0x7fff,
+        skip: raw_header & 0xff,
+    };
+    let first_start = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+    let number = if start == first_start {
+        0
+    } else if let Some(fc) = frame_cursor.as_deref()
+        && fc.valid
+        && fc.buf_ptr == data.as_ptr() as usize
+        && fc.buf_len == data.len()
+        && fc.packet_index == index
+        && fc.packet_header == raw_header
+        && fc.expected_start == start
+    {
+        fc.frame_in_packet
+    } else {
+        let mut at = first_start;
+        let mut number = 0;
+        while at < start {
+            let mut cursor = Cursor { data, pos: at };
+            let bits = cursor.bits(LENGTH_BITS)? as usize;
+            // The same rule as `read_frame`: a length that does not cover its own
+            // field is not a frame. A zero length would never move `at`, so a
+            // damaged packet would loop here for good.
+            if bits <= LENGTH_BITS as usize {
+                if let Some(fc) = frame_cursor {
+                    fc.reset();
+                }
+                return None;
+            }
+            at += bits;
+            number += 1;
         }
-        at += bits;
-        number += 1;
-    }
+        number
+    };
     let last = number + 1 >= header.frames;
     let mut end = end;
     // A frame that ends in a packet where no frame begins (the tail of a frame
@@ -210,14 +298,45 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
         let mut next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
-        let mut header = packet(data, next)?;
-        while header.frames == 0 {
-            next += 1 + header.skip as usize;
-            header = packet(data, next)?;
+        let mut next_header = packet(data, next)?;
+        while next_header.frames == 0 {
+            next += 1 + next_header.skip as usize;
+            next_header = packet(data, next)?;
         }
-        end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+        end = next * PACKET_BITS + HEADER_BITS + next_header.first_frame_bit as usize;
     }
-    (end / 8 < data.len()).then_some(end)
+    let result = (end / 8 < data.len()).then_some(end);
+    if let Some(fc) = frame_cursor {
+        if let Some(next_start) = result {
+            let next_index = next_start / PACKET_BITS;
+            if next_index == index {
+                *fc = FrameCursor {
+                    buf_ptr: data.as_ptr() as usize,
+                    buf_len: data.len(),
+                    packet_index: index,
+                    packet_header: raw_header,
+                    expected_start: next_start,
+                    frame_in_packet: number + 1,
+                    valid: true,
+                };
+            } else if let Some(next_raw) = packet_raw(data, next_index) {
+                *fc = FrameCursor {
+                    buf_ptr: data.as_ptr() as usize,
+                    buf_len: data.len(),
+                    packet_index: next_index,
+                    packet_header: next_raw,
+                    expected_start: next_start,
+                    frame_in_packet: 0,
+                    valid: true,
+                };
+            } else {
+                fc.reset();
+            }
+        } else {
+            fc.reset();
+        }
+    }
+    result
 }
 
 // Bitstream reading inside a frame.
@@ -443,79 +562,99 @@ fn log2(v: usize) -> u32 {
 /// a subframe costs no sines or cosines and no allocation.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
+    if n == 0 {
+        return;
+    }
     let m = n / 2;
     let built;
     let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
-        Some(r) if r.pre_re.len() == m => r,
+        Some(r) if r.pre_re_rev.len() == m => r,
         _ => {
             built = Rotations::new(n);
             &built
         }
     };
-    let mut stack = [0f64; FRAME_SAMPLES];
-    let mut heap = Vec::new();
-    let (re, im) = if m <= stack.len() / 2 {
-        stack.split_at_mut(m)
+    if m <= FRAME_SAMPLES / 2 {
+        let mut re = [0f32; FRAME_SAMPLES / 2];
+        let mut im = [0f32; FRAME_SAMPLES / 2];
+        imdct_half_with(input, out, scale, rotations, &mut re[..m], &mut im[..m]);
     } else {
-        heap.resize(2 * m, 0f64);
-        heap.split_at_mut(m)
-    };
-    let im = &mut im[..m];
-    // Pre-rotation, each point stored at its bit-reversed place, which is
-    // where the FFT's input permutation would move it.
-    let pre = rotations
-        .pre_re
-        .iter()
-        .zip(&rotations.pre_im)
-        .zip(&rotations.reversed);
-    for (k, ((&c, &s), &to)) in pre.enumerate() {
-        let (a, b) = (input[2 * k] as f64, input[n - 1 - 2 * k] as f64);
-        re[to as usize] = a * c - b * s;
-        im[to as usize] = a * s + b * c;
+        let mut re = vec![0f32; m];
+        let mut im = vec![0f32; m];
+        imdct_half_with(input, out, scale, rotations, &mut re, &mut im);
+    }
+}
+
+#[inline(always)]
+fn imdct_half_with(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    re: &mut [f32],
+    im: &mut [f32],
+) {
+    let n = input.len();
+    let m = n / 2;
+    let input = &input[..n];
+    let out = &mut out[..n];
+    // Pre-rotation written sequentially in bit-reversed order (since bit-reversal
+    // is an involution and `pre_re_rev`/`pre_im_rev` are pre-permuted).
+    for ((((r, i), &c), &s), &k) in re[..m]
+        .iter_mut()
+        .zip(&mut im[..m])
+        .zip(&rotations.pre_re_rev[..m])
+        .zip(&rotations.pre_im_rev[..m])
+        .zip(&rotations.reversed[..m])
+    {
+        let k = k as usize;
+        let a = input[2 * k];
+        let b = input[n - 1 - 2 * k];
+        *r = a * c - b * s;
+        *i = a * s + b * c;
     }
     rotations.butterflies(re, im);
-    let post = rotations.post_re.iter().zip(&rotations.post_im);
-    for (k, ((&re, &im), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
-        let (wr, wi) = (re * c - im * s, re * s + im * c);
+    let post = rotations.post_re[..m].iter().zip(&rotations.post_im[..m]);
+    for (k, ((&r, &i), (&c, &s))) in re[..m].iter().zip(&im[..m]).zip(post).enumerate() {
+        let (wr, wi) = (r * c - i * s, r * s + i * c);
         // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
-        out[n - 1 - 2 * k] = (wr as f32) * scale;
-        out[2 * k] = -(wi as f32) * scale;
+        out[n - 1 - 2 * k] = wr * scale;
+        out[2 * k] = -wi * scale;
     }
 }
 
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
 /// the coefficients: the pre-rotation `exp(-iπk/n)` and post-rotation
 /// `exp(-iπ(4k+1)/4n)` of each of the n/2 FFT points, the FFT's bit-reversed
-/// order and its butterfly rotations. Each value is computed with the same
-/// expression (for the butterflies the same running product) the transform
-/// used to work out on every call, so it gives the same bits.
+/// order and its butterfly rotations. Computed once in `f64` and stored as
+/// `f32` so the inner butterfly stages vectorize across 8-wide AVX2 `f32` lanes.
 struct Rotations {
-    pre_re: Vec<f64>,
-    pre_im: Vec<f64>,
-    post_re: Vec<f64>,
-    post_im: Vec<f64>,
+    pre_re_rev: Vec<f32>,
+    pre_im_rev: Vec<f32>,
+    post_re: Vec<f32>,
+    post_im: Vec<f32>,
     /// Where the bit-reversal permutation puts each point.
     reversed: Vec<u16>,
     /// The butterfly rotations of every stage, the stage of length `len`
     /// starting at `len / 2 - 1`.
-    twiddle_re: Vec<f64>,
-    twiddle_im: Vec<f64>,
+    twiddle_re: Vec<f32>,
+    twiddle_im: Vec<f32>,
 }
 
 impl Rotations {
     fn new(n: usize) -> Rotations {
         let m = n / 2;
-        let (pre_re, pre_im) = (0..m)
+        let (pre_re, pre_im): (Vec<f32>, Vec<f32>) = (0..m)
             .map(|k| {
                 let (s, c) = (-std::f64::consts::PI * k as f64 / n as f64).sin_cos();
-                (c, s)
+                (c as f32, s as f32)
             })
             .unzip();
         let (post_re, post_im) = (0..m)
             .map(|k| {
                 let (s, c) =
                     (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos();
-                (c, s)
+                (c as f32, s as f32)
             })
             .unzip();
         // The swaps of the in-place bit-reversal, applied to the identity.
@@ -532,22 +671,24 @@ impl Rotations {
                 reversed.swap(i, j);
             }
         }
+        let pre_re_rev = reversed.iter().map(|&k| pre_re[k as usize]).collect();
+        let pre_im_rev = reversed.iter().map(|&k| pre_im[k as usize]).collect();
         let mut twiddle_re = Vec::with_capacity(m.saturating_sub(1));
         let mut twiddle_im = Vec::with_capacity(m.saturating_sub(1));
         let mut len = 2;
         while len <= m {
             let (ws, wc) = (-2.0 * std::f64::consts::PI / len as f64).sin_cos();
-            let (mut cr, mut ci) = (1.0, 0.0);
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
             for _ in 0..len / 2 {
-                twiddle_re.push(cr);
-                twiddle_im.push(ci);
+                twiddle_re.push(cr as f32);
+                twiddle_im.push(ci as f32);
                 (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
             }
             len <<= 1;
         }
         Rotations {
-            pre_re,
-            pre_im,
+            pre_re_rev,
+            pre_im_rev,
             post_re,
             post_im,
             reversed,
@@ -558,9 +699,57 @@ impl Rotations {
 
     /// The butterfly stages of an in-place radix-2 forward DFT
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
-    fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
+    fn butterflies(&self, re: &mut [f32], im: &mut [f32]) {
         let m = re.len().min(im.len());
-        let mut len = 2;
+        if m < 2 {
+            return;
+        }
+        // Stage len=2: twiddle is (1, 0), no multiplies needed.
+        for (r, i) in re[..m].chunks_exact_mut(2).zip(im[..m].chunks_exact_mut(2)) {
+            let (r0, r1) = (r[0], r[1]);
+            let (i0, i1) = (i[0], i[1]);
+            r[0] = r0 + r1;
+            r[1] = r0 - r1;
+            i[0] = i0 + i1;
+            i[1] = i0 - i1;
+        }
+        if m >= 4 {
+            // Stage len=4: twiddles are (1, 0) and (0, -1), no multiplies needed.
+            for (r, i) in re[..m].chunks_exact_mut(4).zip(im[..m].chunks_exact_mut(4)) {
+                let (r0, r2) = (r[0], r[2]);
+                let (i0, i2) = (i[0], i[2]);
+                r[0] = r0 + r2;
+                r[2] = r0 - r2;
+                i[0] = i0 + i2;
+                i[2] = i0 - i2;
+                let (r1, r3) = (r[1], r[3]);
+                let (i1, i3) = (i[1], i[3]);
+                // w = (0, -1): t = (i3, -r3)
+                r[1] = r1 + i3;
+                r[3] = r1 - i3;
+                i[1] = i1 - r3;
+                i[3] = i1 + r3;
+            }
+        }
+        if m >= 8 {
+            // Stage len=8 (half=4): fixed 4-wide vectorizable butterflies.
+            let wr: [f32; 4] = self.twiddle_re[3..7].try_into().unwrap();
+            let wi: [f32; 4] = self.twiddle_im[3..7].try_into().unwrap();
+            for (r, i) in re[..m].chunks_exact_mut(8).zip(im[..m].chunks_exact_mut(8)) {
+                let (are, bre) = r.split_at_mut(4);
+                let (aim, bim) = i.split_at_mut(4);
+                for k in 0..4 {
+                    let (ar, ai, br, bi) = (are[k], aim[k], bre[k], bim[k]);
+                    let (cr, ci) = (wr[k], wi[k]);
+                    let (tr, ti) = (br * cr - bi * ci, br * ci + bi * cr);
+                    are[k] = ar + tr;
+                    aim[k] = ai + ti;
+                    bre[k] = ar - tr;
+                    bim[k] = ai - ti;
+                }
+            }
+        }
+        let mut len = 16;
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
@@ -571,32 +760,40 @@ impl Rotations {
             for (re, im) in blocks {
                 let (are, bre) = re.split_at_mut(half);
                 let (aim, bim) = im.split_at_mut(half);
-                butterfly_block(are, aim, bre, bim, wr, wi);
+                butterfly_block_8(are, aim, bre, bim, wr, wi);
             }
             len <<= 1;
         }
     }
 }
 
-/// One block of butterflies: `a + w·b` into `a`, `a − w·b` into `b`.
+/// One block of butterflies (`len >= 8`, multiple of 8): `a + w·b` into `a`, `a − w·b` into `b`.
 #[inline(always)]
-fn butterfly_block(
-    are: &mut [f64],
-    aim: &mut [f64],
-    bre: &mut [f64],
-    bim: &mut [f64],
-    wr: &[f64],
-    wi: &[f64],
+fn butterfly_block_8(
+    are: &mut [f32],
+    aim: &mut [f32],
+    bre: &mut [f32],
+    bim: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
 ) {
-    let lanes = are
-        .iter_mut()
-        .zip(aim)
-        .zip(bre.iter_mut().zip(bim))
-        .zip(wr.iter().zip(wi));
-    for (((ar, ai), (br, bi)), (&cr, &ci)) in lanes {
-        let (tr, ti) = (*br * cr - *bi * ci, *br * ci + *bi * cr);
-        (*br, *bi) = (*ar - tr, *ai - ti);
-        (*ar, *ai) = (*ar + tr, *ai + ti);
+    for (((((ar, ai), br), bi), cr), ci) in are
+        .chunks_exact_mut(8)
+        .zip(aim.chunks_exact_mut(8))
+        .zip(bre.chunks_exact_mut(8))
+        .zip(bim.chunks_exact_mut(8))
+        .zip(wr.chunks_exact(8))
+        .zip(wi.chunks_exact(8))
+    {
+        for k in 0..8 {
+            let (a_r, a_i, b_r, b_i) = (ar[k], ai[k], br[k], bi[k]);
+            let (c_r, c_i) = (cr[k], ci[k]);
+            let (tr, ti) = (b_r * c_r - b_i * c_i, b_r * c_i + b_i * c_r);
+            ar[k] = a_r + tr;
+            ai[k] = a_i + ti;
+            br[k] = a_r - tr;
+            bi[k] = a_i - ti;
+        }
     }
 }
 
@@ -804,19 +1001,22 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        out.reserve(FRAME_SAMPLES * self.channels);
         if self.channels == 2 {
-            for (&l, &r) in self.ch[0].out[..FRAME_SAMPLES]
-                .iter()
-                .zip(&self.ch[1].out[..FRAME_SAMPLES])
+            let mut buf = [0i16; FRAME_SAMPLES * 2];
+            for (dst, (&l, &r)) in buf
+                .chunks_exact_mut(2)
+                .zip(self.ch[0].out[..FRAME_SAMPLES].iter().zip(&self.ch[1].out[..FRAME_SAMPLES]))
             {
-                out.push(to_i16(l));
-                out.push(to_i16(r));
+                dst[0] = to_i16(l);
+                dst[1] = to_i16(r);
             }
+            out.extend_from_slice(&buf);
         } else {
-            for &s in &self.ch[0].out[..FRAME_SAMPLES] {
-                out.push(to_i16(s));
+            let mut buf = [0i16; FRAME_SAMPLES];
+            for (dst, &s) in buf.iter_mut().zip(&self.ch[0].out[..FRAME_SAMPLES]) {
+                *dst = to_i16(s);
             }
+            out.extend_from_slice(&buf);
         }
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
@@ -1357,12 +1557,17 @@ fn windows() -> &'static [Vec<f32>; 3] {
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
-    for k in 0..len {
-        let (i, j) = (k, 2 * len - 1 - k);
-        let (s0, s1) = (block[i], block[2 * len - 1 - k]);
-        let (wi, wj) = (window[i], window[j]);
-        block[i] = s0 * wj - s1 * wi;
-        block[j] = s0 * wi + s1 * wj;
+    let (lo, hi) = block[..2 * len].split_at_mut(len);
+    let (wlo, whi) = window[..2 * len].split_at(len);
+    for (((b0, b1), &wi), &wj) in lo
+        .iter_mut()
+        .zip(hi.iter_mut().rev())
+        .zip(wlo.iter())
+        .zip(whi.iter().rev())
+    {
+        let (s0, s1) = (*b0, *b1);
+        *b0 = s0 * wj - s1 * wi;
+        *b1 = s0 * wi + s1 * wj;
     }
 }
 
@@ -1547,11 +1752,11 @@ mod tests {
             .collect()
     }
 
-    /// The tables change nothing: every subframe size (and sizes the decoder
-    /// never uses, which build their tables on the spot) gives the bits the
-    /// untabled transform gives.
+    /// The `f32` tabled transform matches the `f64` untabled reference across
+    /// every subframe size within tight single-precision tolerance (far below
+    /// 16-bit PCM quantization noise).
     #[test]
-    fn tabled_imdct_gives_the_same_bits() {
+    fn tabled_imdct_matches_f64_reference() {
         for n in [2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
             for seed in 0..16 {
                 let input = noise(n, seed * 7919 + n as u64);
@@ -1560,13 +1765,59 @@ mod tests {
                 let mut untabled = vec![0f32; n];
                 imdct_half(&input, &mut tabled, scale);
                 imdct_half_untabled(&input, &mut untabled, scale);
-                let tabled: Vec<u32> = tabled.iter().map(|v| v.to_bits()).collect();
-                let untabled: Vec<u32> = untabled.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(tabled, untabled, "n {n}, seed {seed}");
+                let peak = untabled.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let tol = (peak * 5e-5).max(1e-6);
+                for (i, (&a, &b)) in tabled.iter().zip(&untabled).enumerate() {
+                    assert!(
+                        (a - b).abs() <= tol,
+                        "n {n}, seed {seed}, idx {i}: {a} vs {b} (diff {}, tol {tol})",
+                        (a - b).abs()
+                    );
+                }
             }
         }
         let mut out = [0f32; 0];
         imdct_half(&[], &mut out, 1.0);
+    }
+
+    /// Sequential `read_frame_into` with `FrameCursor` produces the exact same
+    /// frame bytes, bit counts, and next offsets as stateless `read_frame` across
+    /// clean and damaged noise streams.
+    #[test]
+    fn frame_cursor_matches_stateless_read_frame() {
+        let mut noise = Noise(0x517c_c1b7_2722_0a95);
+        for round in 0..30 {
+            let packets = 1 + round % 4;
+            let (mut data, _) = noise_stream(&mut noise, packets, round % 3);
+            if round % 3 == 2 {
+                for _ in 0..noise.below(8) {
+                    let bit = noise.below(data.len() * 8);
+                    data[bit / 8] ^= 0x80 >> (bit % 8);
+                }
+            }
+            let first = packet(&data, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+            let mut at_stateless = first;
+            let mut at_cursor = first;
+            let mut cursor = FrameCursor::default();
+            let mut scratch = Vec::new();
+            let budget = data.len() * 8 / 16;
+            for _ in 0..budget {
+                let a = at_stateless.and_then(|bit| read_frame(&data, bit));
+                let b = at_cursor.and_then(|bit| read_frame_into(&data, bit, &mut scratch, Some(&mut cursor)));
+                match (a, b) {
+                    (Some(fa), Some(fb)) => {
+                        assert_eq!(fa.bits, fb.bits, "round {round}");
+                        assert_eq!(fa.start, fb.start, "round {round}");
+                        assert_eq!(fa.next, fb.next, "round {round}");
+                        assert_eq!(fa.data, scratch, "round {round}");
+                        at_stateless = fa.next;
+                        at_cursor = fb.next;
+                    }
+                    (None, None) => break,
+                    (a, b) => panic!("round {round}: mismatch {a:?} vs {b:?}"),
+                }
+            }
+        }
     }
 
     /// The cached tables are the ones the sizes ask for.
@@ -1574,14 +1825,14 @@ mod tests {
     fn cached_rotations_match_their_sizes() {
         for (r, n) in rotations().iter().zip([128usize, 256, 512]) {
             let fresh = Rotations::new(n);
-            assert_eq!((&r.pre_re, &r.pre_im), (&fresh.pre_re, &fresh.pre_im));
+            assert_eq!((&r.pre_re_rev, &r.pre_im_rev), (&fresh.pre_re_rev, &fresh.pre_im_rev));
             assert_eq!((&r.post_re, &r.post_im), (&fresh.post_re, &fresh.post_im));
             assert_eq!(r.reversed, fresh.reversed);
             assert_eq!(
                 (&r.twiddle_re, &r.twiddle_im),
                 (&fresh.twiddle_re, &fresh.twiddle_im)
             );
-            assert_eq!(r.pre_re.len(), n / 2);
+            assert_eq!(r.pre_re_rev.len(), n / 2);
             assert_eq!(r.twiddle_re.len(), n / 2 - 1);
             // The order is a permutation that undoes itself.
             for (i, &to) in r.reversed.iter().enumerate() {
@@ -1893,6 +2144,24 @@ mod tests {
             best_walk = best_walk.min(started.elapsed().as_secs_f64() * 1e9 / (rounds * written) as f64);
         }
 
+        let mut best_walk_cursor = f64::MAX;
+        let mut scratch = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut at = Some(first_at);
+                let mut cursor = FrameCursor::default();
+                let mut n = 0;
+                while let Some(frame) = at.and_then(|bit| read_frame_into(&stream, bit, &mut scratch, Some(&mut cursor))) {
+                    std::hint::black_box(scratch.len());
+                    n += 1;
+                    at = frame.next;
+                }
+                assert_eq!(n, written);
+            }
+            best_walk_cursor = best_walk_cursor.min(started.elapsed().as_secs_f64() * 1e9 / (rounds * written) as f64);
+        }
+
         // VLC hot loop benchmark over pseudo-random 32-bit prefixes across all 7 tables.
         let c = codes();
         let tables = [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1];
@@ -1931,7 +2200,7 @@ mod tests {
             }
             best_dec = best_dec.min(started.elapsed().as_secs_f64() * 1e9 / decode_rounds as f64);
         }
-        println!("xma: read_frame {best_walk:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
+        println!("xma: read_frame {best_walk:.1} ns/frame | read_frame_into+cursor {best_walk_cursor:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
     }
 
     /// Windowed MDCT blocks of a signal, put back together the way the

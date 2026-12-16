@@ -645,6 +645,7 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    frame_cursor: xma::FrameCursor,
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
@@ -845,6 +846,7 @@ impl Xma {
         }
         *voice = Some(Voice {
             decoder,
+            frame_cursor: xma::FrameCursor::default(),
             pcm: VecDeque::new(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -1012,6 +1014,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             return false;
         }
         voice.ended = false;
+        voice.frame_cursor.reset();
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -1032,12 +1035,14 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 voice.pcm.extend(tail);
             }
             voice.ended = true;
+            voice.frame_cursor.reset();
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
             return !voice.pcm.is_empty();
         }
         current = 1 - current;
+        voice.frame_cursor.reset();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -1046,71 +1051,79 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        voice.frame_cursor.reset();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
+        voice.frame_cursor.reset();
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
-        // This input is used up.
-        context.set_field(0, 20 + current, 1, 0);
-        return true;
-    };
     thread_local! {
+        static FRAME_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         static PCM_SCRATCH: std::cell::RefCell<Vec<i16>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-    PCM_SCRATCH.with(|cell| {
-        let mut pcm = cell.borrow_mut();
-        pcm.clear();
-        let need = xma::FRAME_SAMPLES * channels;
-        if pcm.capacity() < need {
-            pcm.reserve(need);
-        }
-        voice.trace.frames += 1;
-        if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
-            voice.trace.bad_frames += 1;
-            if voice.trace.bad_frames <= 2 {
-                tracing::debug!(
-                    at,
-                    bits = frame.bits,
-                    head = ?&frame.data[..frame.data.len().min(8)],
-                    %e,
-                    "XMA frame did not decode"
-                );
-            }
-        }
-        let mut next = frame.next.unwrap_or(0);
-        let loops = context.field(0, 12, 8);
-        let loop_end = context.field(4, 0, 26) as usize;
-        let ends_loop = loop_end != 0
-            && (frame.start == loop_end
-                || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
-        let looping = loops > 0 && ends_loop;
-        if looping {
-            let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-            pcm.truncate(keep);
-            next = context.field(3, 0, 26) as usize;
-            if loops != 255 {
-                context.set_field(0, 12, 8, loops - 1);
-            }
-        }
-        // What is still to skip is this frame's (the stream's first, or a
-        // loop's first when it is its last too).
-        let skip = (voice.skip * channels).min(pcm.len());
-        voice.skip -= skip / channels;
-        voice.pcm.extend(&pcm[skip..]);
-        if looping {
-            // The loop's own skip is of its first frame, decoded next: not of
-            // this one, its last.
-            voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
-        }
-        if next == 0 {
+    FRAME_SCRATCH.with(|frame_cell| {
+        let mut frame_buf = frame_cell.borrow_mut();
+        let Some(frame) = xma::read_frame_into(data, at, &mut frame_buf, Some(&mut voice.frame_cursor)) else {
+            // This input is used up.
             context.set_field(0, 20 + current, 1, 0);
-        }
-        context.set_field(2, 0, 26, next as u32);
+            return;
+        };
+        PCM_SCRATCH.with(|cell| {
+            let mut pcm = cell.borrow_mut();
+            pcm.clear();
+            let need = xma::FRAME_SAMPLES * channels;
+            if pcm.capacity() < need {
+                pcm.reserve(need);
+            }
+            voice.trace.frames += 1;
+            if let Err(e) = decoder.decode(&frame_buf, frame.bits, &mut pcm) {
+                voice.trace.bad_frames += 1;
+                if voice.trace.bad_frames <= 2 {
+                    tracing::debug!(
+                        at,
+                        bits = frame.bits,
+                        head = ?&frame_buf[..frame_buf.len().min(8)],
+                        %e,
+                        "XMA frame did not decode"
+                    );
+                }
+            }
+            let mut next = frame.next.unwrap_or(0);
+            let loops = context.field(0, 12, 8);
+            let loop_end = context.field(4, 0, 26) as usize;
+            let ends_loop = loop_end != 0
+                && (frame.start == loop_end
+                    || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
+            let looping = loops > 0 && ends_loop;
+            if looping {
+                let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
+                pcm.truncate(keep);
+                next = context.field(3, 0, 26) as usize;
+                voice.frame_cursor.reset();
+                if loops != 255 {
+                    context.set_field(0, 12, 8, loops - 1);
+                }
+            }
+            // What is still to skip is this frame's (the stream's first, or a
+            // loop's first when it is its last too).
+            let skip = (voice.skip * channels).min(pcm.len());
+            voice.skip -= skip / channels;
+            voice.pcm.extend(&pcm[skip..]);
+            if looping {
+                // The loop's own skip is of its first frame, decoded next: not of
+                // this one, its last.
+                voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+            }
+            if next == 0 {
+                voice.frame_cursor.reset();
+                context.set_field(0, 20 + current, 1, 0);
+            }
+            context.set_field(2, 0, 26, next as u32);
+        });
     });
     true
 }
@@ -1806,6 +1819,7 @@ mod tests {
     fn queued_voice(blocks: usize) -> Voice {
         Voice {
             decoder: None,
+            frame_cursor: xma::FrameCursor::default(),
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             skip: 0,
             ended: true,
@@ -2156,6 +2170,7 @@ mod tests {
         context.set(8, overlap_apu);
         let mut voice = Voice {
             decoder: None,
+            frame_cursor: xma::FrameCursor::default(),
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
@@ -2313,6 +2328,7 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
+            frame_cursor: xma::FrameCursor::default(),
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
