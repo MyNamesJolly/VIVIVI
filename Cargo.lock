@@ -348,12 +348,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "opus-pure"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -648,6 +642,7 @@ name = "vivivi-formats"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "lz4",
  "lz4_flex",
  "zlib-rs",
  "zstd",
@@ -694,13 +689,13 @@ name = "vivivi-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "opus-pure",
  "tracing",
  "vivivi-core",
  "vivivi-formats",
  "vivivi-game",
  "vivivi-gpu",
  "vivivi-loader",
+ "vivivi-opus",
  "vivivi-pe",
  "vivivi-tracy",
  "windows-sys",
@@ -720,6 +715,13 @@ dependencies = [
  "vivivi-pe",
  "vivivi-tracy",
  "windows-sys",
+]
+
+[[package]]
+name = "vivivi-opus"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

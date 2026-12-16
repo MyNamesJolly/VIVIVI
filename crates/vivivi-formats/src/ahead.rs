@@ -218,17 +218,13 @@ pub fn decode(store: u8, stored: &[u8], out: &mut [u8]) -> Result<usize, ()> {
             out.copy_from_slice(stored);
             Ok(out.len())
         }
-        LZ4 => lz4_flex::block::decompress_into(stored, out).map_err(drop),
+        LZ4 => lz4::block::decompress_to_buffer(stored, Some(out.len() as i32), out).map_err(drop),
         ZSTD => {
             thread_local! {
-                static ZD: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
+                static ZD: std::cell::RefCell<zstd::bulk::Decompressor<'static>> =
+                    std::cell::RefCell::new(zstd::bulk::Decompressor::new().expect("zstd DCtx"));
             }
-            ZD.with_borrow_mut(|zd| {
-                if zd.is_none() {
-                    *zd = zstd::bulk::Decompressor::new().ok();
-                }
-                zd.as_mut().ok_or(())?.decompress_to_buffer(stored, out).map_err(drop)
-            })
+            ZD.with_borrow_mut(|zd| zd.decompress_to_buffer(stored, out).map_err(drop))
         }
         _ => Err(()),
     }

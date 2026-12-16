@@ -21,6 +21,7 @@ vivivi-formats = { path = "crates/vivivi-formats" }
 vivivi-pipeline = { path = "crates/vivivi-pipeline" }
 vivivi-game = { path = "crates/vivivi-game" }
 vivivi-tracy = { path = "crates/vivivi-tracy" }
+vivivi-opus = { path = "crates/vivivi-opus" }
 
 # External crates
 anyhow = "1.0.104"
@@ -39,8 +40,7 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "d
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
-# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
-opus-pure = "0.2.4"
+# Opus decoding for the console's audio decoder (BSD-3-Clause, vendored C libopus 1.5.2 in crates/vivivi-opus).
 # The `vivivi` binary's global allocator with its `mimalloc` feature (MIT;
 # Microsoft's mimalloc, built from C source with the host compiler, no
 # malloc override). From larpcity/larp feb3edc.

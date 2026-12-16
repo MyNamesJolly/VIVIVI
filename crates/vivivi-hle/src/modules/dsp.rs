@@ -316,7 +316,7 @@ fn fft_half_from_stage1(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], in
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: AVX2 + FMA runtime-checked above.
-        unsafe { fft_half_stages_3_to_9_avx2(re, im, w_re_all, w_im_all) };
+        unsafe { fft_half_stages_3_to_9_avx2(re, im, w_re_all, w_im_all, inverse) };
         return;
     }
     for stage in 3..HALF_LOG2 {
@@ -347,13 +347,18 @@ unsafe fn fft_half_stages_3_to_9_avx2(
     im: &mut [f32; HALF_BINS],
     w_re_all: &[f32],
     w_im_all: &[f32],
+    inverse: bool,
 ) {
     use std::arch::x86_64::*;
+    let last_stage = HALF_LOG2 - 1;
     for stage in 3..HALF_LOG2 {
         let half = 1usize << stage;
         let step = half << 1;
         let w_re_ptr = unsafe { w_re_all.as_ptr().add(half - 1) };
         let w_im_ptr = unsafe { w_im_all.as_ptr().add(half - 1) };
+        // On inverse FFT, the caller (`output_ramp_interleave_avx2`) only reads
+        // the upper half (`512..1024`), so skip computing/storing `lo` on the final stage.
+        let skip_lo = inverse && stage == last_stage;
         let mut base = 0usize;
         while base < HALF_BINS {
             let mut k = 0usize;
@@ -374,8 +379,10 @@ unsafe fn fft_half_stages_3_to_9_avx2(
                     let tr = _mm256_fmsub_ps(hr, wr, _mm256_mul_ps(hi, wi));
                     let ti = _mm256_fmadd_ps(hr, wi, _mm256_mul_ps(hi, wr));
 
-                    _mm256_storeu_ps(lo_r_p, _mm256_add_ps(ur, tr));
-                    _mm256_storeu_ps(lo_i_p, _mm256_add_ps(ui, ti));
+                    if !skip_lo {
+                        _mm256_storeu_ps(lo_r_p, _mm256_add_ps(ur, tr));
+                        _mm256_storeu_ps(lo_i_p, _mm256_add_ps(ui, ti));
+                    }
                     _mm256_storeu_ps(hi_r_p, _mm256_sub_ps(ur, tr));
                     _mm256_storeu_ps(hi_i_p, _mm256_sub_ps(ui, ti));
                 }
@@ -384,6 +391,28 @@ unsafe fn fft_half_stages_3_to_9_avx2(
             base += step;
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn input_nonzero_avx2(input: &[f32]) -> bool {
+    use std::arch::x86_64::*;
+    let abs_mask = _mm256_set1_epi32(0x7fff_ffff);
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let ptr = input.as_ptr().cast::<__m256i>();
+    let mut i = 0usize;
+    while i + 16 <= BLOCK_SIZE {
+        unsafe {
+            let v0 = _mm256_and_si256(_mm256_loadu_si256(ptr.add(i / 8)), abs_mask);
+            let v1 = _mm256_and_si256(_mm256_loadu_si256(ptr.add(i / 8 + 1)), abs_mask);
+            acc0 = _mm256_or_si256(acc0, v0);
+            acc1 = _mm256_or_si256(acc1, v1);
+        }
+        i += 16;
+    }
+    let any = _mm256_or_si256(acc0, acc1);
+    _mm256_testz_si256(any, any) == 0
 }
 
 /// Register-tiled AVX2+FMA partitioned frequency-domain MAC on 64-byte
@@ -413,8 +442,20 @@ unsafe fn partition_mac_packed_avx2(
         let mut ai2 = _mm256_setzero_ps();
         let mut ai3 = _mm256_setzero_ps();
 
-        for &(x_off, h_off) in active {
+        for (idx, &(x_off, h_off)) in active.iter().enumerate() {
             unsafe {
+                if let Some(&(nx_off, nh_off)) = active.get(idx + 2) {
+                    let nxp = ring_packed.as_ptr().add(nx_off + off).cast::<i8>();
+                    let nhp = ir_packed.as_ptr().add(nh_off + off).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_T0>(nxp);
+                    _mm_prefetch::<_MM_HINT_T0>(nxp.add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(nxp.add(128));
+                    _mm_prefetch::<_MM_HINT_T0>(nxp.add(192));
+                    _mm_prefetch::<_MM_HINT_T0>(nhp);
+                    _mm_prefetch::<_MM_HINT_T0>(nhp.add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(nhp.add(128));
+                    _mm_prefetch::<_MM_HINT_T0>(nhp.add(192));
+                }
                 let xp = ring_packed.as_ptr().add(x_off + off);
                 let hp = ir_packed.as_ptr().add(h_off + off);
 
@@ -735,6 +776,14 @@ impl ConvolutionState {
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        #[cfg(target_arch = "x86_64")]
+        let input_nonzero = if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked above and `input.len() >= BLOCK_SIZE`.
+            unsafe { input_nonzero_avx2(&input[..BLOCK_SIZE]) }
+        } else {
+            input[..BLOCK_SIZE].iter().any(|&x| x != 0.0)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
         let input_nonzero = input[..BLOCK_SIZE].iter().any(|&x| x != 0.0);
         let head = self.ring_head;
         let head_offset = head * PART_FLOATS;
@@ -1041,6 +1090,13 @@ impl DspWorker {
 
 fn dsp_worker_loop() {
     vivivi_gpu::phasetimes::thread_role("audio (dsp convolution)");
+    // Flush subnormal reverb tails (< 1.17e-38 / -758 dB) to zero on this
+    // dedicated DSP thread so FMA loops never hit 100-cycle denormal assists.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        _mm_setcsr(_mm_getcsr() | 0x8040);
+    }
     let worker = DspWorker::get();
     let mut batch: Vec<AsyncJob> = Vec::with_capacity(32);
     let mut recycled: Vec<Box<[f32; BLOCK_SIZE]>> = Vec::with_capacity(32);

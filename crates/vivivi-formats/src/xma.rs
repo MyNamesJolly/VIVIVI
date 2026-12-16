@@ -671,12 +671,24 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         }
     };
     if m <= FRAME_SAMPLES / 2 {
-        let mut re = [0f32; FRAME_SAMPLES / 2];
-        let mut im = [0f32; FRAME_SAMPLES / 2];
-        imdct_half_with(input, out, scale, rotations, &mut re[..m], &mut im[..m]);
+        let mut re = [std::mem::MaybeUninit::<f32>::uninit(); FRAME_SAMPLES / 2];
+        let mut im = [std::mem::MaybeUninit::<f32>::uninit(); FRAME_SAMPLES / 2];
+        // SAFETY: `imdct_half_with` writes every element `0..m` before any read.
+        let (re_s, im_s) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(re.as_mut_ptr().cast::<f32>(), m),
+                std::slice::from_raw_parts_mut(im.as_mut_ptr().cast::<f32>(), m),
+            )
+        };
+        imdct_half_with(input, out, scale, rotations, re_s, im_s);
     } else {
-        let mut re = vec![0f32; m];
-        let mut im = vec![0f32; m];
+        let mut re = Vec::with_capacity(m);
+        let mut im = Vec::with_capacity(m);
+        // SAFETY: `imdct_half_with` writes every element `0..m` before any read.
+        unsafe {
+            re.set_len(m);
+            im.set_len(m);
+        }
         imdct_half_with(input, out, scale, rotations, &mut re, &mut im);
     }
 }
@@ -722,6 +734,73 @@ fn imdct_half_with(
         // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
         out[n - 1 - 2 * k] = wr * scale;
         out[2 * k] = -wi * scale;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequant_stereo_ms_avx2(a: &mut [f32], b: &mut [f32], qa: f32, qb: f32) {
+    use std::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let ap = a.as_mut_ptr();
+    let bp = b.as_mut_ptr();
+    let vqa = _mm256_set1_ps(qa);
+    let vqb = _mm256_set1_ps(qb);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let l = _mm256_loadu_ps(ap.add(i));
+            let r = _mm256_loadu_ps(bp.add(i));
+            _mm256_storeu_ps(ap.add(i), _mm256_mul_ps(_mm256_sub_ps(l, r), vqa));
+            _mm256_storeu_ps(bp.add(i), _mm256_mul_ps(_mm256_add_ps(l, r), vqb));
+        }
+        i += 8;
+    }
+    let sqa = _mm_set1_ps(qa);
+    let sqb = _mm_set1_ps(qb);
+    while i + 4 <= len {
+        unsafe {
+            let l = _mm_loadu_ps(ap.add(i));
+            let r = _mm_loadu_ps(bp.add(i));
+            _mm_storeu_ps(ap.add(i), _mm_mul_ps(_mm_sub_ps(l, r), sqa));
+            _mm_storeu_ps(bp.add(i), _mm_mul_ps(_mm_add_ps(l, r), sqb));
+        }
+        i += 4;
+    }
+    while i < len {
+        let (l, r) = (a[i], b[i]);
+        a[i] = (l - r) * qa;
+        b[i] = (l + r) * qb;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequant_scale_avx2(a: &mut [f32], q: f32) {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let ap = a.as_mut_ptr();
+    let vq = _mm256_set1_ps(q);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let v = _mm256_loadu_ps(ap.add(i));
+            _mm256_storeu_ps(ap.add(i), _mm256_mul_ps(v, vq));
+        }
+        i += 8;
+    }
+    let sq = _mm_set1_ps(q);
+    while i + 4 <= len {
+        unsafe {
+            let v = _mm_loadu_ps(ap.add(i));
+            _mm_storeu_ps(ap.add(i), _mm_mul_ps(v, sq));
+        }
+        i += 4;
+    }
+    while i < len {
+        a[i] *= q;
+        i += 1;
     }
 }
 
@@ -1218,7 +1297,10 @@ impl Decoder {
         }
         if self.channels == 2 {
             let base = out.len();
-            out.resize(base + FRAME_SAMPLES * 2, 0);
+            let add = FRAME_SAMPLES * 2;
+            out.reserve(add);
+            // SAFETY: every element in `base..base + add` is written unconditionally below.
+            unsafe { out.set_len(base + add) };
             let dst = &mut out[base..];
             #[cfg(target_arch = "x86_64")]
             let simd = if is_x86_feature_detected!("avx2") {
@@ -1247,7 +1329,9 @@ impl Decoder {
             }
         } else {
             let base = out.len();
-            out.resize(base + FRAME_SAMPLES, 0);
+            out.reserve(FRAME_SAMPLES);
+            // SAFETY: every element in `base..base + FRAME_SAMPLES` is written unconditionally below.
+            unsafe { out.set_len(base + FRAME_SAMPLES) };
             let dst = &mut out[base..];
             #[cfg(target_arch = "x86_64")]
             let simd = if is_x86_feature_detected!("avx2") {
@@ -1732,6 +1816,8 @@ impl Decoder {
             if self.transform && self.channels_for_cur_subframe == 2 {
                 // Fused stereo inverse channel transform + band dequantization in one pass.
                 const UNTRANSFORMED_SCALE: f32 = 181.0 / 128.0;
+                #[cfg(target_arch = "x86_64")]
+                let has_avx2 = is_x86_feature_detected!("avx2");
                 let [a, b] = &mut self.ch;
                 for band in 0..self.num_bands {
                     let start = sfb[band];
@@ -1739,6 +1825,12 @@ impl Decoder {
                     let qa = band_quant(a, band);
                     let qb = band_quant(b, band);
                     if self.transform_band[band] {
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2 {
+                            // SAFETY: AVX2 checked above; `start..end` within `coeffs`.
+                            unsafe { dequant_stereo_ms_avx2(&mut a.coeffs[start..end], &mut b.coeffs[start..end], qa, qb) };
+                            continue;
+                        }
                         for y in start..end {
                             let (l, r) = (a.coeffs[y], b.coeffs[y]);
                             a.coeffs[y] = (l - r) * qa;
@@ -1747,6 +1839,15 @@ impl Decoder {
                     } else {
                         let qa = qa * UNTRANSFORMED_SCALE;
                         let qb = qb * UNTRANSFORMED_SCALE;
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2 {
+                            // SAFETY: AVX2 checked above; `start..end` within `coeffs`.
+                            unsafe {
+                                dequant_scale_avx2(&mut a.coeffs[start..end], qa);
+                                dequant_scale_avx2(&mut b.coeffs[start..end], qb);
+                            }
+                            continue;
+                        }
                         for y in start..end {
                             a.coeffs[y] *= qa;
                             b.coeffs[y] *= qb;
@@ -1756,12 +1857,21 @@ impl Decoder {
                 imdct_half(&a.coeffs[..subframe_len], &mut a.out[at..at + subframe_len], scale);
                 imdct_half(&b.coeffs[..subframe_len], &mut b.out[at..at + subframe_len], scale);
             } else {
+                #[cfg(target_arch = "x86_64")]
+                let has_avx2 = is_x86_feature_detected!("avx2");
                 for i in 0..self.channels_for_cur_subframe {
                     let ch = &mut self.ch[self.channel_indexes[i]];
                     for band in 0..self.num_bands {
+                        let start = sfb[band];
                         let end = sfb[band + 1].min(subframe_len);
                         let quant = band_quant(ch, band);
-                        for c in &mut ch.coeffs[sfb[band]..end] {
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2 {
+                            // SAFETY: AVX2 checked above; `start..end` within `coeffs`.
+                            unsafe { dequant_scale_avx2(&mut ch.coeffs[start..end], quant) };
+                            continue;
+                        }
+                        for c in &mut ch.coeffs[start..end] {
                             *c *= quant;
                         }
                     }
