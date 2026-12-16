@@ -663,12 +663,13 @@ void comp_main()
                             // (_3901 above), their values at E.
                             float3 rq2_origin = float3(_4042, _4041, _4039);
                             float3 rq2_direction = float3(_691, _671, _674);
+                            float rq2_tmin = (_3962 > 0.0f) ? _3962 : 0.0f;
                             bool rq2_hit = false;
-                            if ((_3962 < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
+                            if ((rq2_tmin < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
-                                RayDesc rq2_ray = { rq2_origin, _3962, rq2_direction, _4058 };
+                                RayDesc rq2_ray = { rq2_origin, rq2_tmin, rq2_direction, _4058 };
                                 rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                                 while (rq2.Proceed())
                                 {
@@ -898,13 +899,14 @@ void comp_main()
                                     // (0x36C8, 0x36D8); _10668, the word carried from site 1, its value at E.
                                     float3 rq3_origin = float3(_4042, _4041, _4039);
                                     float3 rq3_direction = float3(_691, _671, _674);
+                                    float rq3_tmin = (_4045 > 0.0f) ? _4045 : 0.0f;
                                     bool rq3_hit = false;
                                     float rq3_t = 0.0f;
-                                    if ((_4045 < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
+                                    if ((rq3_tmin < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
-                                        RayDesc rq3_ray = { rq3_origin, _4045, rq3_direction, _7492 };
+                                        RayDesc rq3_ray = { rq3_origin, rq3_tmin, rq3_direction, _7492 };
                                         rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
                                         while (rq3.Proceed())
                                         {

@@ -373,13 +373,32 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
 }
 
 /// The barriers that take the whole of a depth texture from the common
-/// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
-/// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
-/// where an entry takes the whole texture out of UNORDERED_ACCESS.
-pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
+/// layout to DEPTH_STENCIL_WRITE and then to `after` (or back to COMMON when
+/// `after` is `None`): around the pass that draws a depth plane's twin into
+/// the plane (`crate::host::HostList::twin_out`). Passing `after` eliminates
+/// the redundant `DEPTH_STENCIL_WRITE -> COMMON -> target` double transition.
+pub(crate) fn depth_written(texture: &crate::resource::HostTexture, after: Option<&Texture>) -> [Texture; 2] {
     use windows::core::Interface;
     let resource = texture.texture.as_raw();
     let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
+    let back = match after {
+        Some(t) => Texture {
+            sync: [SYNC_DEPTH_STENCIL, t.sync[1]],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, t.access[1]],
+            layout: [write, t.layout[1]],
+            resource,
+            sub: WHOLE,
+            flags: t.flags,
+        },
+        None => Texture {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
+            layout: [write, common],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+    };
     [
         Texture {
             sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
@@ -389,14 +408,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             sub: WHOLE,
             flags: 0,
         },
-        Texture {
-            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
-            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
-            layout: [write, common],
-            resource,
-            sub: WHOLE,
-            flags: 0,
-        },
+        back,
     ]
 }
 
@@ -580,7 +592,7 @@ pub(crate) struct Read {
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
-    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    twins: Vec<(bool, usize, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -773,17 +785,33 @@ impl Read {
                 self.copies.len() - 1
             }
         };
+        let tex_idx = self.textures.len();
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            let colour_asked = twin.colour_asked();
+            let plane_asked = twin.plane_asked();
+            // The shaders' unordered access is the twin's, a texture the entry
+            // does not name: emit the global barrier ONLY when the transition
+            // actually enters/leaves UNORDERED_ACCESS and at least one twin
+            // plane has ever had a UAV created (normal DEPTH<->SRV transitions
+            // never touch the twin).
+            if (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
+                && (colour_asked || plane_asked)
+            {
+                self.take(Global { sync: r.sync, access: r.access });
+            }
+            const DISCARD: u32 = 1;
+            if to == LAYOUT_UNORDERED_ACCESS
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && (r.flags & DISCARD) == 0
+                && colour_asked
+            {
+                self.twins.push((true, at, tex_idx, twin, r.sub));
+            } else if from == LAYOUT_UNORDERED_ACCESS
+                && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && (colour_asked || plane_asked)
+            {
+                self.twins.push((false, at, tex_idx, twin, r.sub));
             }
         }
         self.textures.push(Texture {
@@ -1058,20 +1086,55 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
-        }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
-            if !read.kept.is_empty() {
-                list.noted_barrier();
+        let mut absorbed_mask: u64 = 0;
+        let mut absorbed_extra: Vec<usize> = Vec::new();
+        for (_, at, tex_idx, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+            let target = (*sub == WHOLE).then(|| &read.textures[*tex_idx]);
+            if list.twin_out(&read.copies[*at], twin, *sub, target) {
+                if *tex_idx < 64 {
+                    absorbed_mask |= 1u64 << *tex_idx;
+                } else {
+                    absorbed_extra.push(*tex_idx);
+                }
             }
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        if absorbed_mask == 0 && absorbed_extra.is_empty() {
+            if !(read.kept.is_empty() && read.textures.is_empty()) {
+                if !read.kept.is_empty() {
+                    list.noted_barrier();
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                record(&list.list7, &read.kept, &read.textures);
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
+            }
+        } else {
+            let remaining: Vec<Texture> = read
+                .textures
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| {
+                    if i < 64 {
+                        (absorbed_mask & (1u64 << i)) == 0
+                    } else {
+                        !absorbed_extra.contains(&i)
+                    }
+                })
+                .map(|(_, t)| *t)
+                .collect();
+            if !(read.kept.is_empty() && remaining.is_empty()) {
+                if !read.kept.is_empty() {
+                    list.noted_barrier();
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                record(&list.list7, &read.kept, &remaining);
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
+            }
+        }
+        for (_, at, _, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)

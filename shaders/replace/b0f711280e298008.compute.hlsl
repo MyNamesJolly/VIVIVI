@@ -1573,13 +1573,14 @@ void comp_main()
                         // (_2205, _2200, _2210).
                         float3 site1_origin = float3(_485, _483, _487);
                         float3 site1_direction = float3(_2205, _2200, _2210);
-                        float site1_tmin = _2712;
+                        float site1_tmin_raw = _2712;
+                        float site1_tmin = (site1_tmin_raw > 0.0f) ? site1_tmin_raw : 0.0f;
                         float site1_tmax = _2730;
                         bool site1_hit = false;
                         uint site1_contribution = 0u;
                         uint site1_geometry = 0u;
                         uint site1_count = 0u;
-                        if ((site1_tmin <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
+                        if (!isnan(site1_tmin_raw) && (site1_tmin <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
                         {
                             RayDesc site1_ray = {site1_origin, site1_tmin, site1_direction, site1_tmax};
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
@@ -1701,13 +1702,14 @@ void comp_main()
                                 // (_2205, _2200, _2210).
                                 float3 site2_origin = float3(_485, _483, _487);
                                 float3 site2_direction = float3(_2205, _2200, _2210);
-                                float site2_tmin = _2772;
+                                float site2_tmin_raw = _2772;
+                                float site2_tmin = (site2_tmin_raw > 0.0f) ? site2_tmin_raw : 0.0f;
                                 float site2_tmax = _2773;
                                 bool site2_hit = false;
                                 uint site2_contribution = 0u;
                                 uint site2_geometry = 0u;
                                 uint site2_count = 0u;
-                                if ((site2_tmin <= site2_tmax) && !any(isnan(site2_origin)) && !any(isnan(site2_direction)))
+                                if (!isnan(site2_tmin_raw) && (site2_tmin <= site2_tmax) && !any(isnan(site2_origin)) && !any(isnan(site2_direction)))
                                 {
                                     RayDesc site2_ray = {site2_origin, site2_tmin, site2_direction, site2_tmax};
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site2_q;
@@ -2170,13 +2172,14 @@ void comp_main()
                                     // (_8974, _8969, _8979).
                                     float3 site3_origin = float3(_485, _483, _487);
                                     float3 site3_direction = float3(_8974, _8969, _8979);
-                                    float site3_tmin = _2712;
+                                    float site3_tmin_raw = _2712;
+                                    float site3_tmin = (site3_tmin_raw > 0.0f) ? site3_tmin_raw : 0.0f;
                                     float site3_tmax = _9430;
                                     bool site3_hit = false;
                                     uint site3_contribution = 0u;
                                     uint site3_geometry = 0u;
                                     uint site3_count = 0u;
-                                    if ((site3_tmin <= site3_tmax) && !any(isnan(site3_origin)) && !any(isnan(site3_direction)))
+                                    if (!isnan(site3_tmin_raw) && (site3_tmin <= site3_tmax) && !any(isnan(site3_origin)) && !any(isnan(site3_direction)))
                                     {
                                         RayDesc site3_ray = {site3_origin, site3_tmin, site3_direction, site3_tmax};
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site3_q;
@@ -2266,13 +2269,14 @@ void comp_main()
                                             // (_8974, _8969, _8979).
                                             float3 site4_origin = float3(_485, _483, _487);
                                             float3 site4_direction = float3(_8974, _8969, _8979);
-                                            float site4_tmin = _9435;
+                                            float site4_tmin_raw = _9435;
+                                            float site4_tmin = (site4_tmin_raw > 0.0f) ? site4_tmin_raw : 0.0f;
                                             float site4_tmax = _9436;
                                             bool site4_hit = false;
                                             uint site4_contribution = 0u;
                                             uint site4_geometry = 0u;
                                             uint site4_count = 0u;
-                                            if ((site4_tmin <= site4_tmax) && !any(isnan(site4_origin)) && !any(isnan(site4_direction)))
+                                            if (!isnan(site4_tmin_raw) && (site4_tmin <= site4_tmax) && !any(isnan(site4_origin)) && !any(isnan(site4_direction)))
                                             {
                                                 RayDesc site4_ray = {site4_origin, site4_tmin, site4_direction, site4_tmax};
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site4_q;

@@ -378,13 +378,23 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
-    /// Diagnostics: `colour` and `plane` were handed out for an unordered
-    /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
-    /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
-    #[cfg(feature = "diagnostics")]
+    /// Whether `colour` (`asked[0]`) and `plane` (`asked[1]`) have ever been
+    /// handed out for an unordered access view ([`twin_resource`],
+    /// [`twin_plane_resource`]) since they were made. Used both for diagnostics
+    /// census and to skip copying / drawing planes that no shader has a UAV for.
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    #[inline]
+    pub(crate) fn colour_asked(&self) -> bool {
+        self.asked[0].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn plane_asked(&self) -> bool {
+        self.asked[1].load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl Drop for Twin {
@@ -413,7 +423,6 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -432,7 +441,6 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
-    #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -583,7 +591,6 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
-        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
 }

@@ -3848,8 +3848,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         });
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
-    // level's instance array.
-    let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    // level's instance array. All TLASes in one call share a single `live()` snapshot,
+    // a single scratch upload of `table`/`offsets`, a single pipeline bind, a single
+    // sub-allocated output buffer, and one pre-loop UAV barrier (only emitting another if
+    // two jobs in the same call target the same instance array).
+    let mut tables: Vec<(usize, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut top_jobs: Vec<(usize, u64, u32, Arc<Range>, u64)> = Vec::new();
+    let mut out_total = 0u64;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3861,49 +3866,69 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = brief_buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
-            continue;
-        };
+        let off = out_total;
+        out_total += (u64::from(job.count) * 64).max(64).next_multiple_of(256);
+        top_jobs.push((k, source, bias, array, off));
+    }
+    if !top_jobs.is_empty()
+        && let Some(out) = brief_buffer(out_total, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+    {
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
-        l.hold(Box::new(array.clone()));
-        #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
-        let array_gpu = ready.copies.gpu + array.at;
-        // SAFETY: an open list, live buffers.
-        unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
-                5,
-                ready.counts.GetGPUVirtualAddress() + u64::from(vivivi_shader::emit::sites::RT_COUNTS) * 4,
-            );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+        let table_bytes = (table.len() as u64 * 8).max(16);
+        let offsets_bytes = (offsets.len() as u64 * 4).max(16);
+        if let (Some((table_gpu, table_data)), Some((offsets_gpu, offsets_data))) =
+            (l.scratch(table_bytes), l.scratch(offsets_bytes))
+        {
+            // SAFETY: upload scratch memory the list holds; table and offsets fit.
+            unsafe {
+                std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), table_data, table.len() * 8);
+                std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), offsets_data, offsets.len() * 4);
+            }
+            ready.copies.instances.bind(l);
+            // SAFETY: live buffers.
+            let out_base = unsafe { out.GetGPUVirtualAddress() };
+            let counts_gpu =
+                unsafe { ready.counts.GetGPUVirtualAddress() } + u64::from(vivivi_shader::emit::sites::RT_COUNTS) * 4;
+            // One pre-loop UAV barrier: the arrays may be written again in place after any
+            // dispatch earlier on this list that read them. Distinct TLASes write disjoint
+            // `out` slices and disjoint `array` ranges, so their dispatches can overlap.
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            let mut seen_arrays: Vec<u64> = Vec::with_capacity(top_jobs.len());
+            for (k, source, bias, array, off) in top_jobs {
+                let job = &jobs[k];
+                l.hold(Box::new(array.clone()));
+                #[cfg(feature = "diagnostics")]
+                count_instances(&job.described, table, offsets);
+                let array_gpu = ready.copies.gpu + array.at;
+                if seen_arrays.contains(&array.at) {
+                    // SAFETY: an open list (rare same-TLAS rebuild twice in one call).
+                    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+                } else {
+                    seen_arrays.push(array.at);
+                }
+                let out_gpu = out_base + off;
+                // SAFETY: an open list, live buffers.
+                unsafe {
+                    let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
+                    l.list.SetComputeRootShaderResourceView(2, table_gpu);
+                    l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
+                    l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
+                    l.list.SetComputeRootUnorderedAccessView(5, counts_gpu);
+                    l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+                    l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+                }
+                POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+                tables.push((k, out_gpu, holds.clone(), ranges.clone()));
+            }
+            l.keep(&ready.counts);
+            passes = true;
+            written.push(out);
         }
-        l.keep(&ready.counts);
-        POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
-        passes = true;
-        tables.push((k, out.clone(), holds, ranges));
-        written.push(out);
     }
     if !written.is_empty() {
         let mut barriers = vec![uav_barrier()];
@@ -3926,11 +3951,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
-    // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
-    // (one taken by a structure skipped below stays unused).
+    // A qword of the call's post-build buffer for each structure that actually needs
+    // compacted-size post-build info: full builds with ALLOW_COMPACTION, jobs with explicit
+    // `posts`, or updates of a source that is still `compactable` (already-compacted BLAS
+    // refits with no `posts` never need a post-build writeback).
     let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
+        let guard = map();
+        let m_ref = guard.as_ref();
+        let need_post = jobs
+            .iter()
+            .filter(|j| {
+                j.flags & ALLOW_COMPACTION != 0
+                    && ((j.flags & 0x20 == 0)
+                        || !j.posts.is_empty()
+                        || m_ref
+                            .and_then(|m| m.get(&j.source.unwrap_or(j.dest)))
+                            .is_none_or(|s| s.compactable))
+            })
+            .count() as u64;
+        drop(guard);
+        (need_post > 0).then(|| post_build(need_post)).flatten()
     };
     let mut slots = 0u32;
     // Newly built cacheable rehydrate BLASes to publish into `rehydrate_cache` once `l` is submitted.
@@ -3963,7 +4003,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     .and_then(|m| m.get(&job.dest))
                     .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.shared));
                 let s_map = m_ref.and_then(|m| m.get(&src_addr)).map(|s| {
-                    (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.span.clone())
+                    (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.span.clone(), s.compactable)
                 });
                 (d_map, s_map)
             };
@@ -3973,12 +4013,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| t.1);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
+            let want_post = compactable
+                && (!updating || !job.posts.is_empty() || src_mapped.as_ref().is_none_or(|s| s.7));
             let want_cache = rehydrate
                 && job.cache_key.is_some()
                 && !job.top
@@ -4131,8 +4172,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ));
                 shared = true;
             }
-            // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            // Its compacted size's qword (skipped for already-compacted refits with no `posts`).
+            let slot = post.as_ref().filter(|_| want_post).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -4264,13 +4305,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // have been read by a dispatch before it. When `!written.is_empty()`, line 3909 already
+    // issued a global UAV barrier with zero commands recorded since, so only transition `post`.
+    let mut before = Vec::with_capacity(2);
+    if written.is_empty() {
+        before.push(uav_barrier());
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.used_pipeline(&BUILDS_NAME);
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -4377,6 +4424,7 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -4416,11 +4464,16 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    // Only emit a trailing UAV barrier if `give_sizes` actually recorded copy commands;
+    // otherwise `record_jobs` already emitted `uav_barrier()` immediately after the builds.
+    if copied {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

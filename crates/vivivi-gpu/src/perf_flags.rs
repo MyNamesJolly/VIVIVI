@@ -108,3 +108,29 @@ pub(crate) fn watch_index() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "VIVIVI_PERF_WATCH_INDEX", "heap pass: watched ranges found through their index")
 }
+
+/// `VIVIVI_INLINE_SMALL_COPIES=0`: route all non-readback buffer uploads through the copy queue
+/// even when small (default ON: inline <=4 MiB `pieces` + `owned_sends` batches onto GRAPHICS
+/// to avoid WDDM2 cross-queue fence-wait bubbles).
+#[inline]
+pub(crate) fn inline_small_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VIVIVI_INLINE_SMALL_COPIES",
+        "inline small copy-queue batches onto the graphics queue",
+    )
+}
+
+/// `VIVIVI_MERGE_PRE_LISTS=0`: execute each pre-submission upload list (`object_send`,
+/// `small_and_heap_send`, `mips_send`, `texture_drain`) in its own `ExecuteCommandLists`
+/// call instead of coalescing them with the submission's `send_groups` call.
+#[inline]
+pub(crate) fn merge_pre_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VIVIVI_MERGE_PRE_LISTS",
+        "coalesce pre-submission upload lists into submission ExecuteCommandLists",
+    )
+}
