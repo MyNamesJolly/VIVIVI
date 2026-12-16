@@ -801,7 +801,8 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let cs = code(0);
+            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&cs)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -867,10 +868,11 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
+            let (ms, ps) = (code(0), code(1));
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_bytes(&ms), code_bytes(&ps)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -955,19 +957,22 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::blobs::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
+        let name = |gs: Option<&Vec<u8>>| {
+            let (vs, ps) = (code(0), code(1));
+            match gs {
+                Some(gs) => super::blobs::name(
+                    "graphics rectangles",
+                    &root_blob,
+                    &[code_bytes(&vs), code_bytes(&ps), &gs[..]],
+                    &state,
+                ),
+                None => super::blobs::name(
+                    "graphics",
+                    &root_blob,
+                    &[code_bytes(&vs), code_bytes(&ps)],
+                    &state,
+                ),
+            }
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1274,13 +1279,13 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+/// The bytes of shader code (none for an absent stage), borrowed without copying.
+fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> &[u8] {
     if code.pShaderBytecode.is_null() {
-        return Vec::new();
+        return &[];
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
 
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
@@ -1472,6 +1477,16 @@ mod filtering_tests {
     }
 }
 
+struct RootSigCache {
+    device: usize,
+    by_bytes: std::collections::HashMap<Vec<u8>, ID3D12RootSignature>,
+}
+
+// SAFETY: D3D12 COM objects are free-threaded.
+unsafe impl Send for RootSigCache {}
+
+static ROOT_SIG_CACHE: std::sync::Mutex<Option<RootSigCache>> = std::sync::Mutex::new(None);
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1479,6 +1494,7 @@ fn root_signature(
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use windows::core::Interface;
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1501,7 +1517,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let bytes = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1515,10 +1531,31 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+    };
+    let dev_key = device.as_raw() as usize;
+    {
+        let cache = ROOT_SIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cache.as_ref()
+            && c.device == dev_key
+            && let Some(existing) = c.by_bytes.get(&bytes)
+        {
+            return Ok((existing.clone(), bytes));
+        }
     }
+    // SAFETY: `bytes` is a freshly serialized versioned root signature for `device`.
+    let created: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bytes)? };
+    let mut cache = ROOT_SIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let c = cache.get_or_insert_with(|| RootSigCache {
+        device: dev_key,
+        by_bytes: std::collections::HashMap::new(),
+    });
+    if c.device != dev_key {
+        c.device = dev_key;
+        c.by_bytes.clear();
+    }
+    let interned = c.by_bytes.entry(bytes.clone()).or_insert_with(|| created.clone()).clone();
+    Ok((interned, bytes))
 }
 
 #[cfg(test)]

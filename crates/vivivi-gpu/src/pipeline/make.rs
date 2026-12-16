@@ -1457,8 +1457,15 @@ fn listed() {
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
+            // Only pre-build quad mask variants for pipelines that actually used a quad
+            // mask in earlier runs (`quad-pipelines.txt`) or were drawn before. Speculatively
+            // generating variants for all ~13k pipelines sharing those 8 target sets wastes
+            // ~150s of background CPU compiling never-drawn pixel shaders during live play;
+            // any newly seen quad-masked draw falls back cleanly to its base pipeline while
+            // compiling asynchronously and records itself in `quad-pipelines.txt`.
+            let variant = p.graphics.is_some()
+                && (with_variant.contains(&p.key) || drawn_before(&p.key));
             if fill_on() && p.graphics.is_some() {
                 order.push((at, p.clone()));
             }
@@ -1478,11 +1485,12 @@ fn listed() {
                 if index.is_some_and(|keys| left_to_first_draw(&v, keys)) {
                     left_variants += 1;
                     v.shaders.iter().for_each(|s| later(s, false));
-                    v.shaders.iter().filter(|s| s.stage == "pixel").for_each(|s| later(s, true));
+                    if with_variant.contains(&p.key) {
+                        v.shaders.iter().filter(|s| s.stage == "pixel").for_each(|s| later(s, true));
+                    }
                 } else if quad_later() && !with_variant.contains(&p.key) && !drawn_before(&v.key) {
-                    // Never drawn: made after the hold ([`start_later`]).
-                    v.deferred.store(true, Ordering::Relaxed);
-                    deferred.push(v.clone());
+                    // Never drawn with a quad mask: leave to first quad-masked draw (falls back
+                    // to base pipeline without stalling) instead of burning CPU in the background.
                 } else {
                     queue(&v);
                     if translated_first(&v.shaders) {

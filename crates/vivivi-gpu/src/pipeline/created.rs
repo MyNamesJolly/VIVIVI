@@ -1020,9 +1020,10 @@ mod tests {
                 .unwrap_or_default();
             ms[1] += at.elapsed().as_secs_f64() * 1000.0;
             let at = Instant::now();
-            let s = natives.iter().any(super::super::stores)
-                | natives.iter().any(super::super::stores_by_address)
-                | natives.iter().any(super::super::stores_images);
+            let s = natives.iter().any(|p| {
+                let (b, a, im) = super::super::program_stores(p);
+                b || a || im
+            });
             ms[2] += at.elapsed().as_secs_f64() * 1000.0;
             found += usize::from(rules[0] != 0 || d || l || s) + natives.len() * 0;
         }

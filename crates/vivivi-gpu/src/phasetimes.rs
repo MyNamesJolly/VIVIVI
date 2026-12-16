@@ -47,8 +47,9 @@ pub enum Order {
     /// The title's.
     Title,
     /// These phases' tasks first, in this order (256: none), the rest as
-    /// the title put them.
-    First([u32; 3]),
+    /// the title put them. Up to 4 phases (leaving >=4 of 8 workers in title
+    /// order so the earliest unfinished task always makes chunk-budget progress).
+    First([u32; 4]),
 }
 
 /// What `VIVIVI_PHASE_ORDER` says.
@@ -58,7 +59,7 @@ pub fn order() -> Order {
         let asked = std::env::var("VIVIVI_PHASE_ORDER").unwrap_or_default();
         let order = parse_order(&asked);
         if order == Order::Title && !asked.trim().is_empty() {
-            tracing::warn!("VIVIVI_PHASE_ORDER: not one to three phase numbers by commas, the title's order stays");
+            tracing::warn!("VIVIVI_PHASE_ORDER: not one to four phase numbers by commas, the title's order stays");
         }
         if order != Order::Title {
             tracing::info!(
@@ -71,13 +72,13 @@ pub fn order() -> Order {
     })
 }
 
-/// `VIVIVI_PHASE_ORDER`'s value read: one to three different phase numbers.
+/// `VIVIVI_PHASE_ORDER`'s value read: one to four different phase numbers.
 fn parse_order(asked: &str) -> Order {
-    let mut first = [256u32; 3];
+    let mut first = [256u32; 4];
     let mut n = 0;
     for part in asked.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         match part.parse::<u32>() {
-            Ok(id) if id < 256 && n < 3 && !first.contains(&id) => {
+            Ok(id) if id < 256 && n < 4 && !first.contains(&id) => {
                 first[n] = id;
                 n += 1;
             }
@@ -206,15 +207,19 @@ pub fn begin(id: u32) -> (u64, u64, u64) {
     crate::slowthreads::role(if id == BEGIN_OF_DRAWS { "render (begin of the draws)" } else { "render phase" });
     let frame = if id == BEGIN_OF_DRAWS { FRAME.fetch_add(1, Relaxed) + 1 } else { FRAME.load(Relaxed) };
     RECORDING.set(id);
-    let _ = cycles_a_ns();
-    (frame, now(), if reported() { cycles() } else { 0 })
+    if reported() {
+        let _ = cycles_a_ns();
+        (frame, now(), cycles())
+    } else {
+        (frame, 0, 0)
+    }
 }
 
 /// The phase [`begin`] began has ended.
 pub fn end(id: u32, (frame, began, cycles_before): (u64, u64, u64)) {
-    let ended = now();
     RECORDING.set(256);
     if reported() {
+        let ended = now();
         let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
         if runs.len() < 1 << 20 {
             runs.push(Run { frame, id, thread: thread(), began, ended, cycles: cycles().saturating_sub(cycles_before) });
@@ -245,16 +250,44 @@ pub fn set_ring(ring: Ring) {
     let _ = RING.set(ring);
 }
 
-/// The tasks that wait in the order asked: the positions of `ids` (the
-/// phases' numbers, first to be taken first) in their new order, or `None`
-/// if they stay. Of a phase with several tasks waiting only the first goes
-/// ahead.
-fn ordered(ids: &[u32], order: Order) -> Option<Vec<usize>> {
-    let Order::First(first) = order else { return None };
-    let ahead: Vec<usize> = first.iter().filter_map(|id| ids.iter().position(|i| i == id)).collect();
-    let places: Vec<usize> =
-        ahead.iter().copied().chain((0..ids.len()).filter(|k| !ahead.contains(k))).collect();
-    places.iter().enumerate().any(|(k, &p)| k != p).then_some(places)
+/// Computes the new slot permutation in place into `places` (stack-allocated, zero
+/// heap allocations). Returns `true` if any entry actually moved.
+fn ordered_into(ids: &[u32], order: Order, places: &mut [usize]) -> bool {
+    let Order::First(first) = order else { return false };
+    let n = ids.len();
+    let mut ahead = [usize::MAX; 4];
+    let mut ahead_len = 0usize;
+    for &id in &first {
+        if id >= 256 {
+            continue;
+        }
+        if let Some(pos) = ids.iter().position(|&i| i == id) {
+            ahead[ahead_len] = pos;
+            ahead_len += 1;
+        }
+    }
+    if ahead_len == 0 {
+        return false;
+    }
+    let mut changed = false;
+    let mut out = 0usize;
+    for &p in &ahead[..ahead_len] {
+        if out != p {
+            changed = true;
+        }
+        places[out] = p;
+        out += 1;
+    }
+    for k in 0..n {
+        if !ahead[..ahead_len].contains(&k) {
+            if out != k {
+                changed = true;
+            }
+            places[out] = k;
+            out += 1;
+        }
+    }
+    changed
 }
 
 /// On the render thread, as it is about to put a task on the ring: the
@@ -274,16 +307,33 @@ pub fn order_waiting() {
         let waiting = (r.waiting as *const u32).read_volatile();
         LOOKS[0].fetch_add(1, Relaxed);
         if (2..=SLOTS).contains(&waiting) && taken < SLOTS {
-            let slot = |k: u32| (r.entries + ((taken + 1 + k) % SLOTS) as usize * 8) as *mut usize;
-            let tasks: Vec<usize> = (0..waiting).map(|k| slot(k).read_volatile()).collect();
-            if tasks.iter().all(|t| *t != 0) {
-                let ids: Vec<u32> = tasks.iter().map(|t| ((t + r.task_id) as *const u32).read_unaligned()).collect();
-                if let Some(places) = ordered(&ids, order) {
-                    for (k, &p) in places.iter().enumerate() {
-                        slot(k as u32).write_volatile(tasks[p]);
+            let n = waiting as usize;
+            let slot = |k: usize| (r.entries + ((taken as usize + 1 + k) % SLOTS as usize) * 8) as *mut usize;
+            let mut tasks = [0usize; SLOTS as usize];
+            let mut ids = [0u32; SLOTS as usize];
+            let mut all_valid = true;
+            for k in 0..n {
+                let t = slot(k).read_volatile();
+                if t == 0 {
+                    all_valid = false;
+                    break;
+                }
+                tasks[k] = t;
+                ids[k] = ((t + r.task_id) as *const u32).read_unaligned();
+            }
+            if all_valid {
+                let mut places = [0usize; SLOTS as usize];
+                if ordered_into(&ids[..n], order, &mut places[..n]) {
+                    let mut moved = 0u64;
+                    for k in 0..n {
+                        let p = places[k];
+                        slot(k).write_volatile(tasks[p]);
+                        if p > k {
+                            moved += 1;
+                        }
                     }
                     LOOKS[1].fetch_add(1, Relaxed);
-                    LOOKS[2].fetch_add(places.iter().enumerate().filter(|(k, p)| *p > k).count() as u64, Relaxed);
+                    LOOKS[2].fetch_add(moved, Relaxed);
                 }
             }
         }
@@ -448,11 +498,16 @@ pub(crate) fn line(_frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Order, ordered, parse_order};
+    use super::{Order, ordered_into, parse_order};
+
+    fn ordered(ids: &[u32], order: Order) -> Option<Vec<usize>> {
+        let mut places = vec![0usize; ids.len()];
+        ordered_into(ids, order, &mut places).then_some(places)
+    }
 
     #[test]
     fn the_named_phases_go_first_in_the_order_named_and_the_rest_keep_theirs() {
-        let order = Order::First([1, 11, 256]);
+        let order = Order::First([1, 11, 256, 256]);
         // Phases 23, 24, 11, 25, 1 wait: lighting, then water, then the rest as they were.
         assert_eq!(ordered(&[23, 24, 11, 25, 1], order), Some(vec![4, 2, 0, 1, 3]));
         assert_eq!(ordered(&[23, 24, 1, 25], order), Some(vec![2, 0, 1, 3]));
@@ -460,14 +515,15 @@ mod tests {
         assert_eq!(ordered(&[23, 24], order), None);
         assert_eq!(ordered(&[23, 1], Order::Title), None);
         // Of several tasks of one phase only the first goes ahead.
-        assert_eq!(ordered(&[21, 1, 21, 1], Order::First([1, 256, 256])), Some(vec![1, 0, 2, 3]));
+        assert_eq!(ordered(&[21, 1, 21, 1], Order::First([1, 256, 256, 256])), Some(vec![1, 0, 2, 3]));
     }
 
     #[test]
-    fn the_order_is_one_to_three_different_phase_numbers() {
-        assert_eq!(parse_order("1"), Order::First([1, 256, 256]));
-        assert_eq!(parse_order(" 1, 11 ,78"), Order::First([1, 11, 78]));
-        for bad in ["", "longest", "1,1", "1,11,78,25", "300", "1,x"] {
+    fn the_order_is_one_to_four_different_phase_numbers() {
+        assert_eq!(parse_order("1"), Order::First([1, 256, 256, 256]));
+        assert_eq!(parse_order(" 1, 11 ,78"), Order::First([1, 11, 78, 256]));
+        assert_eq!(parse_order("1,78,25,11"), Order::First([1, 78, 25, 11]));
+        for bad in ["", "longest", "1,1", "1,11,78,25,69", "300", "1,x"] {
             assert_eq!(parse_order(bad), Order::Title, "{bad}");
         }
     }
