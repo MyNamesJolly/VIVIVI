@@ -509,17 +509,26 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
-    let (taken, sparse) = {
-        let mut p = ranges();
-        let p = p.as_mut()?;
-        (p.take(len, triangles, array), p.sparse.clone())
+    let try_take = || {
+        let (taken, sparse) = {
+            let mut p = ranges();
+            let p = p.as_mut()?;
+            (p.take(len, triangles, array), p.sparse.clone())
+        };
+        // (a range refused here drops, outside the pool's lock, and gives its bytes back)
+        taken.and_then(|mut r| {
+            if let Some(s) = &sparse {
+                r.span = Some(s.span(r.at, r.len)?);
+            }
+            Some(Arc::new(r))
+        })
     };
-    // (a range refused here drops, outside the pool's lock, and gives its bytes back)
-    let r = taken.and_then(|mut r| {
-        if let Some(s) = &sparse {
-            r.span = Some(s.span(r.at, r.len)?);
+    let r = try_take().or_else(|| {
+        if rehydrate_cache::evict_positions(len) > 0 {
+            try_take()
+        } else {
+            None
         }
-        Some(Arc::new(r))
     });
     if r.is_none() {
         POS[if array { X_ARRAYS_REFUSED } else { X_REFUSED }].fetch_add(1, Ordering::Relaxed);
@@ -905,6 +914,8 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Shared immutable BLAS owned by (or served from) [`rehydrate_cache`]: never overwritten in place.
+    shared: bool,
 }
 
 impl Structure {
@@ -1373,8 +1384,10 @@ struct Lease {
     gpu: u64,
 }
 
-// SAFETY: D3D12 objects are free-threaded.
+// SAFETY: D3D12 objects are free-threaded; all fields are immutable after creation and
+// `Drop` synchronizes via `SLABS` and `host::retire`.
 unsafe impl Send for Lease {}
+unsafe impl Sync for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
@@ -2216,9 +2229,470 @@ rt_rehydrate_triangles,rt_rehydrates_over,rt_rehydrates_seen,rt_rehydrates_seen_
             of(2),
             of(3),
         );
+        super::rehydrate_cache::report(frames);
     }
 }
 pub(crate) use marks::{HEAD as FRAME_HEAD, frame_columns, report as marks_report};
+
+/// VRAM-budgeted LRU cache of static host BLASes built by `rehydrated()`.
+///
+/// Keyed by full `blake3` over the exact inputs `BuildRaytracingAccelerationStructure`
+/// reads: build flags, normalized geometry descriptions, verbatim 3x4 transforms, and
+/// all unwritten CPU-readable vertex/index buffer bytes (including format-16 headers and
+/// format-53 packed index buffers). Entries enter the cache via `HostList::defer_host` at
+/// submission time with `ready_sub = host::started()` and only serve hits once
+/// `host::finished() >= ready_sub`, eliminating cross-queue or abandoned-list hazards.
+/// All evicted `Arc<Lease>` / `Arc<Range>` values are dropped strictly outside the cache mutex.
+mod rehydrate_cache {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    use super::{ALLOW_COMPACTION, Job, Lease, Range, describe, header, pool_bytes};
+
+    const MAX_CACHE_MB: u64 = 1024;
+    /// Individual BLASes above 2 MiB are usually unique terrain/world chunks that would
+    /// evict dozens of reusable city props, vehicles, and trees; bypass cache for them.
+    pub(super) const MAX_CACHED_BLAS_BYTES: u64 = 2 << 20;
+    const MAX_HASHED_RANGE_BYTES: u64 = 8 << 20;
+
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+    static INELIGIBLE: AtomicU64 = AtomicU64::new(0);
+    static UNREAD: AtomicU64 = AtomicU64::new(0);
+    static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct CachedBlas {
+        pub(super) resource: ID3D12Resource,
+        pub(super) gpu: u64,
+        pub(super) size: u64,
+        pub(super) lease: std::sync::Arc<Lease>,
+        pub(super) range: Option<std::sync::Arc<Range>>,
+        pub(super) blas_bytes: u64,
+        pub(super) pos_bytes: u64,
+        pub(super) ready_sub: u64,
+        pub(super) last_used: u64,
+    }
+
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for CachedBlas {}
+
+    pub(super) struct Hit {
+        pub(super) resource: ID3D12Resource,
+        pub(super) gpu: u64,
+        pub(super) size: u64,
+        pub(super) lease: std::sync::Arc<Lease>,
+        pub(super) range: Option<std::sync::Arc<Range>>,
+    }
+
+    struct State {
+        entries: HashMap<[u8; 32], CachedBlas>,
+        lru: BTreeMap<u64, [u8; 32]>,
+        blas_bytes: u64,
+        pos_bytes: u64,
+        tick: u64,
+    }
+
+    impl State {
+        fn new() -> Self {
+            Self {
+                entries: HashMap::new(),
+                lru: BTreeMap::new(),
+                blas_bytes: 0,
+                pos_bytes: 0,
+                tick: 0,
+            }
+        }
+
+        fn remove_key(&mut self, key: &[u8; 32]) -> Option<CachedBlas> {
+            let old = self.entries.remove(key)?;
+            self.lru.remove(&old.last_used);
+            self.blas_bytes = self.blas_bytes.saturating_sub(old.blas_bytes);
+            self.pos_bytes = self.pos_bytes.saturating_sub(old.pos_bytes);
+            Some(old)
+        }
+
+        fn evict_to(&mut self, max_blas: u64, max_pos: u64, out: &mut Vec<CachedBlas>) {
+            while self.blas_bytes > max_blas || self.pos_bytes > max_pos {
+                let Some((_, key)) = self.lru.pop_first() else {
+                    break;
+                };
+                if let Some(old) = self.entries.remove(&key) {
+                    self.blas_bytes = self.blas_bytes.saturating_sub(old.blas_bytes);
+                    self.pos_bytes = self.pos_bytes.saturating_sub(old.pos_bytes);
+                    EVICTIONS.fetch_add(1, Relaxed);
+                    out.push(old);
+                }
+            }
+        }
+    }
+
+    static CACHE: Mutex<Option<State>> = Mutex::new(None);
+
+    pub(super) fn budget_bytes() -> u64 {
+        static BYTES: OnceLock<u64> = OnceLock::new();
+        *BYTES.get_or_init(|| {
+            let mb = std::env::var("VIVIVI_RT_CACHE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|m| m.min(MAX_CACHE_MB))
+                .unwrap_or_else(|| match crate::cardmem::figures() {
+                    Some(f) if f.budget >= 12 << 30 => 384,
+                    Some(f) if f.budget >= 9 << 30 => 256,
+                    Some(_) => 128,
+                    None => 256,
+                });
+            if mb > 0 {
+                tracing::info!(mb, "host ray tracing: rehydrate BLAS cache enabled");
+            } else {
+                tracing::info!("host ray tracing: rehydrate BLAS cache disabled (VIVIVI_RT_CACHE_MB=0)");
+            }
+            mb << 20
+        })
+    }
+
+    fn effective_caps() -> (u64, u64) {
+        let base = budget_bytes();
+        if base == 0 {
+            return (0, 0);
+        }
+        let max_pos_base = (pool_bytes() / 4).min(base);
+        match crate::cardmem::figures() {
+            Some(f) if f.used > f.target() => (0, 0),
+            Some(f) if f.used.saturating_add(256 << 20) > f.target() => (base / 2, max_pos_base / 2),
+            _ => (base, max_pos_base),
+        }
+    }
+
+    fn hash_title_range(hasher: &mut blake3::Hasher, addr: u64, len: u64) -> bool {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let chunk = (len as usize).min(64 << 10);
+            if buf.len() < chunk {
+                buf.resize(chunk, 0);
+            }
+            let mut off = 0u64;
+            while off < len {
+                let n = ((len - off) as usize).min(buf.len());
+                if !crate::host::read_title((addr + off) as *const u8, &mut buf[..n]) {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
+                off += n as u64;
+            }
+            true
+        })
+    }
+
+    /// Computes an exact input-content key for a static bottom-level rehydrate job by
+    /// hashing its flags, geometry descriptions, transforms, and all unwritten VB/IB bytes.
+    /// Returns `None` if caching is disabled, the job is ineligible, or any input range
+    /// touches GPU-written/taken memory or exceeds the hash size cap.
+    pub(super) fn key_for(job: &Job, inputs: u64) -> Option<[u8; 32]> {
+        if budget_bytes() == 0 {
+            return None;
+        }
+        if job.top
+            || job.count == 0
+            || job.geometries.is_empty()
+            || (job.flags & 0x1 != 0)
+            || (job.flags & ALLOW_COMPACTION != 0)
+        {
+            INELIGIBLE.fetch_add(1, Relaxed);
+            return None;
+        }
+        let h = header(inputs).ok()?;
+        if h.top || h.count as usize != job.geometries.len() {
+            INELIGIBLE.fetch_add(1, Relaxed);
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"vivivi-rt-rehydrate-v2");
+        hasher.update(&(job.flags & !0x20).to_le_bytes());
+        hasher.update(&job.count.to_le_bytes());
+        for (i, g) in job.geometries.iter().enumerate() {
+            // SAFETY: triangle descriptions (`describe` makes only those).
+            let t = unsafe { &g.Anonymous.Triangles };
+            hasher.update(&(g.Flags.0 as u32).to_le_bytes());
+            hasher.update(&(t.IndexFormat.0 as u32).to_le_bytes());
+            hasher.update(&(t.VertexFormat.0 as u32).to_le_bytes());
+            hasher.update(&t.IndexCount.to_le_bytes());
+            hasher.update(&t.VertexCount.to_le_bytes());
+            hasher.update(&t.VertexBuffer.StrideInBytes.to_le_bytes());
+
+            let d = describe(h.descs + i as u64 * 56, 0).ok()?;
+            hasher.update(&[u8::from(d.swap)]);
+            if d.vertices > 0 {
+                let len = u64::from(d.vertices - 1) * d.stride + super::vertex_bytes(d.vertex_format);
+                let (addr, total) = if d.vertex_format == 16 {
+                    (d.vb.checked_sub(super::HEADER)?, super::HEADER + len)
+                } else {
+                    (d.vb, len)
+                };
+                if total > MAX_HASHED_RANGE_BYTES {
+                    INELIGIBLE.fetch_add(1, Relaxed);
+                    return None;
+                }
+                let Some(readable) = crate::pieces::readable_unwritten(addr, total, crate::pieces::Reader::Header) else {
+                    UNREAD.fetch_add(1, Relaxed);
+                    return None;
+                };
+                if crate::regions::touches_taken(readable as usize, total as usize)
+                    || !hash_title_range(&mut hasher, readable, total)
+                {
+                    UNREAD.fetch_add(1, Relaxed);
+                    return None;
+                }
+            }
+            match d.index_format {
+                0 => {}
+                57 | 42 => {
+                    let elem = if d.index_format == 57 { 2 } else { 4 };
+                    let total = u64::from(d.indices) * elem;
+                    if total > MAX_HASHED_RANGE_BYTES {
+                        INELIGIBLE.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                    let Some(readable) = crate::pieces::readable_unwritten(d.ib, total, crate::pieces::Reader::Header) else {
+                        UNREAD.fetch_add(1, Relaxed);
+                        return None;
+                    };
+                    if crate::regions::touches_taken(readable as usize, total as usize)
+                        || !hash_title_range(&mut hasher, readable, total)
+                    {
+                        UNREAD.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                }
+                53 => {
+                    let total = crate::bvh::packed_indices(d.ib);
+                    if total == 0 || total > MAX_HASHED_RANGE_BYTES {
+                        UNREAD.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                    let Some(readable) = crate::pieces::readable_unwritten(d.ib, total, crate::pieces::Reader::PackedIndices) else {
+                        UNREAD.fetch_add(1, Relaxed);
+                        return None;
+                    };
+                    if crate::regions::touches_taken(readable as usize, total as usize)
+                        || !hash_title_range(&mut hasher, readable, total)
+                    {
+                        UNREAD.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                }
+                _ => {
+                    INELIGIBLE.fetch_add(1, Relaxed);
+                    return None;
+                }
+            }
+        }
+        hasher.update(&(job.transforms.len() as u32).to_le_bytes());
+        for &(g, _, bytes) in &job.transforms {
+            hasher.update(&(g as u32).to_le_bytes());
+            // SAFETY: plain data of 48 bytes.
+            let raw = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), 48) };
+            hasher.update(raw);
+        }
+        Some(*hasher.finalize().as_bytes())
+    }
+
+    pub(super) fn lookup(key: &[u8; 32]) -> Option<Hit> {
+        let finished = crate::host::finished();
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        let Some(entry) = state.entries.get_mut(key) else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        if finished < entry.ready_sub {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        }
+        let old_tick = entry.last_used;
+        state.tick += 1;
+        let new_tick = state.tick;
+        entry.last_used = new_tick;
+        let hit = Hit {
+            resource: entry.resource.clone(),
+            gpu: entry.gpu,
+            size: entry.size,
+            lease: entry.lease.clone(),
+            range: entry.range.clone(),
+        };
+        state.lru.remove(&old_tick);
+        state.lru.insert(new_tick, *key);
+        HITS.fetch_add(1, Relaxed);
+        Some(hit)
+    }
+
+    pub(super) fn insert_batch(entries: Vec<([u8; 32], CachedBlas)>, ready_sub: u64) {
+        let (max_blas, max_pos) = effective_caps();
+        if max_blas == 0 {
+            drop(entries);
+            return;
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let state = guard.get_or_insert_with(State::new);
+            for (key, mut entry) in entries {
+                if entry.blas_bytes > max_blas || entry.pos_bytes > max_pos {
+                    evicted.push(entry);
+                    continue;
+                }
+                if let Some(old) = state.remove_key(&key) {
+                    evicted.push(old);
+                }
+                state.tick += 1;
+                entry.ready_sub = ready_sub;
+                entry.last_used = state.tick;
+                state.blas_bytes += entry.blas_bytes;
+                state.pos_bytes += entry.pos_bytes;
+                state.lru.insert(entry.last_used, key);
+                state.entries.insert(key, entry);
+            }
+            state.evict_to(max_blas, max_pos, &mut evicted);
+        }
+        drop(evicted);
+    }
+
+    pub(super) fn trim() {
+        if budget_bytes() == 0 {
+            return;
+        }
+        let (max_blas, max_pos) = effective_caps();
+        let mut evicted = Vec::new();
+        {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.evict_to(max_blas, max_pos, &mut evicted);
+            }
+        }
+        drop(evicted);
+        static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = LAST_LOG.load(Relaxed);
+        if now >= last + 30_000 && LAST_LOG.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+            report(0.0);
+        }
+    }
+
+    /// Evicts oldest cached BLASes holding positions-pool ranges until at least `need`
+    /// bytes of positions-pool space are released. Returns bytes freed.
+    pub(super) fn evict_positions(need: u64) -> u64 {
+        let target_free = need.max(4 << 20);
+        let mut freed = 0u64;
+        let mut evicted = Vec::new();
+        {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                let mut remove_keys = Vec::new();
+                for (&_tick, &key) in &state.lru {
+                    if let Some(e) = state.entries.get(&key)
+                        && e.pos_bytes > 0
+                    {
+                        remove_keys.push(key);
+                        freed += e.pos_bytes;
+                        if freed >= target_free {
+                            break;
+                        }
+                    }
+                }
+                for key in remove_keys {
+                    if let Some(old) = state.remove_key(&key) {
+                        EVICTIONS.fetch_add(1, Relaxed);
+                        evicted.push(old);
+                    }
+                }
+            }
+        }
+        drop(evicted);
+        freed
+    }
+
+    pub(super) fn report(frames: f64) {
+        let hits = HITS.swap(0, Relaxed);
+        let misses = MISSES.swap(0, Relaxed);
+        let ineligible = INELIGIBLE.swap(0, Relaxed);
+        let unread = UNREAD.swap(0, Relaxed);
+        let evictions = EVICTIONS.swap(0, Relaxed);
+        if hits == 0 && misses == 0 {
+            return;
+        }
+        let (count, blas_b, pos_b) = {
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map_or((0, 0, 0), |s| (s.entries.len(), s.blas_bytes, s.pos_bytes))
+        };
+        let total = hits + misses;
+        let rate = 100.0 * hits as f64 / total.max(1) as f64;
+        let per_fr = if frames > 0.0 {
+            format!(", {:.2}/fr saved", hits as f64 / frames)
+        } else {
+            String::new()
+        };
+        tracing::info!(
+            "  ray-tracing rehydrate cache: {hits} hits, {misses} misses ({rate:.1}% hit rate{per_fr}), \
+             {count} cached ({:.1} MB BLAS + {:.1} MB pos), {evictions} evicted, {ineligible} ineligible, {unread} unread",
+            blas_b as f64 / (1 << 20) as f64,
+            pos_b as f64 / (1 << 20) as f64,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) mod tests {
+        use super::{BTreeMap, HashMap};
+
+        #[test]
+        fn lru_eviction_order_and_ready_sub_gating() {
+            let mut lru: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+            let mut map: HashMap<[u8; 32], (u64, u64, u64)> = HashMap::new(); // (tick, bytes, ready_sub)
+            let k1 = [1u8; 32];
+            let k2 = [2u8; 32];
+            let k3 = [3u8; 32];
+            // Insert k1 (tick 1, 60B, sub 5), k2 (tick 2, 60B, sub 5)
+            map.insert(k1, (1, 60, 5));
+            lru.insert(1, k1);
+            map.insert(k2, (2, 60, 5));
+            lru.insert(2, k2);
+            // Ready-sub gating: finished=4 must not serve sub 5; finished=5 serves it.
+            assert!(4 < map[&k1].2);
+            assert!(5 >= map[&k1].2);
+            // Touch k1 -> tick 3, so k2 becomes LRU.
+            let old = map.get_mut(&k1).unwrap();
+            lru.remove(&old.0);
+            old.0 = 3;
+            lru.insert(3, k1);
+            // Insert k3 (tick 4, 60B, sub 6) with budget 120B -> must evict k2 (oldest tick 2).
+            map.insert(k3, (4, 60, 6));
+            lru.insert(4, k3);
+            let mut total: u64 = map.values().map(|v| v.1).sum();
+            let mut evicted = Vec::new();
+            while total > 120 {
+                let (_, key) = lru.pop_first().unwrap();
+                let (_, bytes, _) = map.remove(&key).unwrap();
+                total -= bytes;
+                evicted.push(key);
+            }
+            assert_eq!(evicted, vec![k2]);
+            assert!(map.contains_key(&k1));
+            assert!(map.contains_key(&k3));
+        }
+    }
+}
+
+/// Periodic VRAM-pressure trim for the rehydrate BLAS cache (called from `host::sweep`).
+pub(crate) fn trim_cache() {
+    rehydrate_cache::trim();
+}
 
 /// A rehydrate's keys for [`marks`]: whether its packed structure and its geometry's shape
 /// were rehydrated before in this session. `desc` the call's description (its source at
@@ -2341,6 +2815,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// Rehydrate BLAS cache key for a cacheable miss.
+    cache_key: Option<[u8; 32]>,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2491,10 +2967,45 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
     marks::add(marks::OVER, over as u64);
     for (i, d, dest) in dests {
+        let copies_before = COPIES.with(|c| c.borrow().len());
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            let cpu_hdr = if cpu.is_null() { 0 } else { read::<u64>(cpu as u64 + 8 * i).unwrap_or(0) };
+            if let Some(key) = rehydrate_cache::key_for(&job, d + 8) {
+                if let Some(hit) = rehydrate_cache::lookup(&key) {
+                    COPIES.with(|c| c.borrow_mut().truncate(copies_before));
+                    let mut m = map();
+                    let m = m.get_or_insert_with(BTreeMap::new);
+                    put(
+                        m,
+                        dest,
+                        Structure {
+                            resource: hit.resource,
+                            gpu: hit.gpu,
+                            size: hit.size,
+                            lease: Some(hit.lease),
+                            span: None,
+                            top: false,
+                            updatable: false,
+                            holds: None,
+                            range: hit.range,
+                            ranges: None,
+                            compactable: false,
+                            compacted: None,
+                            updated: None,
+                            shared: true,
+                        },
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    with(&MADE, |m| {
+                        m.insert(dest, Made { how: "rehydrated (cached)".to_owned(), geometries: Vec::new() });
+                    });
+                    continue;
+                }
+                job.cache_key = Some(key);
+            }
             size_job(ready, &mut job);
-            mark_rehydrate(&job, d, if cpu.is_null() { 0 } else { read::<u64>(cpu as u64 + 8 * i).unwrap_or(0) });
+            mark_rehydrate(&job, d, cpu_hdr);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             jobs.push(job);
@@ -2573,7 +3084,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        let (from_resource, from_lease, from_span) = (from.resource.clone(), from.lease.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2624,6 +3135,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         l.keep(&from_resource);
         l.keep(&resource);
+        if let Some(lease) = &from_lease {
+            l.hold(Box::new(lease.clone()));
+        }
         keep_span(l, &from_span);
         keep_span(l, &span);
         put(
@@ -2643,6 +3157,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                shared: false,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2693,6 +3208,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         span: None,
         scratch: None,
         posts: Vec::new(),
+        cache_key: None,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3388,6 +3904,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
+    // Newly built cacheable rehydrate BLASes to publish into `rehydrate_cache` once `l` is submitted.
+    let mut to_cache: Vec<([u8; 32], rehydrate_cache::CachedBlas)> = Vec::new();
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
@@ -3406,12 +3924,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
+            // buffer and address, its range of a slab, whether shared/cached): the map is not
+            // locked over the host's calls below.
             let mapped = map()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.shared));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
@@ -3424,15 +3942,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let info = job.info;
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
+            let want_cache = rehydrate
+                && job.cache_key.is_some()
+                && !job.top
+                && !updating
+                && !compactable
+                && info.ResultDataMaxSizeInBytes > 0
+                && info.ResultDataMaxSizeInBytes <= rehydrate_cache::MAX_CACHED_BLAS_BYTES;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
-            // structure, [`Lease`]): into the mapped one's range where that is one and large
-            // enough (the console's rehydrate is in place too, at the same address), else into
-            // a new range, and the mapped one's goes back when the new one replaces it.
+            // structure, [`Lease`]): into the mapped one's range where that is one, unshared,
+            // and large enough (and this job is not being cached), else into a new range, and
+            // the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| {
+                    !want_cache && !s.6 && s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3503,15 +4030,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // top level built before keeps the range it was built with, so a structure built
             // in place whose copy moved is read through its old copy until the next top-level
             // build: positions of before, bounded by that copy's own counts.
-            let range = if job.top {
-                job.array.clone()
+            let (range, cache_range_ok) = if job.top {
+                (job.array.clone(), false)
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
-                let own = m
-                    .get(&job.dest)
-                    .filter(|s| s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
+                let own = (!want_cache)
+                    .then(|| {
+                        m.get(&job.dest)
+                            .filter(|s| s.gpu == gpu && !s.shared)
+                            .and_then(|s| s.range.clone())
+                            .filter(|r| r.len >= len)
+                    })
+                    .flatten();
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
@@ -3523,8 +4053,31 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 if let Some(r) = &range {
                     writes.push((k, r.clone()));
                 }
-                range
+                let ok = triangles == 0 || range.is_some();
+                (range, ok)
             };
+            let mut shared = false;
+            if want_cache
+                && cache_range_ok
+                && let (Some(key), Some(lease_arc)) = (job.cache_key, lease.as_ref())
+            {
+                let pos_bytes = range.as_ref().map_or(0, |r| r.len);
+                to_cache.push((
+                    key,
+                    rehydrate_cache::CachedBlas {
+                        resource: resource.clone(),
+                        gpu,
+                        size,
+                        lease: lease_arc.clone(),
+                        range: range.clone(),
+                        blas_bytes: lease_arc.len,
+                        pos_bytes,
+                        ready_sub: 0,
+                        last_used: 0,
+                    },
+                ));
+                shared = true;
+            }
             // Its compacted size's qword.
             let slot = post.as_ref().filter(|_| compactable).map(|p| {
                 slots += 1;
@@ -3558,6 +4111,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    shared,
                 },
             );
             descs.push((
@@ -3716,6 +4270,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
+    }
+    if !to_cache.is_empty() {
+        let pending = Mutex::new(Some(to_cache));
+        l.defer_host(move || {
+            if let Some(entries) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                rehydrate_cache::insert_batch(entries, crate::host::started());
+            }
+        });
     }
     drop(jobs);
     passes
