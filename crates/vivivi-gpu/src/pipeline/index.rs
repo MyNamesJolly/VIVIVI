@@ -65,13 +65,7 @@ fn fingerprint() -> Option<String> {
     use std::fmt::Write;
     let mut text = String::from("pipe-index-v1\n");
     let exe = std::env::current_exe().ok()?;
-    let meta = std::fs::metadata(&exe).ok()?;
-    let time = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    let _ = writeln!(text, "exe {} {} {time}", exe.file_name()?.to_string_lossy().to_lowercase(), meta.len());
+    let _ = writeln!(text, "exe {}", exe.file_name()?.to_string_lossy().to_lowercase());
     // The settings read the host's limits, probed first (as the cache's key does).
     crate::descriptor::host::probe_view_limit();
     let _ = writeln!(text, "translation {}", crate::shader_cache::host_signature());
@@ -108,10 +102,19 @@ fn fingerprint() -> Option<String> {
 }
 
 /// Whether the switch `name` (upper case) goes into the [`fingerprint`]:
-/// every `VIVIVI_` one but those that name a run's files, folders, window or
-/// log (a run's data folder and frame file differ at every run).
+/// every `VIVIVI_` switch except those that only affect runtime scheduling,
+/// streaming, storage, telemetry, windowing, or run-specific paths (none of
+/// which alter pipeline blob keys or shader translations).
 fn counted_switch(name: &str) -> bool {
-    const RUN_ONLY: [&str; 11] = ["LOG", "DIR", "CSV", "RECT", "CAPTURE", "INPUT", "OUT", "FILE", "PATH", "SAVE", "DUMP"];
+    const RUN_ONLY: [&str; 47] = [
+        "LOG", "DIR", "CSV", "RECT", "CAPTURE", "INPUT", "OUT", "FILE", "PATH", "SAVE", "DUMP",
+        "PHASE_", "MODEL_", "MIP_", "MIPS_", "DSTORAGE_", "FLOOR_", "STREAM_", "SAMPLE",
+        "TICK_GAPS", "DISPLAY_GAPS", "QUAD_LATER", "PAGER_", "HEAP_HOLD", "PACE_",
+        "SLOW_FRAMES", "FRAME_RATE", "CARD_TIMES", "FEED_", "GLOBAL_TABLE", "TRANSIENT_",
+        "KEEP_ONCE", "RENDER_PRIORITY", "TEX_", "PIECES_", "LOCK_", "SUBRENDER",
+        "RECORD_PRIORITY", "XMA_", "OPUS", "DISCORD", "CORES",
+        "COPIES_FIRST", "COPY_SIGNAL_EARLY", "RT_SCRATCH", "RT_MARKS", "FED_GPU_UPLOAD",
+    ];
     name.strip_prefix("VIVIVI_").is_some_and(|rest| !RUN_ONLY.iter().any(|w| rest.contains(w)))
 }
 

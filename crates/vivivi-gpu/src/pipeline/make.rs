@@ -2530,10 +2530,28 @@ struct Queue {
     created_seen: BTreeSet<usize>,
 }
 
+/// Priority tier for a queued pipeline build (`Queue::pop_work`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkTier {
+    /// Requested or preloaded during hold (`THREAD_PRIORITY_BELOW_NORMAL`).
+    Normal,
+    /// Rest of the queue after a `drawn` hold (`THREAD_PRIORITY_LOWEST`).
+    Rest,
+    /// Newly created game pipelines (`later`): runs at `THREAD_PRIORITY_LOWEST`
+    /// so it stays below the title's `BELOW_NORMAL` streaming loader and frame
+    /// threads yet still compiles ahead of upcoming draws instead of stalling
+    /// at `IDLE`.
+    Later,
+    /// Speculative background index warming (`fill`): runs at
+    /// `THREAD_PRIORITY_IDLE` so it never steals CPU from the title's
+    /// `BELOW_NORMAL` streaming loader thread on saturated hosts.
+    Background,
+}
+
 /// What a worker takes from the [`Queue`].
 enum Work {
-    /// A pipeline to make, and whether it is of the rest.
-    Make(Arc<Pending>, bool),
+    /// A pipeline to make, and its worker priority tier.
+    Make(Arc<Pending>, WorkTier),
     /// A program to translate (its quad mask variant with `true`).
     Translate(Arc<Shader>, bool),
 }
@@ -2684,7 +2702,7 @@ impl Queue {
     fn pop_work(&mut self, worker: usize, rest: bool, later: bool) -> Option<Work> {
         self.done(worker);
         if let Some((p, of_rest)) = self.pop_by(worker, false) {
-            return Some(Work::Make(p, of_rest));
+            return Some(Work::Make(p, if of_rest { WorkTier::Rest } else { WorkTier::Normal }));
         }
         if !rest {
             return None;
@@ -2693,7 +2711,7 @@ impl Queue {
             return Some(Work::Translate(s, quad));
         }
         if let Some((p, of_rest)) = self.pop_by(worker, true) {
-            return Some(Work::Make(p, of_rest));
+            return Some(Work::Make(p, if of_rest { WorkTier::Rest } else { WorkTier::Normal }));
         }
         if !later {
             return None;
@@ -2701,14 +2719,14 @@ impl Queue {
         if let Some(p) = take_at(&mut self.later, QUEUED) {
             self.started_by(&p, worker);
             p.queue_state.store(MAKING, Ordering::Relaxed);
-            return Some(Work::Make(p, false));
+            return Some(Work::Make(p, WorkTier::Later));
         }
-        // The background fill last, as of the rest (the lowest priority
-        // beside the world; a draw that waits for one raises its maker).
+        // The background fill last, at idle priority beside the world
+        // (a draw that waits for one raises its maker).
         let p = take_at(&mut self.fill, QUEUED)?;
         self.started_by(&p, worker);
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(Work::Make(p, true))
+        Some(Work::Make(p, WorkTier::Background))
     }
 }
 
@@ -2816,7 +2834,8 @@ fn workers() -> bool {
                 .spawn(move || {
                     use windows::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-                        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
+                        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST,
+                        THREAD_SET_LIMITED_INFORMATION,
                     };
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
@@ -2832,14 +2851,13 @@ fn workers() -> bool {
                             slot.store(h.0 as usize, Ordering::Relaxed);
                         }
                     }
-                    // Lower still for the rest after a `drawn` hold, beside
-                    // the title's world ([`hold_drawn`]); `None` once a title
-                    // thread raised it ([`WORKER_RAISED`]).
-                    let mut lowest = Some(false);
+                    // Current priority level set on this worker; `None` once a
+                    // title thread raised it ([`WORKER_RAISED`]).
+                    let mut cur_prio = Some(THREAD_PRIORITY_BELOW_NORMAL);
                     loop {
                         let asked = Instant::now();
-                        let (p, of_rest) = match next(i, workers) {
-                            Some(Work::Make(p, of_rest)) => (p, of_rest),
+                        let (p, tier) = match next(i, workers) {
+                            Some(Work::Make(p, tier)) => (p, tier),
                             Some(Work::Translate(s, quad)) => {
                                 translate_here(&s, quad);
                                 continue;
@@ -2850,13 +2868,18 @@ fn workers() -> bool {
                                 return;
                             }
                         };
-                        let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
+                        let priority = match tier {
+                            WorkTier::Background => THREAD_PRIORITY_IDLE,
+                            WorkTier::Later => THREAD_PRIORITY_LOWEST,
+                            WorkTier::Rest if DRAWN_RELEASED.load(Ordering::Relaxed) => THREAD_PRIORITY_LOWEST,
+                            _ => THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let low = priority != THREAD_PRIORITY_BELOW_NORMAL;
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
-                            lowest = None;
+                            cur_prio = None;
                         }
-                        if lowest != Some(low) {
-                            lowest = Some(low);
-                            let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                        if cur_prio != Some(priority) {
+                            cur_prio = Some(priority);
                             // SAFETY: as above.
                             unsafe {
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
@@ -3339,13 +3362,13 @@ mod tests {
         // Claimed by a title thread meanwhile: passed over.
         gone.queue_state.store(MAKING, Ordering::Relaxed);
         let name = |w: Option<Work>| match w {
-            Some(Work::Make(p, of_rest)) => format!("make {} {of_rest}", p.shaders[0].hash),
+            Some(Work::Make(p, tier)) => format!("make {} {tier:?}", p.shaders[0].hash),
             Some(Work::Translate(s, _)) => format!("translate {}", s.hash),
             None => "none".to_owned(),
         };
-        assert_eq!(name(queue.pop_work(0, true, true)), "make r true");
+        assert_eq!(name(queue.pop_work(0, true, true)), "make r Rest");
         assert_eq!(name(queue.pop_work(0, true, false)), "none");
-        assert_eq!(name(queue.pop_work(0, true, true)), "make l false");
+        assert_eq!(name(queue.pop_work(0, true, true)), "make l Later");
         assert_eq!(name(queue.pop_work(0, true, true)), "none");
         assert_eq!(parse_later_threads(None), 4);
         assert_eq!(parse_later_threads(Some("0")), 1);
@@ -3372,16 +3395,16 @@ mod tests {
         queue.translate.push_back((pending("pixel", "t").shaders[0].clone(), true));
         queue.push(&a, REQUESTED, false);
         let name = |w: Option<Work>| match w {
-            Some(Work::Make(p, of_rest)) => format!("make {} {of_rest}", p.shaders[0].hash),
+            Some(Work::Make(p, tier)) => format!("make {} {tier:?}", p.shaders[0].hash),
             Some(Work::Translate(s, quad)) => format!("translate {} {quad}", s.hash),
             None => "none".to_owned(),
         };
-        assert_eq!(name(queue.pop_work(0, true, false)), "make a false");
-        assert_eq!(name(queue.pop_work(0, true, false)), "make f false");
+        assert_eq!(name(queue.pop_work(0, true, false)), "make a Normal");
+        assert_eq!(name(queue.pop_work(0, true, false)), "make f Normal");
         // A worker for the foreground takes no translation.
         assert_eq!(name(queue.pop_work(0, false, false)), "none");
         assert_eq!(name(queue.pop_work(0, true, false)), "translate t true");
-        assert_eq!(name(queue.pop_work(0, true, false)), "make r true");
+        assert_eq!(name(queue.pop_work(0, true, false)), "make r Rest");
         assert_eq!(name(queue.pop_work(0, true, false)), "none");
     }
 
