@@ -192,10 +192,16 @@ mod job_wake {
         }
         let mut need = want_u - busy;
         let synch = synch();
-        for k in 0..n as usize {
+        // Round-robin wake start index so 187.5 Hz audio mix jobs and game job
+        // bursts distribute evenly across workers instead of hot-spotting worker 0.
+        static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n_usize = n as usize;
+        let start = CURSOR.fetch_add(1, Ordering::Relaxed) % n_usize;
+        for offset in 0..n_usize {
             if need == 0 {
                 break;
             }
+            let k = (start + offset) % n_usize;
             let w_ptr = workers + k * 0x40;
             // SAFETY: valid worker entry in `workers[0..n]`.
             let b = unsafe { &*((w_ptr + 0x10) as *const AtomicU32) };

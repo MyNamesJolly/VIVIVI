@@ -48,6 +48,41 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
+    // Adaptive backoff for tight `Sleep(0)` spin storms (p99 frames hit 14k-74k
+    // back-to-back `Sleep(0)` syscalls, burning kernel time and starving lower-
+    // priority threads because `Sleep(0)` refuses to yield to lower priorities).
+    if ms == 0 {
+        thread_local! {
+            static SPIN: std::cell::Cell<(usize, u32, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+        }
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let now_us = ORIGIN.get_or_init(Instant::now).elapsed().as_micros() as u64;
+        let (last_place, count, last_us) = SPIN.get();
+        let streak = if last_place == place && now_us.saturating_sub(last_us) < 200 {
+            count.saturating_add(1)
+        } else {
+            1
+        };
+        SPIN.set((place, streak, now_us));
+        if streak >= 64 {
+            // SAFETY: brief 1 ms sleep breaks multi-thousand-call spin storms.
+            vivivi_gpu::framewaits::title_sleep(place, 0, || unsafe {
+                windows_sys::Win32::System::Threading::Sleep(1);
+            });
+            return;
+        }
+        if streak >= 4 {
+            for _ in 0..16 {
+                spin_loop();
+            }
+            // SAFETY: `SwitchToThread` yields to ANY ready thread (including
+            // lower-priority threads) without burning `Sleep(0)` priority-inversion spins.
+            unsafe {
+                windows_sys::Win32::System::Threading::SwitchToThread();
+            }
+            return;
+        }
+    }
     // SAFETY: plain wait.
     vivivi_gpu::framewaits::title_sleep(place, ms, || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) });
 }

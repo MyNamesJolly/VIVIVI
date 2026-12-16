@@ -166,12 +166,14 @@ fn keep_pages_warm() -> bool {
     if !enabled {
         return false;
     }
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_MS: AtomicU64 = AtomicU64::new(u64::MAX);
     static PLENTY: AtomicBool = AtomicBool::new(false);
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
     let now_ms = ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let prev = LAST_MS.load(Relaxed);
-    if now_ms.saturating_sub(prev) >= 250 && LAST_MS.compare_exchange(prev, now_ms, Relaxed, Relaxed).is_ok() {
+    if (prev == u64::MAX || now_ms.saturating_sub(prev) >= 250)
+        && LAST_MS.compare_exchange(prev, now_ms, Relaxed, Relaxed).is_ok()
+    {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;

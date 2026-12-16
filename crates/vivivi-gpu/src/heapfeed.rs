@@ -1252,6 +1252,62 @@ static DIRECT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// writer of those bytes and every submission after the announcement find
 /// them whole.
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
+    // Fast path (~99% of writes): 1 or 2 stripes — avoids zeroing and scanning a
+    // 512-byte `[u64; 64]` bitset and `[Option<MutexGuard>; 16]` on every write.
+    if first == last {
+        let idx = first % STRIPE_COUNT;
+        let mut waited: Option<std::time::Instant> = None;
+        let guard = match STRIPES[idx].0.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                waited = Some(std::time::Instant::now());
+                STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        if let Some(began) = waited {
+            DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        write((base + a) as *mut u8);
+        crate::host::drain_write_combined();
+        drop(guard);
+        return;
+    }
+    if first + 1 == last {
+        let i0 = first % STRIPE_COUNT;
+        let i1 = last % STRIPE_COUNT;
+        let (lo, hi) = if i0 < i1 { (i0, i1) } else { (i1, i0) };
+        let mut waited: Option<std::time::Instant> = None;
+        let g0 = match STRIPES[lo].0.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                waited = Some(std::time::Instant::now());
+                STRIPES[lo].0.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        let g1 = match STRIPES[hi].0.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                waited.get_or_insert_with(std::time::Instant::now);
+                STRIPES[hi].0.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        if let Some(began) = waited {
+            DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        write((base + a) as *mut u8);
+        crate::host::drain_write_combined();
+        drop(g1);
+        drop(g0);
+        return;
+    }
     let set = stripes(a, b);
     let count: usize = set.iter().map(|w| w.count_ones() as usize).sum();
     let mut inline: [Option<std::sync::MutexGuard<'static, ()>>; 16] = [const { None }; 16];

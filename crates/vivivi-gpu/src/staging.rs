@@ -32,8 +32,8 @@ use crate::host::host;
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
-const IDLE_MS: u64 = 5_000;
+const ARENA_PIECE_MOST: u64 = 8 << 20;
+const IDLE_MS: u64 = 60_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.

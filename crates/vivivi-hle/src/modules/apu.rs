@@ -583,15 +583,6 @@ pub extern "system" fn XApuEnqueueCommand(
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    thread_local! {
-        static ROLE_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    ROLE_SET.with(|set| {
-        if !set.get() {
-            set.set(true);
-            vivivi_gpu::phasetimes::thread_role("audio (decoder commands)");
-        }
-    });
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let stream = id.stream as usize;

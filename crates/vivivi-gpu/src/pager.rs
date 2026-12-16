@@ -679,20 +679,55 @@ impl State {
         }
     }
 
-    /// Drains all blocks from the hot committed pool back into `buddy`
-    /// (decommitting them) when the buddy allocator runs out of room.
-    fn drain_hot(&mut self) {
-        if self.hot_bytes == 0 {
-            return;
+    /// Takes a committed block of `order` from `hot`, splitting a higher-order
+    /// hot block when no exact-order hot block is available (returning committed
+    /// buddy halves to `hot` and uncommitted halves to `buddy`).
+    fn pop_hot(&mut self, order: usize) -> Option<(u32, u32)> {
+        if let Some((page, committed)) = self.hot.get_mut(order).and_then(Vec::pop) {
+            self.hot_bytes = self.hot_bytes.saturating_sub(committed as usize * PAGE);
+            return Some((page, committed));
         }
-        let base = self.base;
-        for (order, list) in self.hot.iter_mut().enumerate() {
-            for (page, committed) in list.drain(..) {
-                decommit_at(base + page as usize * PAGE, committed);
-                self.buddy.give(page, order);
+        let found = ((order + 1)..self.hot.len()).find(|&o| !self.hot[o].is_empty())?;
+        let (page, mut committed) = self.hot[found].pop()?;
+        self.hot_bytes = self.hot_bytes.saturating_sub(committed as usize * PAGE);
+        let mut cur = found;
+        while cur > order {
+            cur -= 1;
+            let half = 1u32 << cur;
+            let upper_page = page + half;
+            let upper_committed = committed.saturating_sub(half);
+            committed = committed.min(half);
+            if upper_committed > 0 {
+                self.hot[cur].push((upper_page, upper_committed));
+                self.hot_bytes += upper_committed as usize * PAGE;
+            } else {
+                self.buddy.give(upper_page, cur);
             }
         }
-        self.hot_bytes = 0;
+        Some((page, committed))
+    }
+
+    /// Drains blocks from `hot` back into `buddy` until `buddy.take(order)`
+    /// succeeds (or `hot` is empty), avoiding nuking the whole 512 MiB hot
+    /// pool in a single decommit burst.
+    fn drain_hot_for(&mut self, order: usize) -> Option<u32> {
+        if self.hot_bytes == 0 {
+            return None;
+        }
+        let base = self.base;
+        // Try draining blocks of >= `order` first (each single one satisfies `order`),
+        // then lower orders so buddy coalescing can form a block of `order`.
+        for o in (order..self.hot.len()).chain((0..order.min(self.hot.len())).rev()) {
+            while let Some((page, committed)) = self.hot[o].pop() {
+                self.hot_bytes = self.hot_bytes.saturating_sub(committed as usize * PAGE);
+                decommit_at(base + page as usize * PAGE, committed);
+                self.buddy.give(page, o);
+                if let Some(p) = self.buddy.take(order) {
+                    return Some(p);
+                }
+            }
+        }
+        None
     }
 
     /// A free block of 2^`order` pages; blocks waiting in `limbo` or `hot` go
@@ -712,8 +747,7 @@ impl State {
                 }
             }
             if self.hot_bytes > 0 {
-                self.drain_hot();
-                return self.buddy.take(order);
+                return self.drain_hot_for(order);
             }
             None
         })
@@ -772,11 +806,12 @@ impl State {
         let order = order_for(bytes);
         self.settle();
         let needed = (round64k(bytes) / PAGE as u64) as u32;
-        if let Some((page, prev_committed)) = self.hot.get_mut(order).and_then(Vec::pop) {
-            self.hot_bytes = self.hot_bytes.saturating_sub(prev_committed as usize * PAGE);
+        if let Some((page, prev_committed)) = self.pop_hot(order) {
             let committed = if needed > prev_committed {
                 if !self.commit(page + prev_committed, needed - prev_committed) {
-                    self.decommit(page, prev_committed);
+                    if prev_committed > 0 {
+                        self.decommit(page, prev_committed);
+                    }
                     self.buddy.give(page, order);
                     add(REFUSED_ROOM, 1);
                     return None;
@@ -871,8 +906,12 @@ impl State {
             return None;
         }
         self.settle();
-        let page = if let Some((page, prev_committed)) = self.hot.get_mut(0).and_then(Vec::pop) {
-            self.hot_bytes = self.hot_bytes.saturating_sub(prev_committed as usize * PAGE);
+        let page = if let Some((page, prev_committed)) = self.pop_hot(0) {
+            if prev_committed == 0 && !self.commit(page, 1) {
+                self.buddy.give(page, 0);
+                add(REFUSED_ROOM, 1);
+                return None;
+            }
             page
         } else {
             let Some(page) = self.take(0) else {
@@ -966,14 +1005,25 @@ impl State {
 /// ([`State::take`] gives them back itself if a hand-out finds no room); its pages stay
 /// committed a moment longer.
 /// Bounded hot pool of already-committed arena blocks kept across free/alloc
-/// cycles (`VIVIVI_PAGER_HOT_MB`, default 128 MiB, `0` disables).
+/// cycles (`VIVIVI_PAGER_HOT_MB`, default 512 MiB when >= 4 GiB RAM free else
+/// 128 MiB, `0` disables).
 fn hot_cap_bytes() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
+        let default_mb = {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullAvailPhys >= (4u64 << 30) {
+                512
+            } else {
+                128
+            }
+        };
         let mb = std::env::var("VIVIVI_PAGER_HOT_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(128)
+            .unwrap_or(default_mb)
             .min(1024);
         if mb > 0 {
             tracing::info!(mb, "perf: streamed arena hot committed recycle pool (VIVIVI_PAGER_HOT_MB)");

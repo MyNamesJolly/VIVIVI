@@ -46,7 +46,7 @@ static PROTECT: AtomicUsize = AtomicUsize::new(0);
 /// Maximum committed-but-freed pages kept warm in the write-combined heap
 /// before decommitting, avoiding VirtualAlloc(MEM_COMMIT)/VirtualFree(MEM_DECOMMIT)
 /// + demand-zero fault churn on recycled allocations.
-const WARM_CAP: usize = 64 << 20;
+const WARM_CAP: usize = 256 << 20;
 
 struct State {
     live: BTreeMap<usize, usize>,

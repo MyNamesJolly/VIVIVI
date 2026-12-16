@@ -1168,7 +1168,7 @@ struct PooledArena {
 unsafe impl Send for PooledArena {}
 unsafe impl Sync for PooledArena {}
 
-const MAX_FREE_ARENAS: usize = 4;
+const MAX_FREE_ARENAS: usize = 8;
 static FREE_ARENAS: Mutex<Vec<RawArena>> = Mutex::new(Vec::new());
 
 impl Drop for PooledArena {
