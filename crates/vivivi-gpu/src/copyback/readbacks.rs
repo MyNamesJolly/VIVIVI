@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
@@ -431,8 +432,32 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
+    // Emit targeted per-resource UAV barriers on the unique shadow buffers
+    // instead of a null-resource global UAV barrier that stalls every shader.
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
+    for c in copies {
+        let raw = c.shadow.buffer.as_raw();
+        let seen = barriers.iter().any(|b| unsafe {
+            b.Anonymous.UAV.pResource.as_ref().map(|r| r.as_raw()) == Some(raw)
+        });
+        if !seen {
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(c.shadow.buffer.clone())),
+                    }),
+                },
+            });
+        }
+    }
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        list.ResourceBarrier(&barriers);
+        for b in &mut barriers {
+            let uav = &mut *b.Anonymous.UAV;
+            std::mem::ManuallyDrop::drop(&mut uav.pResource);
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

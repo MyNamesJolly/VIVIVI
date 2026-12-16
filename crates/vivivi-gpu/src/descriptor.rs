@@ -186,6 +186,10 @@ fn mirror(handle: u64, by: host::By) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    mirror_slot(heap, index, handle, by);
+}
+
+fn mirror_slot(heap: &Heap, index: u32, handle: u64, by: host::By) {
     // The host heap is there (it is published once, after the writes that
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
@@ -1815,13 +1819,13 @@ fn placed_record(handle: u64, view: View) {
     // squares until something makes the slot again, seen at load-in). The
     // title's create always makes the slot, as every create did when the
     // padding made each record new.
-    if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.remake(index, handle, host::By::Write);
-        return;
+    if let Some((heap, index)) = shader_slot(handle) {
+        if let Some(Some(host)) = heap.host.get() {
+            host.remake(index, handle, host::By::Write);
+        } else {
+            mirror_slot(heap, index, handle, host::By::Write);
+        }
     }
-    mirror(handle, host::By::Write);
 }
 
 /// Device method.

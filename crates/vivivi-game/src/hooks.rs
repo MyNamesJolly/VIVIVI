@@ -1370,6 +1370,17 @@ pub struct Hooks {
     /// `fn_50A1190(bucket)`: replaces the title's O(N^2) pointer-dedup merge loop
     /// with a bit-exact O(N) flat hash table.
     pub dedup_merge: Option<Function>,
+    /// `fn_03e1f540(pool_table, out_buf)`: replaces the title's bit-by-bit sparse
+    /// bitset scanner (`1.2%` of all title CPU) with a bit-exact 64-bit `tzcnt`/`blsr`
+    /// word scanner + hoisted loop invariants.
+    pub sparse_bitset_collect: Option<SparseBitsetCollect>,
+}
+
+/// The title's sparse-bitset pool collector (`fn_03e1f540`) and its output-buffer flush call.
+#[derive(Debug, Clone, Copy)]
+pub struct SparseBitsetCollect {
+    pub collect: Function,
+    pub flush_call: CallSite,
 }
 
 /// The title's job pool wake / worker idle wait / pool destroy wake sites.
@@ -2185,6 +2196,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0x50A_1190,
         entry: &[0x56, 0x57, 0x53, 0x44, 0x8B, 0x49, 0x24],
         rip_relative: &[],
+    }),
+    // push r15; push r14; push r13; push r12 (8 bytes) + call 0x5086330 at 0x03e1f648
+    sparse_bitset_collect: Some(SparseBitsetCollect {
+        collect: Function {
+            rva: 0x03E1_F540,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        flush_call: CallSite { rva: 0x03E1_F648, bytes: [0xE8, 0xE3, 0x6C, 0x26, 0x01] },
     }),
 }];
 

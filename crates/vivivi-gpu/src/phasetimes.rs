@@ -42,14 +42,20 @@ use std::time::Instant;
 pub const BEGIN_OF_DRAWS: u32 = 62;
 
 /// The order asked for the tasks that wait.
+/// Maximum number of phases listed in `VIVIVI_PHASE_ORDER`.
+const MAX_ORDER: usize = 16;
+/// Maximum tasks moved ahead in a single ring scan (with 8 recording workers,
+/// leaving >=2 workers in title order guarantees chunk-budget deadlock freedom).
+const MAX_AHEAD: usize = 6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
     /// The title's.
     Title,
     /// These phases' tasks first, in this order (256: none), the rest as
-    /// the title put them. Up to 6 phases (leaving >=2 of 8 workers in title
-    /// order so the earliest unfinished task always makes chunk-budget progress).
-    First([u32; 6]),
+    /// the title put them. Up to 16 phases listed; at most 6 promoted per
+    /// ring scan so >=2 of 8 workers always make title-order chunk-budget progress.
+    First([u32; MAX_ORDER]),
 }
 
 /// What `VIVIVI_PHASE_ORDER` says.
@@ -59,7 +65,7 @@ pub fn order() -> Order {
         let asked = std::env::var("VIVIVI_PHASE_ORDER").unwrap_or_default();
         let order = parse_order(&asked);
         if order == Order::Title && !asked.trim().is_empty() {
-            tracing::warn!("VIVIVI_PHASE_ORDER: not one to six phase numbers by commas, the title's order stays");
+            tracing::warn!("VIVIVI_PHASE_ORDER: not one to sixteen phase numbers by commas, the title's order stays");
         }
         if order != Order::Title {
             tracing::info!(
@@ -72,13 +78,13 @@ pub fn order() -> Order {
     })
 }
 
-/// `VIVIVI_PHASE_ORDER`'s value read: one to six different phase numbers.
+/// `VIVIVI_PHASE_ORDER`'s value read: one to sixteen different phase numbers.
 fn parse_order(asked: &str) -> Order {
-    let mut first = [256u32; 6];
+    let mut first = [256u32; MAX_ORDER];
     let mut n = 0;
     for part in asked.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         match part.parse::<u32>() {
-            Ok(id) if id < 256 && n < 6 && !first.contains(&id) => {
+            Ok(id) if id < 256 && n < MAX_ORDER && !first.contains(&id) => {
                 first[n] = id;
                 n += 1;
             }
@@ -255,11 +261,11 @@ pub fn set_ring(ring: Ring) {
 fn ordered_into(ids: &[u32], order: Order, places: &mut [usize]) -> bool {
     let Order::First(first) = order else { return false };
     let n = ids.len();
-    let mut ahead = [usize::MAX; 6];
+    let mut ahead = [usize::MAX; MAX_AHEAD];
     let mut ahead_len = 0usize;
     for &id in &first {
-        if id >= 256 {
-            continue;
+        if id >= 256 || ahead_len >= MAX_AHEAD {
+            break;
         }
         if let Some(pos) = ids.iter().position(|&i| i == id) {
             ahead[ahead_len] = pos;
@@ -505,9 +511,17 @@ mod tests {
         ordered_into(ids, order, &mut places).then_some(places)
     }
 
+    fn make_order(ids: &[u32]) -> Order {
+        let mut arr = [256u32; super::MAX_ORDER];
+        for (i, &id) in ids.iter().enumerate() {
+            arr[i] = id;
+        }
+        Order::First(arr)
+    }
+
     #[test]
     fn the_named_phases_go_first_in_the_order_named_and_the_rest_keep_theirs() {
-        let order = Order::First([1, 11, 256, 256, 256, 256]);
+        let order = make_order(&[1, 11]);
         // Phases 23, 24, 11, 25, 1 wait: lighting, then water, then the rest as they were.
         assert_eq!(ordered(&[23, 24, 11, 25, 1], order), Some(vec![4, 2, 0, 1, 3]));
         assert_eq!(ordered(&[23, 24, 1, 25], order), Some(vec![2, 0, 1, 3]));
@@ -515,17 +529,30 @@ mod tests {
         assert_eq!(ordered(&[23, 24], order), None);
         assert_eq!(ordered(&[23, 1], Order::Title), None);
         // Of several tasks of one phase only the first goes ahead.
-        assert_eq!(ordered(&[21, 1, 21, 1], Order::First([1, 256, 256, 256, 256, 256])), Some(vec![1, 0, 2, 3]));
+        assert_eq!(ordered(&[21, 1, 21, 1], make_order(&[1])), Some(vec![1, 0, 2, 3]));
+        // Even with 8 phases configured, at most MAX_AHEAD (6) are promoted per scan.
+        let wide = make_order(&[1, 69, 78, 25, 11, 14, 24, 67]);
+        assert_eq!(
+            ordered(&[99, 67, 24, 14, 11, 25, 78, 69, 1], wide),
+            Some(vec![8, 7, 6, 5, 4, 3, 0, 1, 2])
+        );
     }
 
     #[test]
-    fn the_order_is_one_to_six_different_phase_numbers() {
-        assert_eq!(parse_order("1"), Order::First([1, 256, 256, 256, 256, 256]));
-        assert_eq!(parse_order(" 1, 11 ,78"), Order::First([1, 11, 78, 256, 256, 256]));
-        assert_eq!(parse_order("1,78,25,11"), Order::First([1, 78, 25, 11, 256, 256]));
-        assert_eq!(parse_order("1,78,25,11,24"), Order::First([1, 78, 25, 11, 24, 256]));
-        assert_eq!(parse_order("1,78,25,11,14,24"), Order::First([1, 78, 25, 11, 14, 24]));
-        for bad in ["", "longest", "1,1", "1,11,78,25,14,24,69", "300", "1,x"] {
+    fn the_order_is_one_to_sixteen_different_phase_numbers() {
+        assert_eq!(parse_order("1"), make_order(&[1]));
+        assert_eq!(parse_order(" 1, 11 ,78"), make_order(&[1, 11, 78]));
+        assert_eq!(parse_order("1,78,25,11"), make_order(&[1, 78, 25, 11]));
+        assert_eq!(parse_order("1,78,25,11,24"), make_order(&[1, 78, 25, 11, 24]));
+        assert_eq!(parse_order("1,69,78,25,11,14,24,67"), make_order(&[1, 69, 78, 25, 11, 14, 24, 67]));
+        for bad in [
+            "",
+            "longest",
+            "1,1",
+            "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17",
+            "300",
+            "1,x",
+        ] {
             assert_eq!(parse_order(bad), Order::Title, "{bad}");
         }
     }

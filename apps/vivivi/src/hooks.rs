@@ -533,6 +533,221 @@ pub fn dedup_merge(blake3_hex: &str, base: usize) {
     dedup_merge_hook::install(blake3_hex, base);
 }
 
+// ---------------------------------------------------------------------------
+// Wave 10B: Bit-by-bit -> 64-bit tzcnt/blsr sparse-bitset scanner (`fn_03e1f540`)
+// ---------------------------------------------------------------------------
+
+mod sparse_bitset_hook {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ORIG_COLLECT: AtomicUsize = AtomicUsize::new(0);
+    static FLUSH_FN: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct OutBuf {
+        cur: usize,
+        chunk: usize,
+    }
+
+    extern "system" fn collect_fast(pool_table: *const u8, out_buf: *mut OutBuf) {
+        if pool_table.is_null() || out_buf.is_null() {
+            return;
+        }
+        let flush_addr = FLUSH_FN.load(Ordering::Acquire);
+        if flush_addr == 0 {
+            return;
+        }
+        // SAFETY: verified call target inside title image (`0x5086330`).
+        let flush: extern "system" fn(*mut OutBuf) = unsafe { std::mem::transmute(flush_addr) };
+
+        // SAFETY: `pool_table` holds `count: u32` at +0x48 and `arr: *const u8` at +0x50;
+        // each pool entry is 0x68 bytes matching the disassembled layout of `0x03e1f540`.
+        unsafe {
+            let count = pool_table.add(0x48).cast::<u32>().read() as usize;
+            if count == 0 {
+                return;
+            }
+            let pools = pool_table.add(0x50).cast::<*const u8>().read();
+            if pools.is_null() {
+                return;
+            }
+            let mut cur = (*out_buf).cur;
+            let mut chunk = (*out_buf).chunk;
+            let mut end = if chunk != 0 { chunk.wrapping_add(0x800) } else { 0 };
+
+            let mut idx = 0usize;
+            while idx < count {
+                let entry = pools.add(idx * 0x68);
+                idx += 1;
+                if entry.cast::<u32>().read() == 0 {
+                    continue;
+                }
+                let base8 = entry.add(0x08).cast::<usize>().read();
+                let ptr10 = entry.add(0x10).cast::<usize>().read();
+                if ptr10 == base8 {
+                    continue;
+                }
+                let tag30 = entry.add(0x30).cast::<u64>().read();
+                if (tag30 & 7) == 1 {
+                    continue;
+                }
+                let n18 = entry.add(0x18).cast::<u64>().read() as usize;
+                if n18 == 0 {
+                    continue;
+                }
+                let bitmap = entry.add(0x48).cast::<*const u32>().read();
+                let stride = entry.add(0x20).cast::<usize>().read();
+                let off2c = entry.add(0x2c).cast::<u16>().read() as usize;
+                let align = entry.add(0x2e).cast::<u8>().read() as usize;
+                let neg_align = align.wrapping_neg();
+                let align_m1 = align.wrapping_sub(1);
+                let base_plus_off = base8.wrapping_add(off2c);
+
+                let full_u32 = n18 >> 5;
+                let rem_bits = n18 & 31;
+                let mut w_idx = 0usize;
+
+                // Fast 64-bit word scan: skips 64 zero bits in 1 cycle!
+                while w_idx + 2 <= full_u32 {
+                    let lo = bitmap.add(w_idx).read() as u64;
+                    let hi = bitmap.add(w_idx + 1).read() as u64;
+                    let mut word = lo | (hi << 32);
+                    if word != 0 {
+                        let base_bit = w_idx << 5;
+                        while word != 0 {
+                            let tz = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let bit = base_bit + tz;
+                            if chunk == 0 || cur == end {
+                                (*out_buf).cur = cur;
+                                if chunk != 0 {
+                                    (chunk as *mut u64).write(0x7f);
+                                }
+                                flush(out_buf);
+                                cur = (*out_buf).cur;
+                                chunk = (*out_buf).chunk;
+                                end = if chunk != 0 { chunk.wrapping_add(0x800) } else { 0 };
+                            }
+                            let rbp = (bit as u32 as usize).wrapping_mul(stride).wrapping_add(base_plus_off);
+                            let addr = rbp.wrapping_add(align_m1) & neg_align;
+                            let out_addr = addr.wrapping_sub(off2c) as u64;
+                            (cur as *mut u64).write(out_addr);
+                            (cur.wrapping_add(8) as *mut u64).write(tag30);
+                            cur = cur.wrapping_add(0x10);
+                        }
+                    }
+                    w_idx += 2;
+                }
+
+                // Remaining single u32 word (if `full_u32` is odd).
+                if w_idx < full_u32 {
+                    let mut word = bitmap.add(w_idx).read();
+                    if word != 0 {
+                        let base_bit = w_idx << 5;
+                        while word != 0 {
+                            let tz = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let bit = base_bit + tz;
+                            if chunk == 0 || cur == end {
+                                (*out_buf).cur = cur;
+                                if chunk != 0 {
+                                    (chunk as *mut u64).write(0x7f);
+                                }
+                                flush(out_buf);
+                                cur = (*out_buf).cur;
+                                chunk = (*out_buf).chunk;
+                                end = if chunk != 0 { chunk.wrapping_add(0x800) } else { 0 };
+                            }
+                            let rbp = (bit as u32 as usize).wrapping_mul(stride).wrapping_add(base_plus_off);
+                            let addr = rbp.wrapping_add(align_m1) & neg_align;
+                            let out_addr = addr.wrapping_sub(off2c) as u64;
+                            (cur as *mut u64).write(out_addr);
+                            (cur.wrapping_add(8) as *mut u64).write(tag30);
+                            cur = cur.wrapping_add(0x10);
+                        }
+                    }
+                    w_idx += 1;
+                }
+
+                // Trailing partial bits (`0 < rem_bits < 32`).
+                if rem_bits != 0 {
+                    let mask = (1u32 << rem_bits) - 1;
+                    let mut word = bitmap.add(w_idx).read() & mask;
+                    if word != 0 {
+                        let base_bit = w_idx << 5;
+                        while word != 0 {
+                            let tz = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let bit = base_bit + tz;
+                            if chunk == 0 || cur == end {
+                                (*out_buf).cur = cur;
+                                if chunk != 0 {
+                                    (chunk as *mut u64).write(0x7f);
+                                }
+                                flush(out_buf);
+                                cur = (*out_buf).cur;
+                                chunk = (*out_buf).chunk;
+                                end = if chunk != 0 { chunk.wrapping_add(0x800) } else { 0 };
+                            }
+                            let rbp = (bit as u32 as usize).wrapping_mul(stride).wrapping_add(base_plus_off);
+                            let addr = rbp.wrapping_add(align_m1) & neg_align;
+                            let out_addr = addr.wrapping_sub(off2c) as u64;
+                            (cur as *mut u64).write(out_addr);
+                            (cur.wrapping_add(8) as *mut u64).write(tag30);
+                            cur = cur.wrapping_add(0x10);
+                        }
+                    }
+                }
+            }
+            (*out_buf).cur = cur;
+        }
+    }
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        if std::env::var("VIVIVI_SPARSE_BITSET_HOOK")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        {
+            return;
+        }
+        let Some(s) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.sparse_bitset_collect) else {
+            return;
+        };
+        // Verify the call instruction bytes before resolving the flush target.
+        let got = unsafe { std::slice::from_raw_parts((base + s.flush_call.rva) as *const u8, 5) };
+        if got != s.flush_call.bytes {
+            tracing::warn!("hook: fn_03e1f540 flush call bytes mismatch; nothing placed");
+            return;
+        }
+        let rel = i32::from_le_bytes([
+            s.flush_call.bytes[1],
+            s.flush_call.bytes[2],
+            s.flush_call.bytes[3],
+            s.flush_call.bytes[4],
+        ]);
+        let flush_target = (base + s.flush_call.rva + 5).wrapping_add(rel as isize as usize);
+        FLUSH_FN.store(flush_target, Ordering::Release);
+        match unsafe {
+            vivivi_loader::detour(
+                base + s.collect.rva,
+                s.collect.entry,
+                s.collect.rip_relative,
+                collect_fast as *const () as usize,
+                &ORIG_COLLECT,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                "hook: fn_03e1f540 at title+{:#x} uses 64-bit tzcnt/blsr sparse-bitset scan (VIVIVI_SPARSE_BITSET_HOOK)",
+                s.collect.rva
+            ),
+            Err(e) => tracing::warn!("hook: fn_03e1f540 at title+{:#x} not placed: {e}", s.collect.rva),
+        }
+    }
+}
+
+pub fn sparse_bitset_collect(blake3_hex: &str, base: usize) {
+    sparse_bitset_hook::install(blake3_hex, base);
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`vivivi_game::hooks::Hooks::constant_alignments`): a table's

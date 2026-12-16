@@ -809,6 +809,7 @@ impl Read {
                 self.twins.push((true, at, tex_idx, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS
                 && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && (r.flags & DISCARD) == 0
                 && (colour_asked || plane_asked)
             {
                 self.twins.push((false, at, tex_idx, twin, r.sub));

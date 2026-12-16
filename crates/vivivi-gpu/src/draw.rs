@@ -4116,14 +4116,23 @@ impl State {
             if let Some((param, dwords)) = stage.user_data {
                 let _zone = vivivi_tracy::zone_fine!("draw: bind: user data");
                 let use_lut = made.len() > 4;
-                let mut table_offsets = [u32::MAX; 64];
+                let mut table_offsets_storage = [std::mem::MaybeUninit::<u32>::uninit(); 64];
                 if use_lut {
+                    for slot in &mut table_offsets_storage {
+                        slot.write(u32::MAX);
+                    }
                     for &(slot, offset) in &made {
-                        if let Some(dst) = table_offsets.get_mut(usize::from(slot)) {
-                            *dst = offset;
+                        if let Some(dst) = table_offsets_storage.get_mut(usize::from(slot)) {
+                            dst.write(offset);
                         }
                     }
                 }
+                let table_offsets: &[u32] = if use_lut {
+                    // SAFETY: all 64 slots were written above when `use_lut` is true.
+                    unsafe { std::slice::from_raw_parts(table_offsets_storage.as_ptr().cast::<u32>(), 64) }
+                } else {
+                    &[]
+                };
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -6543,6 +6552,11 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            // Fuse `built.owe()` directly into the entry walk (eliminates a second
+            // full pass over ~102k descriptor entries/frame).
+            built.owing.clear();
+            built.owing.resize(built.words.len().div_ceil(64), 0);
+            built.owed = 0;
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -6574,11 +6588,17 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        let new_e = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        built.entries[i] = new_e;
+                        if new_e & OWED != 0 {
+                            let ku = k as usize;
+                            built.owing[ku / 64] |= 1 << (ku % 64);
+                            built.owed += 1;
+                        }
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -6629,9 +6649,14 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                let new_e = walked(e, &entry);
+                built.entries[i] = new_e;
+                if new_e & OWED != 0 {
+                    let ku = k as usize;
+                    built.owing[ku / 64] |= 1 << (ku % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
