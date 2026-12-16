@@ -760,6 +760,131 @@ impl Module {
         self.int(1)
     }
 
+    /// Conservative unsigned 32-bit upper bound on `v` (used to eliminate redundant
+    /// `dx.op.binary.i32` `UMin` clamps such as double-clamped heap slots or masked offsets).
+    fn u32_upper_bound(&self, v: V, depth: u8) -> u32 {
+        if let Some((_, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(j) = v else { return u32::MAX };
+        let Some(inst) = self.insts.get(j as usize) else {
+            return u32::MAX;
+        };
+        let d = depth - 1;
+        match &inst.op {
+            Op::Bin(Bin::And, a, b) => self.u32_upper_bound(*a, d).min(self.u32_upper_bound(*b, d)),
+            Op::Bin(Bin::LShr, a, s) => match self.int_k(*s) {
+                Some((_, sh)) if sh < 32 => self.u32_upper_bound(*a, d) >> (sh as u32),
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self.u32_upper_bound(*t, d).max(self.u32_upper_bound(*f, d)),
+            Op::Call(f, args)
+                if args.len() == 3
+                    && self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && self.int_k(args[0]) == Some((32, 40)) =>
+            {
+                self.u32_upper_bound(args[1], d).min(self.u32_upper_bound(args[2], d))
+            }
+            _ => u32::MAX,
+        }
+    }
+
+    /// Simplifies `dx.op.binary.i32` integer min/max calls (`IMax=37`, `IMin=38`,
+    /// `UMax=39`, `UMin=40`): constant-constant fold, identity, upper-bound `UMin`
+    /// elimination, and nested `UMin(UMin(x, c1), c2)` tightening.
+    fn simplify_binary_i32_call(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        if self.int_bits(ty) != Some(32) {
+            return None;
+        }
+        let (f, opcode, a, b) = match &self.insts[i as usize].op {
+            Op::Call(f, args) if args.len() == 3 => (*f, args[0], args[1], args[2]),
+            _ => return None,
+        };
+        if self.funcs[f as usize].name != "dx.op.binary.i32" {
+            return None;
+        }
+        let (32, op) = self.int_k(opcode)? else {
+            return None;
+        };
+        if !(37..=40).contains(&op) {
+            return None;
+        }
+        if a == b {
+            return Some(a);
+        }
+        let ka = self.int_k(a).map(|(_, k)| k as u32);
+        let kb = self.int_k(b).map(|(_, k)| k as u32);
+        if let (Some(x), Some(y)) = (ka, kb) {
+            let r = match op {
+                37 => (x as i32).max(y as i32) as u32,
+                38 => (x as i32).min(y as i32) as u32,
+                39 => x.max(y),
+                _ => x.min(y),
+            };
+            return Some(self.k(ty, 32, r as u64));
+        }
+        match op {
+            // UMin(a, b)
+            40 => {
+                if let Some(y) = kb {
+                    if y == 0 {
+                        return Some(b);
+                    }
+                    if self.u32_upper_bound(a, 5) <= y {
+                        return Some(a);
+                    }
+                    // UMin(UMin(x, c1), c2) with c2 < c1 -> UMin(x, c2)
+                    if let V::Inst(ja) = a
+                        && let Op::Call(fa, ref args_a) = self.insts[ja as usize].op
+                        && args_a.len() == 3
+                        && self.funcs[fa as usize].name == "dx.op.binary.i32"
+                        && self.int_k(args_a[0]) == Some((32, 40))
+                    {
+                        let (xa, xb) = (args_a[1], args_a[2]);
+                        let inner_x = if self.int_k(xb).is_some_and(|(_, c1)| (c1 as u32) > y) {
+                            Some(xa)
+                        } else if self.int_k(xa).is_some_and(|(_, c1)| (c1 as u32) > y) {
+                            Some(xb)
+                        } else {
+                            None
+                        };
+                        if let Some(x) = inner_x {
+                            if let Op::Call(_, ref mut args) = self.insts[i as usize].op {
+                                args[1] = x;
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                    }
+                }
+                if let Some(x) = ka {
+                    if x == 0 {
+                        return Some(a);
+                    }
+                    if self.u32_upper_bound(b, 5) <= x {
+                        return Some(b);
+                    }
+                }
+                None
+            }
+            // UMax(a, b)
+            39 => {
+                if kb == Some(0) || ka == Some(u32::MAX) {
+                    return Some(a);
+                }
+                if ka == Some(0) || kb == Some(u32::MAX) {
+                    return Some(b);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn simplify(&mut self, i: u32, changed: &mut bool, passes: u32) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         if passes & LANES != 0
@@ -959,6 +1084,7 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(..) => self.simplify_binary_i32_call(i, changed),
             _ => None,
         }
     }
