@@ -398,15 +398,13 @@ mod dedup_merge_hook {
             let need = (count * 2).next_power_of_two().max(64);
             if self.slots.len() < need {
                 self.slots.resize_with(need, || HashSlot { key: 0, first_idx: 0, epoch: 0 });
-                self.epoch = 1;
-            } else {
-                self.epoch = self.epoch.wrapping_add(1);
-                if self.epoch == 0 {
-                    for s in &mut self.slots {
-                        s.epoch = 0;
-                    }
-                    self.epoch = 1;
+            }
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                for s in &mut self.slots {
+                    s.epoch = 0;
                 }
+                self.epoch = 1;
             }
         }
     }
