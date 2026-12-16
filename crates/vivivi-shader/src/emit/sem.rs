@@ -2606,6 +2606,12 @@ impl Sem<'_> {
             return m;
         }
         let zero = o.shader().m.f32(0);
+        // If either source is a literal ±0.0, legacy multiply is unconditionally +0.0
+        // (even against ±Inf or NaN).
+        let is_lit_zero = |v: V| o.shader_ref().m.float_bits(v).is_some_and(|b| (b & 0x7FFF_FFFF) == 0);
+        if is_lit_zero(a) || is_lit_zero(b) {
+            return zero;
+        }
         if super::lower::mul_legacy_min() {
             // One compare ([`mul_legacy_min`], larp-amd #833): a normal constant source is
             // never 0 (`K × ±0` is still +0 by the other's compare, `K × ±inf` and `K × NaN`
@@ -2618,6 +2624,11 @@ impl Sem<'_> {
             let finite_nonzero = |v: V| o.shader_ref().m.float_bits(v).map(f32::from_bits).is_some_and(f32::is_normal);
             let z = match (finite_nonzero(a), finite_nonzero(b)) {
                 (true, true) => return m,
+                // Under `VIVIVI_SHADER_SEM=1`/`max` (`sem_max_here()`, which already relaxes
+                // signed-zero ordering on RDNA 2), a normal constant operand can never produce
+                // `0 * Inf` or `0 * NaN`: plain `fmul` matches on every non-zero value and
+                // differs only in `-0.0` vs `+0.0`.
+                (true, false) | (false, true) if super::lower::sem_max_here() => return m,
                 (true, false) => o.shader().m.cmp(c, pred::OEQ, b, zero),
                 (false, true) => o.shader().m.cmp(c, pred::OEQ, a, zero),
                 (false, false) => {

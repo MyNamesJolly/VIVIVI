@@ -435,6 +435,17 @@ impl KnownSet {
     }
 }
 
+/// Dominator-safe cache scope for per-block descriptor loads (`t252` table lists,
+/// `t253` view shifts, strides, handles, constant views): `Chain(id)` persists across
+/// `begin_guarded`/`end_guarded` diamond splits on an unconditional spine, whereas
+/// `Block(b)` falls back to a single DXIL block inside guarded sub-branches or
+/// cross-block hoists.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CacheScope {
+    Chain(usize),
+    Block(usize),
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -508,16 +519,35 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    handles: HashMap<(CacheScope, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
-    /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
-    strides: HashMap<(usize, Site, u8), V>,
+    /// ([`super::shader::SLOT_STRIDES`]), by scope and descriptor load.
+    strides: HashMap<(CacheScope, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
-    /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
-    shifts: HashMap<(usize, Site, u8), V>,
+    /// ([`super::shader::SLOT_SHIFTS`]), by scope and descriptor load.
+    shifts: HashMap<(CacheScope, Site, u8), V>,
+    /// Cached `heap_index` (`t252` table-list loads) by scope and descriptor load,
+    /// plus value-keyed CSE across distinct `s_load` sites that compute the same `(root, base, offset, soffset)`.
+    heap_indices: HashMap<(CacheScope, Site, u8, bool), V>,
+    heap_slot_cse: HashMap<(CacheScope, u8, V, u32, Option<V>, bool), V>,
+    /// Value-keyed CSE for `listed_shift` (`t253`) so distinct `s_load` sites resolving to the
+    /// same `index: V` share a single guarded `t253` load.
+    shift_by_index: HashMap<(CacheScope, bool, V), V>,
+    /// Cross-block dominator caches for read-only `t252` (`heap_index`) and `t253` (`view_shift`)
+    /// emitted on the unconditional spine of an IR block (`span.is_none() && guard_depth == 0`).
+    ir_heap_indices: HashMap<(usize, Site, u8, bool), V>,
+    ir_heap_slot_cse: HashMap<(usize, u8, V, u32, Option<V>, bool), V>,
+    ir_shifts: HashMap<(usize, Site, u8), V>,
+    ir_shift_by_index: HashMap<(usize, bool, V), V>,
+    /// Linear-chain tracker so `begin_guarded`/`end_guarded` splits keep sharing caches.
+    chain_id: usize,
+    chain_block: usize,
+    guard_depth: u32,
+    /// Immediate dominator per console IR block (for cross-block `t252`/`t253` reuse).
+    idom: Vec<usize>,
     /// The handle and first byte of a table's constant view
-    /// ([`Self::table_constants`]), by block and descriptor load.
-    constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// ([`Self::table_constants`]), by scope and descriptor load.
+    constants: HashMap<(CacheScope, Site, u8), (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -4151,6 +4181,17 @@ impl<'a> Lower<'a> {
             handles: HashMap::default(),
             strides: HashMap::default(),
             shifts: HashMap::default(),
+            heap_indices: HashMap::default(),
+            heap_slot_cse: HashMap::default(),
+            shift_by_index: HashMap::default(),
+            ir_heap_indices: HashMap::default(),
+            ir_heap_slot_cse: HashMap::default(),
+            ir_shifts: HashMap::default(),
+            ir_shift_by_index: HashMap::default(),
+            chain_id: 0,
+            chain_block: 0,
+            guard_depth: 0,
+            idom: Vec::new(),
             constants: HashMap::default(),
             edges: HashMap::default(),
             exported: vec![false; p.blocks.len()],
@@ -4832,6 +4873,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.idom = crate::ir::idoms(&p.blocks, &order, &self.rpo);
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -4872,6 +4914,7 @@ impl<'a> Lower<'a> {
             self.ways = crate::ir::ways(p);
         }
         self.cur = self.s.entry;
+        self.start_chain();
         if self.v2 {
             self.v2_start().map_err(|w| unsupported(0, w))?;
         }
@@ -4890,6 +4933,7 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.start_chain();
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -7502,6 +7546,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, Term::CondBr(live, then, join));
         self.span = Some(Span { head: self.cur, join, written: Vec::new() });
         self.cur = then;
+        self.start_chain();
     }
 
     /// Ends the open [`Span`], if any: what its loads wrote is, from here on, what they
@@ -7511,6 +7556,7 @@ impl<'a> Lower<'a> {
         let tail = self.cur;
         self.s.m.terminate(tail, Term::Br(span.join));
         self.cur = span.join;
+        self.start_chain();
         for (v, other) in span.written {
             let inside = match self.vals.get(&v) {
                 Some(&Val::I32(x)) | Some(&Val::Bit(x)) => x,
@@ -7853,6 +7899,23 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn start_chain(&mut self) {
+        self.chain_id += 1;
+        self.chain_block = self.cur;
+    }
+
+    fn current_scope(&self) -> CacheScope {
+        if self.cur == self.chain_block {
+            CacheScope::Chain(self.chain_id)
+        } else {
+            CacheScope::Block(self.cur)
+        }
+    }
+
+    fn on_ir_spine(&self) -> bool {
+        self.cur == self.chain_block && self.span.is_none()
+    }
+
     /// Starts code only the lanes where `guard` holds run (a store under a
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
@@ -7861,6 +7924,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
         self.cur = then;
+        self.guard_depth += 1;
         Some((head, join))
     }
 
@@ -7872,6 +7936,10 @@ impl<'a> Lower<'a> {
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        self.guard_depth -= 1;
+        if self.guard_depth == 0 && head == self.chain_block {
+            self.chain_block = join;
+        }
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -10124,7 +10192,12 @@ impl<'a> Lower<'a> {
                     Some(t) if self.v2 && v2_handles_once() && !self.s.pixel && load.0 != self.cur_ir => t,
                     _ => self.cur,
                 };
-                let key = (at, *load, *first, sampler, props);
+                let scope = if at == self.cur {
+                    self.current_scope()
+                } else {
+                    CacheScope::Block(at)
+                };
+                let key = (scope, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
@@ -10440,7 +10513,7 @@ impl<'a> Lower<'a> {
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let key = (self.current_scope(), *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
                 }
@@ -10468,7 +10541,7 @@ impl<'a> Lower<'a> {
         let at = self.s.m.select(c, in_heap, offset, zero);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
-            self.constants.insert((c, *load, *first), (h, at));
+            self.constants.insert((self.current_scope(), *load, *first), (h, at));
         }
         Ok(Some((h, at)))
     }
@@ -10657,7 +10730,7 @@ impl<'a> Lower<'a> {
         if !heap {
             return Ok(None);
         }
-        let key = (self.cur, *load, *first);
+        let key = (self.current_scope(), *load, *first);
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
         }
@@ -10698,13 +10771,30 @@ impl<'a> Lower<'a> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
-                if let Some(&v) = self.shifts.get(&key) {
+                let scope = self.current_scope();
+                if let Some(&v) = self.shifts.get(&(scope, *load, *first)) {
                     return Ok(Some(v));
                 }
+                if self.cur == self.chain_block {
+                    let mut dom = self.cur_ir;
+                    for _ in 0..16 {
+                        if let Some(&v) = self.ir_shifts.get(&(dom, *load, *first)) {
+                            return Ok(Some(v));
+                        }
+                        let next = self.idom.get(dom).copied().unwrap_or(usize::MAX);
+                        if next == dom || next == usize::MAX {
+                            break;
+                        }
+                        dom = next;
+                    }
+                }
+                let was_ir_spine = self.on_ir_spine();
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
-                self.shifts.insert((self.cur, *load, *first), v);
+                self.shifts.insert((self.current_scope(), *load, *first), v);
+                if was_ir_spine && self.on_ir_spine() {
+                    self.ir_shifts.insert((self.cur_ir, *load, *first), v);
+                }
                 return Ok(Some(v));
             }
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
@@ -10721,18 +10811,42 @@ impl<'a> Lower<'a> {
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
-        if !self.through_tables(src, false) {
-            return self.shift_at(index);
+        let through = self.through_tables(src, false);
+        let scope = self.current_scope();
+        if let Some(&v) = self.shift_by_index.get(&(scope, through, index)) {
+            return v;
         }
-        let (in_heap, _, offset) = self.in_heap(index);
-        // Skip the t253 (`view_shifts`) buffer load completely when `in_heap`
-        // holds (wave-uniform on table loads — 99%+ of table CBVs!).
-        let one = self.s.m.bool(true);
-        let not_in_heap = self.s.m.bin(self.cur, Bin::Xor, in_heap, one);
-        let at = self.begin_guarded(Some(not_in_heap));
-        let shift = self.shift_at(index);
-        let out = self.end_guarded(at, &[(shift, offset)]);
-        out[0]
+        if self.cur == self.chain_block {
+            let mut dom = self.cur_ir;
+            for _ in 0..16 {
+                if let Some(&v) = self.ir_shift_by_index.get(&(dom, through, index)) {
+                    return v;
+                }
+                let next = self.idom.get(dom).copied().unwrap_or(usize::MAX);
+                if next == dom || next == usize::MAX {
+                    break;
+                }
+                dom = next;
+            }
+        }
+        let was_ir_spine = self.on_ir_spine();
+        let out = if !through {
+            self.shift_at(index)
+        } else {
+            let (in_heap, _, offset) = self.in_heap(index);
+            // Skip the t253 (`view_shifts`) buffer load completely when `in_heap`
+            // holds (wave-uniform on table loads — 99%+ of table CBVs!).
+            let one = self.s.m.bool(true);
+            let not_in_heap = self.s.m.bin(self.cur, Bin::Xor, in_heap, one);
+            let at = self.begin_guarded(Some(not_in_heap));
+            let shift = self.shift_at(index);
+            self.end_guarded(at, &[(shift, offset)])[0]
+        };
+        self.shift_by_index.insert((self.current_scope(), through, index), out);
+        if was_ir_spine && self.on_ir_spine() {
+            self.ir_shift_by_index.insert((self.cur_ir, through, index), out);
+        }
+        out
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -10857,6 +10971,23 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        let scope = self.current_scope();
+        if let Some(&v) = self.heap_indices.get(&(scope, load, first, sampler)) {
+            return Ok(v);
+        }
+        if self.cur == self.chain_block {
+            let mut dom = self.cur_ir;
+            for _ in 0..16 {
+                if let Some(&v) = self.ir_heap_indices.get(&(dom, load, first, sampler)) {
+                    return Ok(v);
+                }
+                let next = self.idom.get(dom).copied().unwrap_or(usize::MAX);
+                if next == dom || next == usize::MAX {
+                    break;
+                }
+                dom = next;
+            }
+        }
         let a = *self
             .scalar
             .get(&load)
@@ -10880,17 +11011,50 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
-        let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
-        addr = self.s.m.bin(c, Bin::Add, addr, k);
-        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-            let so = self.operand(li, soffset)?;
+        let base_v = self.i32_of(base)?;
+        let const_off = (*offset as u32).wrapping_add(4 * u32::from(first));
+        let so_v = if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            Some(self.operand(li, soffset)?)
+        } else {
+            None
+        };
+        let root_tag = match root {
+            RootType::Table => 0u8,
+            RootType::ResourceHeap => 1,
+            RootType::SamplerHeap => 2,
+            _ => 3,
+        };
+        if let Some(&v) = self.heap_slot_cse.get(&(scope, root_tag, base_v, const_off, so_v, sampler)) {
+            self.heap_indices.insert((scope, load, first, sampler), v);
+            return Ok(v);
+        }
+        if self.cur == self.chain_block {
+            let mut dom = self.cur_ir;
+            for _ in 0..16 {
+                if let Some(&v) = self.ir_heap_slot_cse.get(&(dom, root_tag, base_v, const_off, so_v, sampler)) {
+                    self.heap_indices.insert((scope, load, first, sampler), v);
+                    return Ok(v);
+                }
+                let next = self.idom.get(dom).copied().unwrap_or(usize::MAX);
+                if next == dom || next == usize::MAX {
+                    break;
+                }
+                dom = next;
+            }
+        }
+        let k = self.s.m.i32(const_off);
+        let mut addr = self.s.m.bin(c, Bin::Add, base_v, k);
+        if let Some(so) = so_v {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        Ok(self.heap_slot(root, addr, sampler))
+        let v = self.heap_slot(root, addr, sampler);
+        self.heap_indices.insert((scope, load, first, sampler), v);
+        self.heap_slot_cse.insert((scope, root_tag, base_v, const_off, so_v, sampler), v);
+        if self.on_ir_spine() {
+            self.ir_heap_indices.insert((self.cur_ir, load, first, sampler), v);
+            self.ir_heap_slot_cse.insert((self.cur_ir, root_tag, base_v, const_off, so_v, sampler), v);
+        }
+        Ok(v)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
