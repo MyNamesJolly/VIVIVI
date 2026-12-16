@@ -565,6 +565,13 @@ impl Live {
         self.0
     }
 
+    /// Detaches and returns this state's live serial (0 if not live) so the
+    /// caller can end many states in one [`end_batch`] call under a single
+    /// `ORDER` lock acquisition.
+    pub(crate) fn take_serial(&mut self) -> u64 {
+        std::mem::replace(&mut self.0, 0)
+    }
+
     /// It is live no more: what ended and waited only for it is given back.
     pub(crate) fn end(&mut self) {
         if self.0 == 0 {
@@ -578,6 +585,24 @@ impl Live {
         self.0 = 0;
         let_go(ready);
     }
+}
+
+/// Ends a batch of live serials (from [`Live::take_serial`]) under one
+/// `ORDER` lock acquisition.
+pub(crate) fn end_batch(serials: &[u64]) {
+    if serials.is_empty() {
+        return;
+    }
+    let ready = {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        for &s in serials {
+            if s != 0 {
+                order.live.remove(&s);
+            }
+        }
+        order.ready()
+    };
+    let_go(ready);
 }
 
 impl Drop for Live {

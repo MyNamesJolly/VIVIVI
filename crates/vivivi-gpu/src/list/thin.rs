@@ -1557,7 +1557,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             let back = unsafe { &mut *list.cast_mut().cast::<List>() };
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
             if back.host.is_some() && !skip {
-                back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
+                // SAFETY: this thread exclusively translates `back`.
+                unsafe { back.with_state_mut(|s| s.upload_block(place, size)) };
             }
             continue;
         }
@@ -1879,6 +1880,8 @@ mod upload_tests {
             uploads: Default::default(),
             host: None,
             state: Default::default(),
+            #[cfg(debug_assertions)]
+            state_busy: std::sync::atomic::AtomicBool::new(false),
             earlier: Vec::new(),
             gate: Vec::new(),
             taken: std::sync::atomic::AtomicBool::new(false),

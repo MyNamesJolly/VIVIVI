@@ -1534,8 +1534,8 @@ impl HostHeap {
                 self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        for old in old {
-            crate::host::retire(old);
+        if !old.is_empty() {
+            crate::host::retire_release(0, old);
         }
     }
 
@@ -1661,6 +1661,15 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_unheld(index, buffer, offset, len);
+        self.keep_shown(index, buffer);
+    }
+
+    /// As [`Self::raw_at`], without retaining `buffer` in the heap's `kept`
+    /// table: for buffers the caller's host list already keeps alive until
+    /// after GPU completion (e.g. per-list scratch chunks), avoiding flipping
+    /// `dynamic_kept` and scanning `kept` on every dynamic slot release.
+    pub(crate) fn raw_at_unheld(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1678,7 +1687,6 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads

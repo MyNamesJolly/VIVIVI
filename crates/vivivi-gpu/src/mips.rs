@@ -792,8 +792,6 @@ mod ahead {
         }
         type Shared = (Mutex<VecDeque<Job>>, Condvar);
         static POOL: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
-        static PACE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static PACE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let pool = POOL.get_or_init(|| {
             let shared: Arc<Shared> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
             let mut spawned = 0usize;

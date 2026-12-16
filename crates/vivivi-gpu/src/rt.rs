@@ -2250,7 +2250,7 @@ mod rehydrate_cache {
 
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-    use super::{ALLOW_COMPACTION, Job, Lease, Range, describe, header, pool_bytes};
+    use super::{ALLOW_COMPACTION, Job, Lease, Range, pool_bytes};
 
     const MAX_CACHE_MB: u64 = 2048;
     /// Individual BLASes above 2 MiB are usually unique terrain/world chunks that would
@@ -2392,23 +2392,20 @@ mod rehydrate_cache {
 
     /// Computes an exact input-content key for a static bottom-level rehydrate job by
     /// hashing its flags, geometry descriptions, transforms, and all unwritten VB/IB bytes.
-    /// Returns `None` if caching is disabled, the job is ineligible, or any input range
-    /// touches GPU-written/taken memory or exceeds the hash size cap.
-    pub(super) fn key_for(job: &Job, inputs: u64) -> Option<[u8; 32]> {
+    /// Reuses `job.geom_inputs` parsed once during `job_with_copies` instead of re-reading
+    /// title descriptor memory. Returns `None` if caching is disabled, the job is ineligible,
+    /// or any input range touches GPU-written/taken memory or exceeds the hash size cap.
+    pub(super) fn key_for(job: &Job) -> Option<[u8; 32]> {
         if budget_bytes() == 0 {
             return None;
         }
         if job.top
             || job.count == 0
             || job.geometries.is_empty()
+            || job.geom_inputs.len() != job.geometries.len()
             || (job.flags & 0x1 != 0)
             || (job.flags & ALLOW_COMPACTION != 0)
         {
-            INELIGIBLE.fetch_add(1, Relaxed);
-            return None;
-        }
-        let h = header(inputs).ok()?;
-        if h.top || h.count as usize != job.geometries.len() {
             INELIGIBLE.fetch_add(1, Relaxed);
             return None;
         }
@@ -2416,7 +2413,7 @@ mod rehydrate_cache {
         hasher.update(b"vivivi-rt-rehydrate-v3");
         hasher.update(&(job.flags & !0x20).to_le_bytes());
         hasher.update(&job.count.to_le_bytes());
-        for (i, g) in job.geometries.iter().enumerate() {
+        for (g, d) in job.geometries.iter().zip(&job.geom_inputs) {
             // SAFETY: triangle descriptions (`describe` makes only those).
             let t = unsafe { &g.Anonymous.Triangles };
             hasher.update(&(g.Flags.0 as u32).to_le_bytes());
@@ -2426,7 +2423,6 @@ mod rehydrate_cache {
             hasher.update(&t.VertexCount.to_le_bytes());
             hasher.update(&t.VertexBuffer.StrideInBytes.to_le_bytes());
 
-            let d = describe(h.descs + i as u64 * 56, 0).ok()?;
             hasher.update(&d.vertex_format.to_le_bytes());
             hasher.update(&d.stride.to_le_bytes());
             hasher.update(&d.vertices.to_le_bytes());
@@ -2789,6 +2785,20 @@ fn job_triangles(job: &Job) -> u64 {
         .sum()
 }
 
+/// Parsed title geometry metadata retained on [`Job`] so `rehydrate_cache::key_for`
+/// can hash inputs directly without re-reading descriptor memory.
+#[derive(Clone, Copy)]
+struct GeomInputs {
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride: u64,
+    swap: bool,
+}
+
 /// One structure of a call, as the host builds it.
 struct Job {
     dest: u64,
@@ -2799,6 +2809,8 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// Bottom level: parsed title geometry metadata (parallel to `geometries`).
+    geom_inputs: Vec<GeomInputs>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
     decodes: Vec<(usize, (u64, u64), u32, bool)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
@@ -2984,54 +2996,122 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let over = map().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
     marks::add(marks::OVER, over as u64);
-    for (i, d, dest) in dests {
-        let copies_before = COPIES.with(|c| c.borrow().len());
-        if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
-            let cpu_hdr = if cpu.is_null() { 0 } else { read::<u64>(cpu as u64 + 8 * i).unwrap_or(0) };
-            size_job(ready, &mut job);
-            // Check prebuild size cap BEFORE BLAKE3-hashing geometry inputs so >2 MiB
-            // BLASes that cannot enter the cache do not waste CPU hashing their VBs/IBs.
-            if job.info.ResultDataMaxSizeInBytes > 0
-                && job.info.ResultDataMaxSizeInBytes <= rehydrate_cache::MAX_CACHED_BLAS_BYTES
-                && let Some(key) = rehydrate_cache::key_for(&job, d + 8)
-            {
-                if let Some(hit) = rehydrate_cache::lookup(&key) {
-                    COPIES.with(|c| c.borrow_mut().truncate(copies_before));
-                    let mut m = map();
-                    let m = m.get_or_insert_with(BTreeMap::new);
-                    put(
-                        m,
-                        dest,
-                        Structure {
-                            resource: hit.resource,
-                            gpu: hit.gpu,
-                            size: hit.size,
-                            lease: Some(hit.lease),
-                            span: None,
-                            top: false,
-                            updatable: false,
-                            holds: None,
-                            range: hit.range,
-                            ranges: None,
-                            compactable: false,
-                            compacted: None,
-                            updated: None,
-                            shared: true,
-                        },
-                    );
-                    #[cfg(feature = "diagnostics")]
-                    with(&MADE, |m| {
-                        m.insert(dest, Made { how: "rehydrated (cached)".to_owned(), geometries: Vec::new() });
-                    });
-                    continue;
-                }
-                job.cache_key = Some(key);
+    // Prepare jobs (geometry parse + D3D12 prebuild info + BLAKE3 cache key).
+    // On streaming bursts (count >= 4), fan out across `shadow::wide_run` so
+    // VB/IB hashing and `GetRaytracingAccelerationStructurePrebuildInfo` run
+    // across CPU cores instead of stalling a single render thread for 30–50 ms.
+    struct Prepared {
+        i: u64,
+        d: u64,
+        dest: u64,
+        cpu_hdr: u64,
+        job: Job,
+        key: Option<[u8; 32]>,
+        copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    }
+    // SAFETY: `Job` holds only plain D3D12 descriptor structs, `Arc<Shadow>`, and
+    // free-threaded COM handles (`block` is `None` here).
+    unsafe impl Send for Prepared {}
+
+    let cpu_addr = cpu as u64;
+    let prep_one = move |i: u64, d: u64, dest: u64| -> Option<Prepared> {
+        let mut local_copies = Vec::new();
+        let mut job = job_with_copies(dest, d + 8, &mut local_copies)?;
+        job.flags &= !0x20;
+        let cpu_hdr = if cpu_addr == 0 { 0 } else { read::<u64>(cpu_addr + 8 * i).unwrap_or(0) };
+        size_job(ready, &mut job);
+        let key = if job.info.ResultDataMaxSizeInBytes > 0
+            && job.info.ResultDataMaxSizeInBytes <= rehydrate_cache::MAX_CACHED_BLAS_BYTES
+        {
+            rehydrate_cache::key_for(&job)
+        } else {
+            None
+        };
+        Some(Prepared { i, d, dest, cpu_hdr, job, key, copies: local_copies })
+    };
+
+    let prepared: Vec<Prepared> = if dests.len() >= 4 {
+        let chunks = dests.len().min(6);
+        let per = dests.len().div_ceil(chunks);
+        let results: Arc<Vec<Mutex<Vec<Prepared>>>> =
+            Arc::new((0..chunks).map(|_| Mutex::new(Vec::new())).collect());
+        let dests = Arc::new(dests);
+        let mut work: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(chunks);
+        for chunk in 0..chunks {
+            let start = chunk * per;
+            if start >= dests.len() {
+                break;
             }
-            mark_rehydrate(&job, d, cpu_hdr);
+            let end = (start + per).min(dests.len());
+            let dests = Arc::clone(&dests);
+            let results = Arc::clone(&results);
+            work.push(Box::new(move || {
+                let mut out = Vec::with_capacity(end - start);
+                for &(i, d, dest) in &dests[start..end] {
+                    if let Some(p) = prep_one(i, d, dest) {
+                        out.push(p);
+                    }
+                }
+                *results[chunk].lock().unwrap_or_else(|e| e.into_inner()) = out;
+            }));
+        }
+        crate::shadow::wide_run(work);
+        let mut all = Vec::with_capacity(dests.len());
+        for slot in results.iter() {
+            all.extend(std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner())));
+        }
+        all
+    } else {
+        dests.into_iter().filter_map(|(i, d, dest)| prep_one(i, d, dest)).collect()
+    };
+
+    let mut cached_hits: Vec<(u64, rehydrate_cache::Hit)> = Vec::new();
+    for Prepared { i, d, dest, cpu_hdr, mut job, key, copies } in prepared {
+        if let Some(k) = key {
+            if let Some(hit) = rehydrate_cache::lookup(&k) {
+                cached_hits.push((dest, hit));
+                continue;
+            }
+            job.cache_key = Some(k);
+        }
+        if !copies.is_empty() {
+            COPIES.with(|c| c.borrow_mut().extend(copies));
+        }
+        mark_rehydrate(&job, d, cpu_hdr);
+        #[cfg(feature = "diagnostics")]
+        leaf_flags(&job, d, cpu_addr, i);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = i;
+        jobs.push(job);
+    }
+    if !cached_hits.is_empty() {
+        let mut m = map();
+        let m = m.get_or_insert_with(BTreeMap::new);
+        for (dest, hit) in cached_hits {
+            put(
+                m,
+                dest,
+                Structure {
+                    resource: hit.resource,
+                    gpu: hit.gpu,
+                    size: hit.size,
+                    lease: Some(hit.lease),
+                    span: None,
+                    top: false,
+                    updatable: false,
+                    holds: None,
+                    range: hit.range,
+                    ranges: None,
+                    compactable: false,
+                    compacted: None,
+                    updated: None,
+                    shared: true,
+                },
+            );
             #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
-            jobs.push(job);
+            with(&MADE, |made| {
+                made.insert(dest, Made { how: "rehydrated (cached)".to_owned(), geometries: Vec::new() });
+            });
         }
     }
     record(list, jobs, true);
@@ -3206,6 +3286,21 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
 fn job(dest: u64, inputs: u64) -> Option<Job> {
+    let mut copies = Vec::new();
+    let job = job_with_copies(dest, inputs, &mut copies)?;
+    if !copies.is_empty() {
+        COPIES.with(|c| c.borrow_mut().extend(copies));
+    }
+    Some(job)
+}
+
+/// As [`job`], appending referenced host copies to `copies_out` instead of TLS `COPIES` so
+/// batches can run across worker threads.
+fn job_with_copies(
+    dest: u64,
+    inputs: u64,
+    copies_out: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         map().as_mut().and_then(|m| gone(m, dest));
@@ -3222,6 +3317,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         flags,
         count,
         geometries: Vec::new(),
+        geom_inputs: Vec::new(),
         decodes: Vec::new(),
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -3264,13 +3360,16 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 job.described = d;
             }
         }
-        COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
+        copies_out.push((copy, at, len));
         return Some(job);
     }
+    let cap = count.min(MOST_GEOMETRIES) as usize;
+    job.geometries.reserve(cap);
+    job.geom_inputs.reserve(cap);
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
+            Ok((g, geom_in, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap));
                 }
@@ -3283,6 +3382,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                     job.transforms.push((job.geometries.len(), at, bytes));
                 }
                 job.geometries.push(g);
+                job.geom_inputs.push(geom_in);
                 #[cfg(feature = "diagnostics")]
                 job.sources.push(seen);
                 #[cfg(not(feature = "diagnostics"))]
@@ -3291,7 +3391,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             Err(r) => return refuse(r),
         }
     }
-    COPIES.with(|c| c.borrow_mut().extend(copies));
+    copies_out.extend(copies);
     Some(job)
 }
 
@@ -3558,6 +3658,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
+        GeomInputs,
         Option<((u64, u64), u32, bool)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
@@ -3661,7 +3762,17 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    let geom_in = GeomInputs {
+        index_format,
+        vertex_format,
+        indices,
+        vertices,
+        ib,
+        vb,
+        stride,
+        swap,
+    };
+    Ok((desc, geom_in, decode, positions, transform_bytes, seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
