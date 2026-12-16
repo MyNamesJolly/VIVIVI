@@ -519,7 +519,11 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
+    // An `Ended::Set` holds an entire staged table (up to tens of thousands of
+    // views whose drop nulls every slot via Create*View). Counting it as a
+    // single item lets 1-31 sets run synchronously on `vivivi-land`, stalling
+    // flight landings for 10-40 ms. Always offload any batch containing a set.
+    if ready.len() >= REAPED_FROM || ready.iter().any(|e| matches!(e, Ended::Set(_))) {
         crate::host::reap_now(0, ready);
     } else {
         drop(ready);

@@ -619,16 +619,16 @@ fn memo_slots() -> usize {
         let asked = std::env::var("VIVIVI_MEMO_SLOTS").ok().and_then(|v| v.trim().parse::<usize>().ok());
         match asked {
             Some(n) if n.is_power_of_two() && (64..=4096).contains(&n) => {
-                if n != 64 {
+                if n != 512 {
                     tracing::info!(slots = n, "draws: the state's memo of host copies has this many slots (VIVIVI_MEMO_SLOTS)");
                 }
                 n
             }
             Some(_) => {
-                tracing::warn!("VIVIVI_MEMO_SLOTS: not a power of two from 64 to 4096, the memo keeps 64 slots");
-                64
+                tracing::warn!("VIVIVI_MEMO_SLOTS: not a power of two from 64 to 4096, the memo keeps 512 slots");
+                512
             }
-            None => 64,
+            None => 512,
         }
     })
 }
@@ -1257,9 +1257,11 @@ fn list_counts() -> bool {
 fn carry_moved() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VIVIVI_CARRY_MOVED").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("descriptor tables: lists are built from the list before across a move of staged slots (VIVIVI_CARRY_MOVED=1)");
+        let on = !std::env::var("VIVIVI_CARRY_MOVED").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        });
+        if !on {
+            tracing::info!("descriptor tables: carry across staged slot moves disabled (VIVIVI_CARRY_MOVED=0)");
         }
         on
     })
@@ -1951,7 +1953,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            count_constants_in_place();
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -2056,6 +2058,40 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Thread-local batching for hot per-draw/per-CBV global counters so 8
+/// recording threads do not bounce two shared cache lines ~35k times/frame.
+#[inline]
+fn count_drawn() {
+    thread_local! {
+        static LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    LOCAL.with(|c| {
+        let n = c.get() + 1;
+        if n >= 64 {
+            c.set(0);
+            DRAWN.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
+
+#[inline]
+fn count_constants_in_place() {
+    thread_local! {
+        static LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    LOCAL.with(|c| {
+        let n = c.get() + 1;
+        if n >= 64 {
+            c.set(0);
+            crate::host::CONSTANTS_IN_PLACE.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -2469,11 +2505,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.offset(address) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -4114,9 +4146,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`vivivi_shader::emit::USER_VIEW_BIAS`).
@@ -4192,9 +4222,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -5647,7 +5675,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    count_drawn();
                     true
                 }
                 Err(_) => false,
@@ -7173,7 +7201,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7347,7 +7375,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7588,7 +7616,7 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         true
     }

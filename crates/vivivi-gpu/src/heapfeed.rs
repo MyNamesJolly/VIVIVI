@@ -1053,11 +1053,15 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 
 /// `VIVIVI_FEED_DIRECT`'s value: on for `1`, `on` or `true`.
 fn direct_switch(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    match value {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | ""),
+    }
 }
 
-/// `VIVIVI_FEED_DIRECT=1`: the mapped heap is written at announcements without
-/// the feed's lock ([`written_direct`]); unset, under it, as before. Read once.
+/// `VIVIVI_FEED_DIRECT`: the mapped heap is written at announcements without
+/// the feed's lock ([`written_direct`]) by default when ReBAR GPU upload is
+/// mapped; `0`/`off`/`false` reverts to taking the feed's lock. Read once.
 fn direct_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| direct_switch(std::env::var("VIVIVI_FEED_DIRECT").ok().as_deref()))
@@ -1129,7 +1133,14 @@ static DIRECT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// them whole.
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let set = stripes(a, b);
-    let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
+    let count: usize = set.iter().map(|w| w.count_ones() as usize).sum();
+    let mut inline: [Option<std::sync::MutexGuard<'static, ()>>; 8] = [const { None }; 8];
+    let mut overflow: Vec<std::sync::MutexGuard<'static, ()>> = if count > inline.len() {
+        Vec::with_capacity(count - inline.len())
+    } else {
+        Vec::new()
+    };
+    let mut inline_len = 0usize;
     let mut waited: Option<std::time::Instant> = None;
     for i in stripe_order(set) {
         let guard = match STRIPES[i].try_lock() {
@@ -1140,7 +1151,12 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
                 STRIPES[i].lock().unwrap_or_else(|e| e.into_inner())
             }
         };
-        guards.push(guard);
+        if inline_len < inline.len() {
+            inline[inline_len] = Some(guard);
+            inline_len += 1;
+        } else {
+            overflow.push(guard);
+        }
     }
     DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     if let Some(began) = waited {
@@ -1149,7 +1165,8 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     }
     write((base + a) as *mut u8);
     crate::host::drain_write_combined();
-    drop(guards);
+    drop(overflow);
+    drop(inline);
 }
 
 /// [`written`] with `VIVIVI_FEED_DIRECT`: title memory `[address, end)`, cut to
@@ -2490,13 +2507,13 @@ mod tests {
 
     #[test]
     fn heapfeed_direct_switch() {
+        assert!(direct_switch(None));
         for on in ["1", "on", "ON", "true", " TRUE "] {
             assert!(direct_switch(Some(on)), "{on}");
         }
-        for off in ["0", "", "off", "yes", "2"] {
+        for off in ["0", "", "off", "OFF", "false", " FALSE "] {
             assert!(!direct_switch(Some(off)), "{off}");
         }
-        assert!(!direct_switch(None));
     }
 
     fn set_of(a: usize, b: usize) -> Vec<usize> {

@@ -9939,24 +9939,25 @@ impl Host {
             // console's GPU reads them when the list runs.
             // Each object goes up once a submission however many of its lists used it: every
             // upload lands ahead of all of them and reads the same title memory.
-            let mut sent_objects = std::collections::HashSet::new();
+            let mut sent_objects: Option<std::collections::HashSet<*const crate::bufobj::Object>> = None;
             for l in runs.iter() {
                 // Diagnostics: the list's uses of textures against the title's
                 // barriers, in the order of submission.
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::submitted(l);
                 let used = l.take_open_uses();
-                for object in used.iter().filter(|o| o.in_class()) {
-                    if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                        continue;
-                    }
-                    crate::bufobj::lock_event(object);
-                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                        crate::bufobj::sent_at_submission(object.len as u64);
-                    }
-                }
-                #[cfg(feature = "diagnostics")]
                 if !used.is_empty() {
+                    for object in used.iter().filter(|o| o.in_class()) {
+                        let set = sent_objects.get_or_insert_with(std::collections::HashSet::new);
+                        if !set.insert(std::sync::Arc::as_ptr(object)) {
+                            continue;
+                        }
+                        crate::bufobj::lock_event(object);
+                        if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                            crate::bufobj::sent_at_submission(object.len as u64);
+                        }
+                    }
+                    #[cfg(feature = "diagnostics")]
                     crate::bufobj::submitting(used);
                 }
             }
@@ -10696,6 +10697,15 @@ impl HostList {
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
 
+    /// Exclusive-access [`HostList::release`] for detached lists being recycled
+    /// on `vivivi-land`: avoids locking all 11 internal mutexes via `get_mut()`,
+    /// and returns the bytes of scratch chunks still held (0 after `give_chunks`).
+    pub(crate) fn release_mut(&mut self) -> u64 {
+        self.clear_mut();
+        *self.leases.get_mut().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        0
+    }
+
     /// Whether the list was given back ([`HostList::release`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
@@ -10766,6 +10776,40 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+    }
+
+    /// Exclusive-access [`HostList::clear`], skipping mutex lock/unlock on every
+    /// field when the caller owns `&mut HostList`.
+    fn clear_mut(&mut self) {
+        self._alive.used();
+        *self.id.get_mut() = fresh_id();
+        self.deferred.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        for held in &mut self.held_lately {
+            *held.get_mut() = 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::texlevels::reset(std::ptr::from_ref(self) as usize);
+        crate::query::reset(self);
+        self.zones.reset();
+        self.named.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.away.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.has_away.get_mut() = false;
+        *self.has_barrier.get_mut() = false;
+        *self.dirty.get_mut() = false;
+        self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.pass_state.get_mut() = false;
+        self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.repeat.get_mut() = 0;
+        *self.hudless.get_mut() = 0;
+        if let Some(c) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            (c.1, c.2) = (0, false);
+        }
+        self.notes.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        let scratch = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
+        (scratch.current, scratch.used) = (0, 0);
+        give_chunks(std::mem::take(&mut scratch.chunks));
     }
 
     /// A command of the title's about to be recorded uses title texture
