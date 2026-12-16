@@ -642,6 +642,9 @@ pub(crate) fn close(list: &crate::host::HostList) {
 
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    if !list.queries().touched.load(Ordering::Relaxed) {
+        return;
+    }
     let mut q = list.queries().state();
     if crate::vramlean::on() {
         give_back(std::mem::take(&mut q.chunks));

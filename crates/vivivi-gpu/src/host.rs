@@ -3783,11 +3783,56 @@ impl Deferred {
     }
 }
 
+/// Scratch chunk buffer returned by [`HostList::release_mut_batched`] so
+/// `list::recycle` flushes chunks, leases, and deferred COM drops once per landing.
+pub(crate) struct RecycleBatch {
+    chunks: Vec<(Chunk, u64)>,
+    leases: [Vec<std::sync::Arc<crate::allocators::Pooled>>; 2],
+    reap: Vec<Box<dyn std::any::Any + Send>>,
+    reap_bytes: usize,
+}
+
+impl RecycleBatch {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            chunks: Vec::with_capacity(cap),
+            leases: [Vec::new(), Vec::new()],
+            reap: Vec::with_capacity(cap),
+            reap_bytes: 0,
+        }
+    }
+
+    pub(crate) fn push_reap<T: Send + 'static>(&mut self, bytes: usize, item: T) {
+        self.reap_bytes = self.reap_bytes.saturating_add(bytes);
+        self.reap.push(Box::new(item));
+    }
+
+    pub(crate) fn reap_vec(&mut self) -> &mut Vec<Box<dyn std::any::Any + Send>> {
+        &mut self.reap
+    }
+
+    /// Flushes all accumulated chunks, allocator leases, and COM drops in one
+    /// batched pass (called once per landing instead of ~230x/frame).
+    pub(crate) fn flush(self) {
+        if !self.chunks.is_empty() {
+            give_chunks(self.chunks);
+        }
+        crate::allocators::free_batch(self.leases);
+        if !self.reap.is_empty() {
+            reap_now(self.reap_bytes, self.reap);
+        }
+    }
+}
+
 impl Deferred {
     /// What dropping it and taking a new one did, keeping the containers'
     /// capacity ([`Reuse`]): the counts of [`Drop`] first, then each field
     /// in the order of its declaration, the order they were dropped in.
     fn clear(&mut self) {
+        self.clear_into(None);
+    }
+
+    fn clear_into(&mut self, mut batch: Option<&mut RecycleBatch>) {
         let Deferred {
             copies,
             uploads,
@@ -3818,46 +3863,81 @@ impl Deferred {
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         let dropped_upload_bytes = *upload_bytes as usize;
         *upload_bytes = 0;
-        copies.reuse();
+        let has_com = !uploads.is_empty() || !kept.is_empty() || !backs.is_empty() || !held.is_empty();
         // Offload COM `Release()` storms (upload buffers, kept pipelines/heaps,
         // readback buffers, held boxed objects) from `vivivi-land` onto
-        // `vivivi-reaper` when a list holds substantial COM objects.
-        if uploads.len() + kept.len() + backs.len() + held.len() >= 4 || dropped_upload_bytes > 0 {
-            struct DeferredCom {
-                _uploads: Vec<ID3D12Resource>,
-                _kept: Vec<windows::core::IUnknown>,
-                _backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
-                _held: Vec<Box<dyn std::any::Any + Send>>,
+        // `vivivi-reaper` in one batch per landing.
+        if let Some(b) = batch.as_deref_mut() {
+            if has_com || dropped_upload_bytes > 0 {
+                struct DeferredCom {
+                    _uploads: Vec<ID3D12Resource>,
+                    _kept: Vec<windows::core::IUnknown>,
+                    _backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+                    _held: Vec<Box<dyn std::any::Any + Send>>,
+                }
+                // SAFETY: D3D12 COM objects are free-threaded and their submission has finished.
+                unsafe impl Send for DeferredCom {}
+                b.push_reap(
+                    dropped_upload_bytes,
+                    DeferredCom {
+                        _uploads: std::mem::take(uploads),
+                        _kept: std::mem::take(kept),
+                        _backs: std::mem::take(backs),
+                        _held: std::mem::take(held),
+                    },
+                );
             }
-            // SAFETY: D3D12 COM objects are free-threaded and their submission has finished.
-            unsafe impl Send for DeferredCom {}
-            reap_now(
-                dropped_upload_bytes,
-                DeferredCom {
-                    _uploads: std::mem::take(uploads),
-                    _kept: std::mem::take(kept),
-                    _backs: std::mem::take(backs),
-                    _held: std::mem::take(held),
-                },
-            );
+            if !copies.is_empty() {
+                b.push_reap(0, std::mem::take(copies));
+            }
+            if !copies_held.is_empty() {
+                b.push_reap(0, std::mem::take(copies_held));
+            }
+            if !wrote.is_empty() {
+                b.push_reap(0, std::mem::take(wrote));
+            }
+            if !open_uses.is_empty() {
+                b.push_reap(0, std::mem::take(open_uses));
+            }
         } else {
-            uploads.reuse();
-            kept.reuse();
-            backs.reuse();
-            held.reuse();
+            copies.reuse();
+            if uploads.len() + kept.len() + backs.len() + held.len() >= 4 || dropped_upload_bytes > 0 {
+                struct DeferredCom {
+                    _uploads: Vec<ID3D12Resource>,
+                    _kept: Vec<windows::core::IUnknown>,
+                    _backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+                    _held: Vec<Box<dyn std::any::Any + Send>>,
+                }
+                // SAFETY: D3D12 COM objects are free-threaded and their submission has finished.
+                unsafe impl Send for DeferredCom {}
+                reap_now(
+                    dropped_upload_bytes,
+                    DeferredCom {
+                        _uploads: std::mem::take(uploads),
+                        _kept: std::mem::take(kept),
+                        _backs: std::mem::take(backs),
+                        _held: std::mem::take(held),
+                    },
+                );
+            } else {
+                uploads.reuse();
+                kept.reuse();
+                backs.reuse();
+                held.reuse();
+            }
+            copies_held.reuse();
+            wrote.reuse();
+            open_uses.reuse();
         }
         kept_ids.reuse();
-        copies_held.reuse();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
-        wrote.reuse();
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
-        open_uses.reuse();
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
         heap_constants.reuse();
@@ -11136,11 +11216,17 @@ impl HostList {
     }
 
     /// Exclusive-access [`HostList::release`] for detached lists being recycled
-    /// on `vivivi-land`: avoids locking all 11 internal mutexes via `get_mut()`,
-    /// and returns the bytes of scratch chunks still held (0 after `give_chunks`).
-    pub(crate) fn release_mut(&mut self) -> u64 {
-        self.clear_mut();
-        *self.leases.get_mut().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+    /// on `vivivi-land`: collects scratch chunks, allocator leases, and COM/Arc
+    /// drops into `batch` so `SPARE`, `allocators::FREE`, and `reap_now` are
+    /// each touched ONCE per landing instead of ~230x/frame.
+    pub(crate) fn release_mut_batched(&mut self, batch: &mut RecycleBatch) -> u64 {
+        self.clear_mut_into(batch);
+        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
+        for slot in leases.iter_mut() {
+            if let Some(mut lease) = slot.take() {
+                lease.release_into(&mut batch.leases);
+            }
+        }
         0
     }
 
@@ -11220,12 +11306,12 @@ impl HostList {
         }
     }
 
-    /// Exclusive-access [`HostList::clear`], skipping mutex lock/unlock on every
-    /// field when the caller owns `&mut HostList`.
-    fn clear_mut(&mut self) {
+    /// Exclusive-access [`HostList::clear`], batching chunk returns and COM/Arc
+    /// drops into `batch`.
+    fn clear_mut_into(&mut self, batch: &mut RecycleBatch) {
         self._alive.used();
         *self.id.get_mut() = fresh_id();
-        self.deferred.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.deferred.get_mut().unwrap_or_else(|e| e.into_inner()).clear_into(Some(batch));
         for held in &mut self.held_lately {
             *held.get_mut() = 0;
         }
@@ -11233,8 +11319,14 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.get_mut().clear();
-        self.entries.get_mut().clear();
+        let named = self.named.get_mut();
+        if !named.is_empty() {
+            named.clear();
+        }
+        let entries = self.entries.get_mut();
+        if !entries.is_empty() {
+            entries.clear();
+        }
         if *self.has_away.get_mut() {
             self.away.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             *self.has_away.get_mut() = false;
@@ -11243,12 +11335,12 @@ impl HostList {
         *self.dirty.get_mut() = false;
         let twins = self.twins.get_mut().unwrap_or_else(|e| e.into_inner());
         if !twins.is_empty() {
-            twins.clear();
+            batch.push_reap(0, std::mem::take(twins));
         }
         *self.pass_state.get_mut() = false;
         let pipelines = self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner());
         if !pipelines.is_empty() {
-            pipelines.clear();
+            batch.push_reap(0, std::mem::take(pipelines));
         }
         let card_reads = self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner());
         if !card_reads.is_empty() {
@@ -11265,7 +11357,9 @@ impl HostList {
         }
         let scratch = self.scratch.get_mut();
         (scratch.current, scratch.used) = (0, 0);
-        give_chunks(std::mem::take(&mut scratch.chunks));
+        if !scratch.chunks.is_empty() {
+            batch.chunks.append(&mut scratch.chunks);
+        }
     }
 
     /// A command of the title's about to be recorded uses title texture

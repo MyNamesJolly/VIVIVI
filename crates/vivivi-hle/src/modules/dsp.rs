@@ -822,6 +822,14 @@ impl ConvolutionState {
             self.ring_packed[head_offset..head_offset + 2 * HALF_BINS].fill(0.0);
         }
 
+        // Silent output gain: ring history is updated above so future non-zero
+        // blocks stay exact, while skipping MAC + IRFFT + IFFT for this block.
+        if gains[0] == 0.0 && gains[1] == 0.0 {
+            self.ring_head = (head + 1) % self.num_partitions;
+            output[..BLOCK_SIZE].fill(0.0);
+            return;
+        }
+
         // Per bin, over non-silent input & IR partitions in their order: sum += x * h.
         self.active_pairs.clear();
         for k in 0..self.num_partitions {

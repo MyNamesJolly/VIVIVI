@@ -449,54 +449,73 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(n);
         let mut live_serials = Vec::with_capacity(n);
+        let mut dynamic_all: Vec<(usize, u32, u32)> = Vec::new();
+        let mut batch = crate::host::RecycleBatch::new(n);
         let mut to_idle = Vec::with_capacity(n);
         let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
         for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear_with_live(Some(&mut live_serials));
+                state.clear_batched(Some(&mut live_serials), Some(&mut dynamic_all), Some(batch.reap_vec()));
                 states.push(state);
             }
-            drop(_uploads);
+            if !_uploads.is_empty() {
+                batch.push_reap(0, _uploads);
+            }
             if !was_ran(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-                crate::host::reap_now(0, Idle(host, 0));
+                batch.push_reap(0, Idle(host, 0));
                 continue;
             }
             if projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                crate::host::reap_now(0, Idle(host, 0));
+                batch.push_reap(0, Idle(host, 0));
                 continue;
             }
-            let bytes = host.release_mut();
+            let bytes = host.release_mut_batched(&mut batch);
             to_idle.push((host, bytes));
             projected += 1;
         }
-        crate::descriptor::stage::end_batch(&live_serials);
-        if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
+        if dynamic_all.len() > 1 {
+            dynamic_all.sort_unstable_by_key(|&(heap, _, _)| heap);
+        }
+        // Raise priority briefly across the 6 batched global-lock flushes so
+        // `vivivi-land` cannot be preempted while holding locks shared with
+        // HIGHEST-priority recording and submit threads.
+        let mut overflow_idle: Vec<Idle> = Vec::new();
+        {
+            let _raised = crate::floor::locks();
+            crate::descriptor::release_dynamic_batch(&dynamic_all);
+            crate::descriptor::stage::end_batch(&live_serials);
+            batch.flush();
+            if !states.is_empty() {
+                let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+                for state in states {
+                    if spare.len() < IDLE_MOST.0 {
+                        spare.push(state);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !to_idle.is_empty() {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for (host, bytes) in to_idle {
+                    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                        overflow_idle.push(Idle(host, 0));
+                    }
                 }
             }
         }
-        if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
-                    idle.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                    crate::host::reap_now(0, Idle(host, 0));
-                }
-            }
+        if !overflow_idle.is_empty() {
+            crate::host::reap_now(0, overflow_idle);
         }
         return;
     }
@@ -505,7 +524,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear_with_live(Some(&mut live_serials));
+            state.clear_batched(Some(&mut live_serials), None, None);
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
@@ -852,8 +871,10 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::with_capacity(lists.len());
+    // O(1) map from title list pointer to its contiguous `(start, count)` span
+    // in `taken` (eliminates O(N^2) linear scans and ~230 per-list `Vec` allocs/fr).
+    let mut seen: crate::host::FastMap<usize, (usize, usize)> = crate::host::FastMap::default();
+    seen.reserve(lists.len());
     let mut order = Vec::with_capacity(lists.len());
     let mut idle_batch = take_idle_lists(lists.len());
     let mut state_batch = take_spare_states(lists.len());
@@ -861,8 +882,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         if this.is_null() {
             continue;
         }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+        if let Some(&(start, count)) = seen.get(&(this as usize)) {
+            order.extend(start..start + count);
             continue;
         }
         let fresh = match idle_batch.pop() {
@@ -883,23 +904,22 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = state_batch.pop().unwrap_or_default();
         let state = unsafe { list.with_state_mut(|s| std::mem::replace(s, spare)) };
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let start = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+        let count = taken.len() - start;
+        order.extend(start..start + count);
+        seen.insert(this as usize, (start, count));
     }
     return_idle_lists(idle_batch);
     return_spare_states(state_batch);

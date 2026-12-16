@@ -2874,13 +2874,18 @@ impl State {
     /// `held`, the state's place in the order of lists and the root slots'
     /// copies, goes after the slots).
     pub(crate) fn clear(&mut self) {
-        self.clear_with_live(None);
+        self.clear_batched(None, None, None);
     }
 
-    /// As [`Self::clear`], optionally pushing this state's live serial into
-    /// `live_serials` so `list::recycle` can end all finished states under a
-    /// single `stage::ORDER` lock acquisition.
-    pub(crate) fn clear_with_live(&mut self, live_serials: Option<&mut Vec<u64>>) {
+    /// As [`Self::clear`], optionally pushing this state's live serial, dynamic
+    /// descriptor ranges, and held objects into caller-owned batch buffers so
+    /// `list::recycle` flushes them once per landing under single global locks.
+    pub(crate) fn clear_batched(
+        &mut self,
+        live_serials: Option<&mut Vec<u64>>,
+        dynamic_out: Option<&mut Vec<(usize, u32, u32)>>,
+        reap_out: Option<&mut Vec<Box<dyn std::any::Any + Send>>>,
+    ) {
         use crate::host::Reuse;
         let State {
             pipeline,
@@ -2942,7 +2947,10 @@ impl State {
             input_index,
             input_copies,
         } = self;
-        crate::descriptor::release_dynamic_batch(dynamic);
+        match dynamic_out {
+            Some(out) => out.extend_from_slice(dynamic),
+            None => crate::descriptor::release_dynamic_batch(dynamic),
+        }
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -2980,10 +2988,12 @@ impl State {
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
-        if held.len() >= 4 {
-            crate::host::reap_now(0, std::mem::take(held));
-        } else {
-            held.reuse();
+        if !held.is_empty() {
+            match reap_out {
+                Some(out) => out.push(Box::new(std::mem::take(held))),
+                None if held.len() >= 4 => crate::host::reap_now(0, std::mem::take(held)),
+                None => held.reuse(),
+            }
         }
         match live_serials {
             Some(buf) => {

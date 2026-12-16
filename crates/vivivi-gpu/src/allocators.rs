@@ -33,7 +33,7 @@ pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
 /// One allocator and what it is used for.
-struct Pooled {
+pub(crate) struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     needs_reset: AtomicBool,
@@ -73,6 +73,8 @@ pub(crate) struct Lease {
     pooled: Arc<Pooled>,
     /// The list is recording (opened and not closed yet).
     recording: AtomicBool,
+    /// Set by [`Self::release_into`] so `Drop` skips a second release.
+    released: bool,
 }
 
 impl Lease {
@@ -82,10 +84,32 @@ impl Lease {
             lock(&self.pooled).recording = false;
         }
     }
+
+    /// Releases this lease, pushing any newly idle allocator into `freed` so
+    /// callers can return an entire batch under one `FREE` lock via [`free_batch`].
+    pub(crate) fn release_into(&mut self, freed: &mut [Vec<Arc<Pooled>>; 2]) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut state = lock(&self.pooled);
+        if *self.recording.get_mut() {
+            state.recording = false;
+        }
+        state.leases -= 1;
+        if state.leases == 0 && !state.taken {
+            drop(state);
+            self.pooled.needs_reset.store(true, Relaxed);
+            freed[self.pooled.kind].push(self.pooled.clone());
+        }
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
             state.recording = false;
@@ -95,6 +119,18 @@ impl Drop for Lease {
             drop(state);
             free(self.pooled.clone());
         }
+    }
+}
+
+/// Returns a batch of idle allocators collected by [`Lease::release_into`]
+/// under a single `FREE` lock acquisition.
+pub(crate) fn free_batch(freed: [Vec<Arc<Pooled>>; 2]) {
+    if freed[0].is_empty() && freed[1].is_empty() {
+        return;
+    }
+    let mut g = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    for (dst, src) in g.iter_mut().zip(freed) {
+        dst.extend(src);
     }
 }
 
@@ -178,7 +214,7 @@ fn open_with<T>(
             claim(&p, frame);
             Ok(p)
         })?;
-    let lease = Lease { pooled, recording: AtomicBool::new(true) };
+    let lease = Lease { pooled, recording: AtomicBool::new(true), released: false };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
