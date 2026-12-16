@@ -337,24 +337,99 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
     heap_unmap(apu).map_or(std::ptr::null_mut(), |p| p.cast())
 }
 
-/// The device address of any byte of a heap block, 0 elsewhere.
-fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
-    match heap.blocks.range(..=ptr).next_back() {
-        Some((&start, block)) if ptr < start + block.size.max(1) => {
-            block.apu + (ptr - start) as u32
-        }
-        _ => 0,
+#[derive(Clone, Copy, Default)]
+struct HeapTlsEntry {
+    apu: u32,
+    size: usize,
+    host: usize,
+}
+
+thread_local! {
+    static HEAP_TLS_CACHE: std::cell::RefCell<(u64, [HeapTlsEntry; 4], usize)> =
+        const { std::cell::RefCell::new((u64::MAX, [HeapTlsEntry { apu: 0, size: 0, host: 0 }; 4], 0)) };
+}
+
+#[inline]
+fn heap_tls_insert(epoch: u64, apu: u32, size: usize, host: usize) {
+    if HEAP_FREE_GEN.load(std::sync::atomic::Ordering::Acquire) == epoch {
+        HEAP_TLS_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            if c.0 != epoch {
+                c.0 = epoch;
+                c.1 = [HeapTlsEntry::default(); 4];
+                c.2 = 0;
+            }
+            let idx = c.2 & 3;
+            c.1[idx] = HeapTlsEntry { apu, size, host };
+            c.2 = c.2.wrapping_add(1);
+        });
     }
+}
+
+/// The device address of any byte of a heap block, 0 elsewhere.
+/// Uses the per-thread `HEAP_FREE_GEN` cache to avoid locking `HEAP` on steady-state queries.
+fn heap_map(ptr: usize) -> u32 {
+    let epoch = HEAP_FREE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let hit = HEAP_TLS_CACHE.with(|cell| {
+        let c = cell.borrow();
+        if c.0 != epoch {
+            return None;
+        }
+        for e in &c.1 {
+            if e.size != 0 && ptr >= e.host && ptr - e.host < e.size.max(1) {
+                return Some(e.apu + (ptr - e.host) as u32);
+            }
+        }
+        None
+    });
+    if let Some(apu) = hit {
+        return apu;
+    }
+    let found = {
+        let heap = lock(&HEAP);
+        match heap.blocks.range(..=ptr).next_back() {
+            Some((&start, block)) if ptr < start + block.size.max(1) => {
+                Some((block.apu, block.size, start))
+            }
+            _ => None,
+        }
+    };
+    let Some((apu, size, start)) = found else {
+        return 0;
+    };
+    heap_tls_insert(epoch, apu, size, start);
+    apu + (ptr - start) as u32
 }
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let block = &heap.blocks[&host];
-    (apu < start.saturating_add(block.size.max(1) as u32))
-        .then(|| (host + (apu - start) as usize) as *mut u8)
+    let epoch = HEAP_FREE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let hit = HEAP_TLS_CACHE.with(|cell| {
+        let c = cell.borrow();
+        if c.0 != epoch {
+            return None;
+        }
+        for e in &c.1 {
+            if e.size != 0 && apu >= e.apu && apu < e.apu.saturating_add(e.size.max(1) as u32) {
+                return Some((e.host + (apu - e.apu) as usize) as *mut u8);
+            }
+        }
+        None
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let (start, host, size) = {
+        let heap = lock(&HEAP);
+        let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+        let size = heap.blocks[&host].size;
+        (start, host, size)
+    };
+    if apu >= start.saturating_add(size.max(1) as u32) {
+        return None;
+    }
+    heap_tls_insert(epoch, start, size, host);
+    Some((host + (apu - start) as usize) as *mut u8)
 }
 
 fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
@@ -365,18 +440,8 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 /// them all. Uses a tiny thread-local cache invalidated on `heap_free` so the
 /// XMA decoder thread avoids locking `HEAP` on every block.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    #[derive(Clone, Copy, Default)]
-    struct Entry {
-        apu: u32,
-        size: usize,
-        host: usize,
-    }
-    thread_local! {
-        static CACHE: std::cell::RefCell<(u64, [Entry; 4], usize)> =
-            const { std::cell::RefCell::new((u64::MAX, [Entry { apu: 0, size: 0, host: 0 }; 4], 0)) };
-    }
     let epoch = HEAP_FREE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let hit = CACHE.with(|cell| {
+    let hit = HEAP_TLS_CACHE.with(|cell| {
         let c = cell.borrow();
         if c.0 != epoch {
             return None;
@@ -405,20 +470,7 @@ fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
     if !heap_range_fits(size, offset, len) {
         return None;
     }
-    let epoch_after = HEAP_FREE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    if epoch_after == epoch {
-        CACHE.with(|cell| {
-            let mut c = cell.borrow_mut();
-            if c.0 != epoch {
-                c.0 = epoch;
-                c.1 = [Entry::default(); 4];
-                c.2 = 0;
-            }
-            let idx = c.2 & 3;
-            c.1[idx] = Entry { apu: start, size, host };
-            c.2 = c.2.wrapping_add(1);
-        });
-    }
+    heap_tls_insert(epoch, start, size, host);
     // SAFETY: inside a live heap block, which the title and the audio
     // hardware share like on the console.
     Some(unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
@@ -697,10 +749,84 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     decoder.resume(&carry).then_some(decoder)
 }
 
+/// Fixed-capacity inline power-of-2 PCM ring for one XMA voice (holds up to
+/// 2048 i16 samples = 2 full stereo frames inline with zero heap allocations;
+/// falls back to `overflow` only if a caller decodes many frames without draining).
+const PCM_RING_CAP: usize = 2048;
+const PCM_RING_MASK: usize = PCM_RING_CAP - 1;
+
+struct PcmRing {
+    buf: [i16; PCM_RING_CAP],
+    head: usize,
+    len: usize,
+    overflow: VecDeque<i16>,
+}
+
+impl PcmRing {
+    fn new() -> Self {
+        Self { buf: [0; PCM_RING_CAP], head: 0, len: 0, overflow: VecDeque::new() }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len + self.overflow.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, src: &[i16]) {
+        if self.overflow.is_empty() {
+            let room = PCM_RING_CAP - self.len;
+            let n = src.len().min(room);
+            if n > 0 {
+                let tail = (self.head + self.len) & PCM_RING_MASK;
+                let first = n.min(PCM_RING_CAP - tail);
+                self.buf[tail..tail + first].copy_from_slice(&src[..first]);
+                let rem = n - first;
+                if rem > 0 {
+                    self.buf[..rem].copy_from_slice(&src[first..n]);
+                }
+                self.len += n;
+            }
+            if n < src.len() {
+                self.overflow.extend(&src[n..]);
+            }
+        } else {
+            self.overflow.extend(src);
+        }
+    }
+
+    #[inline]
+    fn as_slices(&self) -> (&[i16], &[i16]) {
+        if self.len > 0 {
+            let first = self.len.min(PCM_RING_CAP - self.head);
+            let second = self.len - first;
+            (&self.buf[self.head..self.head + first], &self.buf[..second])
+        } else {
+            self.overflow.as_slices()
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, mut n: usize) {
+        let from_inline = n.min(self.len);
+        self.head = (self.head + from_inline) & PCM_RING_MASK;
+        self.len -= from_inline;
+        n -= from_inline;
+        if n > 0 {
+            self.overflow.drain(..n.min(self.overflow.len()));
+        }
+    }
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     frame_cursor: xma::FrameCursor,
-    pcm: VecDeque<i16>,
+    pcm: PcmRing,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -827,10 +953,6 @@ impl ContextWords {
     }
 }
 
-/// Decode from a private snapshot without holding `ring`. Changes to
-/// cursor/error/input state are applied immediately, but only their bit
-/// fields are merged into the live words under the short ring lock.
-/// Never write back a whole stale snapshot over the mixer's updates.
 struct DecoderContext<'a> {
     live: Context,
     words: ContextWords,
@@ -901,7 +1023,7 @@ impl Xma {
         *voice = Some(Voice {
             decoder,
             frame_cursor: xma::FrameCursor::default(),
-            pcm: VecDeque::new(),
+            pcm: PcmRing::new(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -976,7 +1098,8 @@ impl Xma {
     /// lock between rounds. Reuse the worker's list between passes.
     /// Returns `true` if any XMA slot was active.
     fn pump(&self, busy: &mut Vec<u32>) -> bool {
-        let start = Instant::now();
+        let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+        let start = debug_timing.then(Instant::now);
         busy.clear();
         for (i, slot) in self.slots.iter().enumerate() {
             if slot.active.load(std::sync::atomic::Ordering::Acquire) {
@@ -993,6 +1116,11 @@ impl Xma {
                 let Some(context) = self.context(index) else {
                     return false;
                 };
+                // Skip locking `slot.voice` when the hardware output ring is
+                // already full (`writable == 0`), eliminating idle mutex churn.
+                if context.field(1, 31, 1) == 0 {
+                    return false;
+                }
                 let slot = &self.slots[index as usize];
                 let mut voice = lock(&slot.voice);
                 let Some(voice) = &mut *voice else {
@@ -1003,9 +1131,11 @@ impl Xma {
             });
             first = false;
         }
-        let took = start.elapsed();
-        if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+        if let Some(start) = start {
+            let took = start.elapsed();
+            if took.as_millis() >= 4 {
+                tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            }
         }
         true
     }
@@ -1089,7 +1219,7 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, max_blocks: u3
                 voice.trace.peak = peak;
             }
         }
-        voice.pcm.drain(..take);
+        voice.pcm.consume(take);
         voice.trace.produced += SAMPLES_PER_BLOCK / channels;
         write = (write + 1) % size;
         blocks += 1;
@@ -1148,7 +1278,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.pcm.extend_from_slice(&tail);
             }
             voice.ended = true;
             voice.frame_cursor.reset();
@@ -1183,7 +1313,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
     FRAME_SCRATCH.with(|frame_cell| {
         let mut frame_buf = frame_cell.borrow_mut();
-        let Some(frame) = xma::read_frame_into(data, at, &mut frame_buf, Some(&mut voice.frame_cursor)) else {
+        let Some((frame_slice, bit_off, frame)) =
+            xma::read_frame_slice(data, at, &mut frame_buf, Some(&mut voice.frame_cursor))
+        else {
             // This input is used up.
             context.set_field(0, 20 + current, 1, 0);
             return;
@@ -1196,13 +1328,13 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 pcm.reserve(need);
             }
             voice.trace.frames += 1;
-            if let Err(e) = decoder.decode(&frame_buf, frame.bits, &mut pcm) {
+            if let Err(e) = decoder.decode_at(frame_slice, bit_off, frame.bits, &mut pcm) {
                 voice.trace.bad_frames += 1;
                 if voice.trace.bad_frames <= 2 {
                     tracing::debug!(
                         at,
                         bits = frame.bits,
-                        head = ?&frame_buf[..frame_buf.len().min(8)],
+                        head = ?&frame_slice[..frame_slice.len().min(8)],
                         %e,
                         "XMA frame did not decode"
                     );
@@ -1228,7 +1360,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             // loop's first when it is its last too).
             let skip = (voice.skip * channels).min(pcm.len());
             voice.skip -= skip / channels;
-            voice.pcm.extend(&pcm[skip..]);
+            voice.pcm.extend_from_slice(&pcm[skip..]);
             if looping {
                 // The loop's own skip is of its first frame, decoded next: not of
                 // this one, its last.
@@ -1944,7 +2076,11 @@ mod tests {
         Voice {
             decoder: None,
             frame_cursor: xma::FrameCursor::default(),
-            pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
+            pcm: {
+                let mut ring = PcmRing::new();
+                ring.len = (blocks * SAMPLES_PER_BLOCK).min(PCM_RING_CAP);
+                ring
+            },
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2295,7 +2431,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             frame_cursor: xma::FrameCursor::default(),
-            pcm: VecDeque::new(),
+            pcm: PcmRing::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2453,7 +2589,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             frame_cursor: xma::FrameCursor::default(),
-            pcm: VecDeque::new(),
+            pcm: PcmRing::new(),
             skip: 0,
             ended: false,
             trace: Trace {

@@ -209,6 +209,12 @@ fn fft_plan() -> &'static FftPlan {
     })
 }
 
+/// Stride in f32s per packed frequency-domain partition: 128 × 64-byte blocks
+/// of `[re0..7, im0..7]` (`2 * HALF_BINS = 2048` floats = 8192 bytes) plus
+/// `+16` floats (+64 bytes) padding so consecutive partitions shift by +1 cache
+/// line, eliminating 4 KiB L1d set-aliasing and halving DTLB/prefetch streams.
+const PART_FLOATS: usize = 2 * HALF_BINS + 16;
+
 /// 1024-point in-place radix-2 DIT FFT on split real/imag arrays.
 fn fft_half_parts(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse: bool) {
     let plan = fft_plan();
@@ -228,6 +234,30 @@ fn fft_half_parts(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse:
         re[i + 1] = ur - vr;
         im[i + 1] = ui - vi;
     }
+    fft_half_from_stage1(re, im, inverse);
+}
+
+/// Forward 1024-point complex FFT for 1024 real samples zero-padded to 2048
+/// (512 complex inputs followed by 512 zeros): after bit-reversal every odd
+/// slot is 0, so Stage 0 simply duplicates each bit-reversed even slot into
+/// `(j, j + 1)`, skipping zero-fill, bit-reversal swaps, and Stage 0.
+fn fft_half_zero_padded(input: &[f32], re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS]) {
+    let plan = fft_plan();
+    for m in 0..(BLOCK_SIZE / 2) {
+        let j = plan.half_bit_rev[m] as usize;
+        let xr = input[2 * m];
+        let xi = input[2 * m + 1];
+        re[j] = xr;
+        re[j + 1] = xr;
+        im[j] = xi;
+        im[j + 1] = xi;
+    }
+    fft_half_from_stage1(re, im, false);
+}
+
+#[inline(always)]
+fn fft_half_from_stage1(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse: bool) {
+    let plan = fft_plan();
     // Stage 1 (half = 2, step = 4): twiddles are (1, 0) and (0, +-1) — zero multiplies.
     if inverse {
         for i in (0..HALF_BINS).step_by(4) {
@@ -356,24 +386,24 @@ unsafe fn fft_half_stages_3_to_9_avx2(
     }
 }
 
-/// Register-tiled AVX2+FMA partitioned frequency-domain MAC: processes 32 bins
-/// at a time keeping 8 YMM accumulators (`acc_re[0..4]`, `acc_im[0..4]`) in
-/// registers across all active partitions, eliminating L1/L2 write traffic per
-/// partition and emitting true FMA instructions.
+/// Register-tiled AVX2+FMA partitioned frequency-domain MAC on 64-byte
+/// interleaved `[re0..7, im0..7]` blocks with +64 B partition stride padding:
+/// processes 32 bins (4 cache lines) at a time across only 2 pointer streams
+/// (`ring_packed`, `ir_packed`), eliminating 4 KiB L1d set-aliasing and
+/// halving DTLB pressure.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn partition_mac_avx2(
+unsafe fn partition_mac_packed_avx2(
     active: &[(usize, usize)],
-    ring_re: &[f32],
-    ring_im: &[f32],
-    ir_re: &[f32],
-    ir_im: &[f32],
+    ring_packed: &[f32],
+    ir_packed: &[f32],
     sum_re: &mut [f32; HALF_BINS],
     sum_im: &mut [f32; HALF_BINS],
 ) {
     use std::arch::x86_64::*;
     let mut b = 0usize;
     while b < HALF_BINS {
+        let off = b * 2;
         let mut ar0 = _mm256_setzero_ps();
         let mut ar1 = _mm256_setzero_ps();
         let mut ar2 = _mm256_setzero_ps();
@@ -385,42 +415,40 @@ unsafe fn partition_mac_avx2(
 
         for &(x_off, h_off) in active {
             unsafe {
-                let xr_p = ring_re.as_ptr().add(x_off + b);
-                let xi_p = ring_im.as_ptr().add(x_off + b);
-                let hr_p = ir_re.as_ptr().add(h_off + b);
-                let hi_p = ir_im.as_ptr().add(h_off + b);
+                let xp = ring_packed.as_ptr().add(x_off + off);
+                let hp = ir_packed.as_ptr().add(h_off + off);
 
-                let xr0 = _mm256_loadu_ps(xr_p);
-                let xi0 = _mm256_loadu_ps(xi_p);
-                let hr0 = _mm256_loadu_ps(hr_p);
-                let hi0 = _mm256_loadu_ps(hi_p);
+                let xr0 = _mm256_loadu_ps(xp);
+                let xi0 = _mm256_loadu_ps(xp.add(8));
+                let hr0 = _mm256_loadu_ps(hp);
+                let hi0 = _mm256_loadu_ps(hp.add(8));
                 ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
                 ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
                 ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
                 ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
 
-                let xr1 = _mm256_loadu_ps(xr_p.add(8));
-                let xi1 = _mm256_loadu_ps(xi_p.add(8));
-                let hr1 = _mm256_loadu_ps(hr_p.add(8));
-                let hi1 = _mm256_loadu_ps(hi_p.add(8));
+                let xr1 = _mm256_loadu_ps(xp.add(16));
+                let xi1 = _mm256_loadu_ps(xp.add(24));
+                let hr1 = _mm256_loadu_ps(hp.add(16));
+                let hi1 = _mm256_loadu_ps(hp.add(24));
                 ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
                 ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
                 ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
                 ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
 
-                let xr2 = _mm256_loadu_ps(xr_p.add(16));
-                let xi2 = _mm256_loadu_ps(xi_p.add(16));
-                let hr2 = _mm256_loadu_ps(hr_p.add(16));
-                let hi2 = _mm256_loadu_ps(hi_p.add(16));
+                let xr2 = _mm256_loadu_ps(xp.add(32));
+                let xi2 = _mm256_loadu_ps(xp.add(40));
+                let hr2 = _mm256_loadu_ps(hp.add(32));
+                let hi2 = _mm256_loadu_ps(hp.add(40));
                 ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
                 ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
                 ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
                 ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
 
-                let xr3 = _mm256_loadu_ps(xr_p.add(24));
-                let xi3 = _mm256_loadu_ps(xi_p.add(24));
-                let hr3 = _mm256_loadu_ps(hr_p.add(24));
-                let hi3 = _mm256_loadu_ps(hi_p.add(24));
+                let xr3 = _mm256_loadu_ps(xp.add(48));
+                let xi3 = _mm256_loadu_ps(xp.add(56));
+                let hr3 = _mm256_loadu_ps(hp.add(48));
+                let hi3 = _mm256_loadu_ps(hp.add(56));
                 ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
                 ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
                 ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
@@ -441,6 +469,157 @@ unsafe fn partition_mac_avx2(
             _mm256_storeu_ps(si_p.add(24), ai3);
         }
         b += 32;
+    }
+}
+
+/// AVX2+FMA 2048-pt RFFT unpack writing directly into 64-byte `[re0..7, im0..7]` blocks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rfft_unpack_packed_avx2(
+    re: &[f32; HALF_BINS],
+    im: &[f32; HALF_BINS],
+    cos: &[f32; HALF_BINS],
+    sin: &[f32; HALF_BINS],
+    dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    dst[0] = re[0] + im[0];
+    dst[8] = 0.0;
+    for k in 1..8 {
+        let rk = re[k];
+        let ik = im[k];
+        let rnk = re[HALF_BINS - k];
+        let ink = im[HALF_BINS - k];
+        let e_re = 0.5 * (rk + rnk);
+        let e_im = 0.5 * (ik - ink);
+        let o_re = 0.5 * (ik + ink);
+        let o_im = 0.5 * (rnk - rk);
+        let c = cos[k];
+        let s = sin[k];
+        dst[k] = e_re + (o_re * c + o_im * s);
+        dst[8 + k] = e_im + (o_im * c - o_re * s);
+    }
+    let half = _mm256_set1_ps(0.5);
+    let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let mut k = 8usize;
+    while k < HALF_BINS {
+        let rev_base = HALF_BINS - k - 7;
+        unsafe {
+            let rk = _mm256_loadu_ps(re.as_ptr().add(k));
+            let ik = _mm256_loadu_ps(im.as_ptr().add(k));
+            let rnk = _mm256_permutevar8x32_ps(_mm256_loadu_ps(re.as_ptr().add(rev_base)), rev_idx);
+            let ink = _mm256_permutevar8x32_ps(_mm256_loadu_ps(im.as_ptr().add(rev_base)), rev_idx);
+            let e_re = _mm256_mul_ps(half, _mm256_add_ps(rk, rnk));
+            let e_im = _mm256_mul_ps(half, _mm256_sub_ps(ik, ink));
+            let o_re = _mm256_mul_ps(half, _mm256_add_ps(ik, ink));
+            let o_im = _mm256_mul_ps(half, _mm256_sub_ps(rnk, rk));
+            let c = _mm256_loadu_ps(cos.as_ptr().add(k));
+            let s = _mm256_loadu_ps(sin.as_ptr().add(k));
+            let out_re = _mm256_add_ps(e_re, _mm256_fmadd_ps(o_re, c, _mm256_mul_ps(o_im, s)));
+            let out_im = _mm256_add_ps(e_im, _mm256_fmsub_ps(o_im, c, _mm256_mul_ps(o_re, s)));
+            let dp = dst.as_mut_ptr().add(k * 2);
+            _mm256_storeu_ps(dp, out_re);
+            _mm256_storeu_ps(dp.add(8), out_im);
+        }
+        k += 8;
+    }
+}
+
+/// AVX2+FMA 2048-pt conjugate-symmetric pack for 1024-pt complex IFFT.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn irfft_pack_avx2(
+    sum_re: &[f32; HALF_BINS],
+    sum_im: &[f32; HALF_BINS],
+    cos: &[f32; HALF_BINS],
+    sin: &[f32; HALF_BINS],
+    re: &mut [f32; HALF_BINS],
+    im: &mut [f32; HALF_BINS],
+) {
+    use std::arch::x86_64::*;
+    re[0] = sum_re[0];
+    im[0] = sum_re[0];
+    for k in 1..8 {
+        let yr = sum_re[k];
+        let yi = sum_im[k];
+        let ynr = sum_re[HALF_BINS - k];
+        let yni = -sum_im[HALF_BINS - k];
+        let add_re = yr + ynr;
+        let add_im = yi + yni;
+        let diff_re = yr - ynr;
+        let diff_im = yi - yni;
+        let c = cos[k];
+        let s = sin[k];
+        let t_re = diff_re * c - diff_im * s;
+        let t_im = diff_re * s + diff_im * c;
+        re[k] = add_re - t_im;
+        im[k] = add_im + t_re;
+    }
+    let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let mut k = 8usize;
+    while k < HALF_BINS {
+        let rev_base = HALF_BINS - k - 7;
+        unsafe {
+            let yr = _mm256_loadu_ps(sum_re.as_ptr().add(k));
+            let yi = _mm256_loadu_ps(sum_im.as_ptr().add(k));
+            let ynr = _mm256_permutevar8x32_ps(_mm256_loadu_ps(sum_re.as_ptr().add(rev_base)), rev_idx);
+            let yni_pos = _mm256_permutevar8x32_ps(_mm256_loadu_ps(sum_im.as_ptr().add(rev_base)), rev_idx);
+            // conj(Y[N-k]) has imaginary part `-yni_pos`, so:
+            // add_im = yi - yni_pos, diff_im = yi + yni_pos.
+            let add_re = _mm256_add_ps(yr, ynr);
+            let add_im = _mm256_sub_ps(yi, yni_pos);
+            let diff_re = _mm256_sub_ps(yr, ynr);
+            let diff_im = _mm256_add_ps(yi, yni_pos);
+            let c = _mm256_loadu_ps(cos.as_ptr().add(k));
+            let s = _mm256_loadu_ps(sin.as_ptr().add(k));
+            let t_re = _mm256_fmsub_ps(diff_re, c, _mm256_mul_ps(diff_im, s));
+            let t_im = _mm256_fmadd_ps(diff_re, s, _mm256_mul_ps(diff_im, c));
+            _mm256_storeu_ps(re.as_mut_ptr().add(k), _mm256_sub_ps(add_re, t_im));
+            _mm256_storeu_ps(im.as_mut_ptr().add(k), _mm256_add_ps(add_im, t_re));
+        }
+        k += 8;
+    }
+}
+
+/// AVX2+FMA output scaling, linear gain ramp, and even/odd interleaving.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn output_ramp_interleave_avx2(
+    re_hi: &[f32],
+    im_hi: &[f32],
+    output: &mut [f32],
+    gain_start: f32,
+    gain_step: f32,
+) {
+    use std::arch::x86_64::*;
+    let scale = _mm256_set1_ps(IFFT_SCALE);
+    let step_v = _mm256_set1_ps(gain_step * IFFT_SCALE);
+    let start_v = _mm256_set1_ps(gain_start * IFFT_SCALE);
+    let mut idx_even = _mm256_setr_ps(0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0);
+    let mut idx_odd = _mm256_setr_ps(1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0);
+    let inc = _mm256_set1_ps(16.0);
+    let _ = scale;
+    let mut m = 0usize;
+    while m < BLOCK_SIZE / 2 {
+        unsafe {
+            let ev = _mm256_loadu_ps(re_hi.as_ptr().add(m));
+            let od = _mm256_loadu_ps(im_hi.as_ptr().add(m));
+            let ge = _mm256_fmadd_ps(idx_even, step_v, start_v);
+            let go = _mm256_fmadd_ps(idx_odd, step_v, start_v);
+            let se = _mm256_mul_ps(ev, ge);
+            let so = _mm256_mul_ps(od, go);
+            // Interleave [e0,o0,e1,o1,e2,o2,e3,o3] and [e4,o4,e5,o5,e6,o6,e7,o7].
+            let lo = _mm256_unpacklo_ps(se, so); // [e0,o0,e1,o1 | e4,o4,e5,o5]
+            let hi = _mm256_unpackhi_ps(se, so); // [e2,o2,e3,o3 | e6,o6,e7,o7]
+            let out0 = _mm256_permute2f128_ps::<0x20>(lo, hi);
+            let out1 = _mm256_permute2f128_ps::<0x31>(lo, hi);
+            let op = output.as_mut_ptr().add(2 * m);
+            _mm256_storeu_ps(op, out0);
+            _mm256_storeu_ps(op.add(8), out1);
+        }
+        idx_even = _mm256_add_ps(idx_even, inc);
+        idx_odd = _mm256_add_ps(idx_odd, inc);
+        m += 8;
     }
 }
 
@@ -483,19 +662,15 @@ fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
     }
 }
 
-/// The impulse response's partitions and the ring of the input's spectra, each as two
-/// arrays (real parts, imaginary parts) of `num_partitions * HALF_BINS`: the sum over the
-/// partitions is one multiply-add per bin, each bin by itself, and with the parts apart the
-/// compiler does several bins at a time (the same operations on each bin, in the same
-/// order: the same bits). The audio job is the title's busiest thread, and this sum was
-/// 8% of it (sampled, 11 December).
+/// The impulse response's partitions and the ring of the input's spectra, packed
+/// as 128 × 64-byte `[re0..7, im0..7]` cache-line blocks with `+64 B` stride
+/// padding per partition (`PART_FLOATS = 2064`) to eliminate 4 KiB L1d
+/// set-aliasing and halve DTLB/prefetch streams.
 struct ConvolutionState {
-    ir_re: Vec<f32>,
-    ir_im: Vec<f32>,
+    ir_packed: Vec<f32>,
     ir_nonzero: Vec<bool>,
     num_partitions: usize,
-    ring_re: Vec<f32>,
-    ring_im: Vec<f32>,
+    ring_packed: Vec<f32>,
     ring_nonzero: Vec<bool>,
     nonzero_count: usize,
     ring_head: usize,
@@ -526,28 +701,28 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
-        let mut ir_re = Vec::with_capacity(num_partitions * HALF_BINS);
-        let mut ir_im = Vec::with_capacity(num_partitions * HALF_BINS);
+        let mut ir_packed = vec![0.0f32; num_partitions * PART_FLOATS];
         let mut ir_nonzero = Vec::with_capacity(num_partitions);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
+            let dst = &mut ir_packed[p * PART_FLOATS..p * PART_FLOATS + 2 * HALF_BINS];
             let mut any = false;
             for b in 0..HALF_BINS {
                 let re_v = part[2 * b];
                 let im_v = part[2 * b + 1];
                 any |= re_v != 0.0 || im_v != 0.0;
-                ir_re.push(re_v);
-                ir_im.push(im_v);
+                let block = b & !7;
+                let lane = b & 7;
+                dst[block * 2 + lane] = re_v;
+                dst[block * 2 + 8 + lane] = im_v;
             }
             ir_nonzero.push(any);
         }
         Some(Self {
-            ir_re,
-            ir_im,
+            ir_packed,
             ir_nonzero,
             num_partitions,
-            ring_re: vec![0.0; num_partitions * HALF_BINS],
-            ring_im: vec![0.0; num_partitions * HALF_BINS],
+            ring_packed: vec![0.0; num_partitions * PART_FLOATS],
             ring_nonzero: vec![false; num_partitions],
             nonzero_count: 0,
             ring_head: 0,
@@ -562,7 +737,7 @@ impl ConvolutionState {
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input_nonzero = input[..BLOCK_SIZE].iter().any(|&x| x != 0.0);
         let head = self.ring_head;
-        let head_offset = head * HALF_BINS;
+        let head_offset = head * PART_FLOATS;
         let was_nonzero = self.ring_nonzero[head];
         if input_nonzero != was_nonzero {
             self.ring_nonzero[head] = input_nonzero;
@@ -576,50 +751,75 @@ impl ConvolutionState {
         if self.nonzero_count == 0 {
             // All input partitions in the ring are silent: output is exact zero.
             if was_nonzero {
-                self.ring_re[head_offset..head_offset + HALF_BINS].fill(0.0);
-                self.ring_im[head_offset..head_offset + HALF_BINS].fill(0.0);
+                self.ring_packed[head_offset..head_offset + 2 * HALF_BINS].fill(0.0);
             }
             self.ring_head = (head + 1) % self.num_partitions;
             output[..BLOCK_SIZE].fill(0.0);
             return;
         }
 
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2_fma = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2_fma = false;
+
         let plan = fft_plan();
         let (re, im) = (&mut *self.half_re, &mut *self.half_im);
         if input_nonzero {
-            // 2048-pt real FFT via 1024-pt complex FFT on interleaved even/odd
-            // samples (second half of the 2048-pt input is zero-padded).
-            for m in 0..(BLOCK_SIZE / 2) {
-                re[m] = input[2 * m];
-                im[m] = input[2 * m + 1];
-            }
-            re[BLOCK_SIZE / 2..].fill(0.0);
-            im[BLOCK_SIZE / 2..].fill(0.0);
-            fft_half_parts(re, im, false);
+            // 2048-pt real FFT via 1024-pt complex FFT skipping zero-padded Stage 0.
+            fft_half_zero_padded(input, re, im);
 
-            // Unpack bins 0..HALF_BINS into the ring slot.
-            let dst_re = &mut self.ring_re[head_offset..head_offset + HALF_BINS];
-            let dst_im = &mut self.ring_im[head_offset..head_offset + HALF_BINS];
-            dst_re[0] = re[0] + im[0];
-            dst_im[0] = 0.0;
-            for k in 1..HALF_BINS {
-                let rk = re[k];
-                let ik = im[k];
-                let rnk = re[HALF_BINS - k];
-                let ink = im[HALF_BINS - k];
-                let e_re = 0.5 * (rk + rnk);
-                let e_im = 0.5 * (ik - ink);
-                let o_re = 0.5 * (ik + ink);
-                let o_im = 0.5 * (rnk - rk);
-                let c = plan.rfft_cos[k];
-                let s = plan.rfft_sin[k];
-                // W_{2048}^k = c - i*s
-                dst_re[k] = e_re + (o_re * c + o_im * s);
-                dst_im[k] = e_im + (o_im * c - o_re * s);
+            // Unpack bins 0..HALF_BINS directly into the packed 64B-block ring slot.
+            let dst = &mut self.ring_packed[head_offset..head_offset + 2 * HALF_BINS];
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2_fma {
+                // SAFETY: AVX2 + FMA runtime-checked above.
+                unsafe {
+                    rfft_unpack_packed_avx2(re, im, &plan.rfft_cos, &plan.rfft_sin, dst);
+                }
+            } else {
+                dst[0] = re[0] + im[0];
+                dst[8] = 0.0;
+                for k in 1..HALF_BINS {
+                    let rk = re[k];
+                    let ik = im[k];
+                    let rnk = re[HALF_BINS - k];
+                    let ink = im[HALF_BINS - k];
+                    let e_re = 0.5 * (rk + rnk);
+                    let e_im = 0.5 * (ik - ink);
+                    let o_re = 0.5 * (ik + ink);
+                    let o_im = 0.5 * (rnk - rk);
+                    let c = plan.rfft_cos[k];
+                    let s = plan.rfft_sin[k];
+                    let block = k & !7;
+                    let lane = k & 7;
+                    dst[block * 2 + lane] = e_re + (o_re * c + o_im * s);
+                    dst[block * 2 + 8 + lane] = e_im + (o_im * c - o_re * s);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                dst[0] = re[0] + im[0];
+                dst[8] = 0.0;
+                for k in 1..HALF_BINS {
+                    let rk = re[k];
+                    let ik = im[k];
+                    let rnk = re[HALF_BINS - k];
+                    let ink = im[HALF_BINS - k];
+                    let e_re = 0.5 * (rk + rnk);
+                    let e_im = 0.5 * (ik - ink);
+                    let o_re = 0.5 * (ik + ink);
+                    let o_im = 0.5 * (rnk - rk);
+                    let c = plan.rfft_cos[k];
+                    let s = plan.rfft_sin[k];
+                    let block = k & !7;
+                    let lane = k & 7;
+                    dst[block * 2 + lane] = e_re + (o_re * c + o_im * s);
+                    dst[block * 2 + 8 + lane] = e_im + (o_im * c - o_re * s);
+                }
             }
         } else if was_nonzero {
-            self.ring_re[head_offset..head_offset + HALF_BINS].fill(0.0);
-            self.ring_im[head_offset..head_offset + HALF_BINS].fill(0.0);
+            self.ring_packed[head_offset..head_offset + 2 * HALF_BINS].fill(0.0);
         }
 
         // Per bin, over non-silent input & IR partitions in their order: sum += x * h.
@@ -630,7 +830,7 @@ impl ConvolutionState {
             }
             let slot = (head + self.num_partitions - k) % self.num_partitions;
             if self.ring_nonzero[slot] {
-                self.active_pairs.push((slot * HALF_BINS, k * HALF_BINS));
+                self.active_pairs.push((slot * PART_FLOATS, k * PART_FLOATS));
             }
         }
         let (sum_re, sum_im) = (&mut *self.sum_re, &mut *self.sum_im);
@@ -640,15 +840,13 @@ impl ConvolutionState {
             return;
         }
         #[cfg(target_arch = "x86_64")]
-        let used_avx2 = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        let used_avx2 = if has_avx2_fma {
             // SAFETY: AVX2 + FMA runtime-checked above.
             unsafe {
-                partition_mac_avx2(
+                partition_mac_packed_avx2(
                     &self.active_pairs,
-                    &self.ring_re,
-                    &self.ring_im,
-                    &self.ir_re,
-                    &self.ir_im,
+                    &self.ring_packed,
+                    &self.ir_packed,
                     sum_re,
                     sum_im,
                 );
@@ -663,13 +861,17 @@ impl ConvolutionState {
             sum_re.fill(0.0);
             sum_im.fill(0.0);
             for &(x_off, h_off) in &self.active_pairs {
-                let x_re: &[f32; HALF_BINS] = self.ring_re[x_off..x_off + HALF_BINS].try_into().unwrap();
-                let x_im: &[f32; HALF_BINS] = self.ring_im[x_off..x_off + HALF_BINS].try_into().unwrap();
-                let h_re: &[f32; HALF_BINS] = self.ir_re[h_off..h_off + HALF_BINS].try_into().unwrap();
-                let h_im: &[f32; HALF_BINS] = self.ir_im[h_off..h_off + HALF_BINS].try_into().unwrap();
+                let x = &self.ring_packed[x_off..x_off + 2 * HALF_BINS];
+                let h = &self.ir_packed[h_off..h_off + 2 * HALF_BINS];
                 for b in 0..HALF_BINS {
-                    sum_re[b] += x_re[b] * h_re[b] - x_im[b] * h_im[b];
-                    sum_im[b] += x_re[b] * h_im[b] + x_im[b] * h_re[b];
+                    let block = b & !7;
+                    let lane = b & 7;
+                    let xr = x[block * 2 + lane];
+                    let xi = x[block * 2 + 8 + lane];
+                    let hr = h[block * 2 + lane];
+                    let hi = h[block * 2 + 8 + lane];
+                    sum_re[b] += xr * hr - xi * hi;
+                    sum_im[b] += xr * hi + xi * hr;
                 }
             }
         }
@@ -678,32 +880,64 @@ impl ConvolutionState {
 
         // 2048-pt conjugate-symmetric IFFT via 1024-pt complex IFFT:
         // Z[k] = (Y[k] + conj(Y[N-k])) + i * W_{2N}^{-k} * (Y[k] - conj(Y[N-k])), Y[N] = 0.
-        re[0] = sum_re[0];
-        im[0] = sum_re[0];
-        for k in 1..HALF_BINS {
-            let yr = sum_re[k];
-            let yi = sum_im[k];
-            let ynr = sum_re[HALF_BINS - k];
-            let yni = -sum_im[HALF_BINS - k]; // conj(Y[N-k])
-            let add_re = yr + ynr;
-            let add_im = yi + yni;
-            let diff_re = yr - ynr;
-            let diff_im = yi - yni;
-            let c = plan.rfft_cos[k];
-            let s = plan.rfft_sin[k];
-            // W_{2048}^{-k} = c + i*s
-            // t = W_{2048}^{-k} * diff = (diff_re*c - diff_im*s) + i*(diff_re*s + diff_im*c)
-            // i * t = -t_im + i*t_re
-            let t_re = diff_re * c - diff_im * s;
-            let t_im = diff_re * s + diff_im * c;
-            re[k] = add_re - t_im;
-            im[k] = add_im + t_re;
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma {
+            // SAFETY: AVX2 + FMA runtime-checked above.
+            unsafe { irfft_pack_avx2(sum_re, sum_im, &plan.rfft_cos, &plan.rfft_sin, re, im) };
+        } else {
+            re[0] = sum_re[0];
+            im[0] = sum_re[0];
+            for k in 1..HALF_BINS {
+                let yr = sum_re[k];
+                let yi = sum_im[k];
+                let ynr = sum_re[HALF_BINS - k];
+                let yni = -sum_im[HALF_BINS - k];
+                let add_re = yr + ynr;
+                let add_im = yi + yni;
+                let diff_re = yr - ynr;
+                let diff_im = yi - yni;
+                let c = plan.rfft_cos[k];
+                let s = plan.rfft_sin[k];
+                let t_re = diff_re * c - diff_im * s;
+                let t_im = diff_re * s + diff_im * c;
+                re[k] = add_re - t_im;
+                im[k] = add_im + t_re;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            re[0] = sum_re[0];
+            im[0] = sum_re[0];
+            for k in 1..HALF_BINS {
+                let yr = sum_re[k];
+                let yi = sum_im[k];
+                let ynr = sum_re[HALF_BINS - k];
+                let yni = -sum_im[HALF_BINS - k];
+                let add_re = yr + ynr;
+                let add_im = yi + yni;
+                let diff_re = yr - ynr;
+                let diff_im = yi - yni;
+                let c = plan.rfft_cos[k];
+                let s = plan.rfft_sin[k];
+                let t_re = diff_re * c - diff_im * s;
+                let t_im = diff_re * s + diff_im * c;
+                re[k] = add_re - t_im;
+                im[k] = add_im + t_re;
+            }
         }
 
         fft_half_parts(re, im, true);
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma {
+            // SAFETY: AVX2 + FMA runtime-checked above.
+            unsafe {
+                output_ramp_interleave_avx2(&re[BLOCK_SIZE / 2..], &im[BLOCK_SIZE / 2..], output, gain_start, gain_step);
+            }
+            return;
+        }
         for m in 0..(BLOCK_SIZE / 2) {
             let i0 = 2 * m;
             let i1 = i0 + 1;
@@ -746,9 +980,9 @@ pub struct Stream {
     channels: u32,
     status: Box<Status>,
     convolution: Option<ConvolutionState>,
-    /// In-flight async jobs referencing this stream; `XDspDeactivate` waits
-    /// until this reaches 0 before freeing `Stream`.
-    pending: Arc<(AtomicU32, Mutex<()>, Condvar)>,
+    /// In-flight async jobs referencing this stream; `XDspDeactivate` sets
+    /// `deactivating` and waits until `count` reaches 0 before freeing `Stream`.
+    pending: Arc<(AtomicU32, std::sync::atomic::AtomicBool, Mutex<()>, Condvar)>,
 }
 
 struct AsyncJob {
@@ -761,7 +995,8 @@ struct AsyncJob {
 }
 
 struct DspWorker {
-    queue: Mutex<(VecDeque<AsyncJob>, Vec<Box<[f32; BLOCK_SIZE]>>)>,
+    /// `(jobs, reusable_input_bufs, worker_sleeping)`
+    queue: Mutex<(VecDeque<AsyncJob>, Vec<Box<[f32; BLOCK_SIZE]>>, bool)>,
     wake: Condvar,
 }
 
@@ -770,7 +1005,7 @@ impl DspWorker {
         static WORKER: OnceLock<DspWorker> = OnceLock::new();
         WORKER.get_or_init(|| {
             let w = DspWorker {
-                queue: Mutex::new((VecDeque::with_capacity(64), Vec::with_capacity(32))),
+                queue: Mutex::new((VecDeque::with_capacity(64), Vec::with_capacity(32), false)),
                 wake: Condvar::new(),
             };
             let _ = std::thread::Builder::new()
@@ -787,10 +1022,10 @@ impl DspWorker {
 
     fn enqueue(&self, job: AsyncJob) {
         let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = g.0.is_empty();
+        let should_wake = g.2;
         g.0.push_back(job);
         drop(g);
-        if was_empty {
+        if should_wake {
             self.wake.notify_one();
         }
     }
@@ -800,11 +1035,19 @@ fn dsp_worker_loop() {
     vivivi_gpu::phasetimes::thread_role("audio (dsp convolution)");
     let worker = DspWorker::get();
     let mut batch: Vec<AsyncJob> = Vec::with_capacity(32);
+    let mut recycled: Vec<Box<[f32; BLOCK_SIZE]>> = Vec::with_capacity(32);
     loop {
         {
             let mut g = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+            for buf in recycled.drain(..) {
+                if g.1.len() < 32 {
+                    g.1.push(buf);
+                }
+            }
             while g.0.is_empty() {
+                g.2 = true;
                 g = worker.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                g.2 = false;
             }
             batch.extend(g.0.drain(..));
         }
@@ -827,14 +1070,13 @@ fn dsp_worker_loop() {
                 std::ptr::write_volatile(&mut status.completed, job.ticket);
             }
             let pending = Arc::clone(&stream.pending);
-            if pending.0.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let _lock = pending.1.lock().unwrap_or_else(|e| e.into_inner());
-                pending.2.notify_all();
+            if pending.0.fetch_sub(1, Ordering::AcqRel) == 1
+                && pending.1.load(Ordering::SeqCst)
+            {
+                let _lock = pending.2.lock().unwrap_or_else(|e| e.into_inner());
+                pending.3.notify_all();
             }
-            let mut g = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if g.1.len() < 32 {
-                g.1.push(job.input);
-            }
+            recycled.push(job.input);
         }
     }
 }
@@ -950,7 +1192,12 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolution: ConvolutionState::from_desc(desc),
-        pending: Arc::new((AtomicU32::new(0), Mutex::new(()), Condvar::new())),
+        pending: Arc::new((
+            AtomicU32::new(0),
+            std::sync::atomic::AtomicBool::new(false),
+            Mutex::new(()),
+            Condvar::new(),
+        )),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -969,10 +1216,11 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     {
         // SAFETY: valid stream from `XDspActivate` until we reclaim it below.
         let pending = Arc::clone(&unsafe { &*stream }.pending);
-        if pending.0.load(Ordering::Acquire) != 0 {
-            let mut g = pending.1.lock().unwrap_or_else(|e| e.into_inner());
+        pending.1.store(true, Ordering::SeqCst);
+        if pending.0.load(Ordering::SeqCst) != 0 {
+            let mut g = pending.2.lock().unwrap_or_else(|e| e.into_inner());
             while pending.0.load(Ordering::Acquire) != 0 {
-                g = pending.2.wait(g).unwrap_or_else(|e| e.into_inner());
+                g = pending.3.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         }
     }

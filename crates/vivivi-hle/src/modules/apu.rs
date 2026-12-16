@@ -172,6 +172,11 @@ struct Shared {
     process: u32,
     chunk: usize,
     stream_count: usize,
+    /// Lock-free per-stream in-flight command counts and total enqueued
+    /// counter so `XApuEnqueueCommand` never contends on `queue` with worker
+    /// threads publishing decoded batches.
+    queued: Box<[AtomicU32]>,
+    commands: AtomicU32,
     /// Lock-free mirror of `queue.results.len()` and `queue.dequeued` so
     /// empty `XApuDequeueResult` / `XApuGetResultCount` polls never contend
     /// on `queue` with worker threads.
@@ -187,33 +192,33 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 struct QueueState {
-    /// Commands enqueued and not yet dequeued, per stream.
-    queued: Vec<u32>,
     results: VecDeque<ApuResult>,
-    commands: u32,
     dequeued: u32,
 }
 
-/// Zero-allocation reusable queue for one APU worker shard.
+/// Zero-allocation reusable queue for one APU worker shard. Tracks whether the
+/// worker is actually sleeping so `push` avoids redundant `WakeConditionVariable`
+/// syscalls while the worker is already awake decoding a batch.
 struct WorkerQueue {
-    inner: Mutex<(VecDeque<WorkItem>, bool)>,
+    /// `(items, closed, sleeping)`
+    inner: Mutex<(VecDeque<WorkItem>, bool, bool)>,
     wake: Condvar,
 }
 
 impl WorkerQueue {
     fn new() -> Self {
         Self {
-            inner: Mutex::new((VecDeque::with_capacity(256), false)),
+            inner: Mutex::new((VecDeque::with_capacity(256), false, false)),
             wake: Condvar::new(),
         }
     }
 
     fn push(&self, item: WorkItem) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = guard.0.is_empty();
+        let should_wake = guard.2;
         guard.0.push_back(item);
         drop(guard);
-        if was_empty {
+        if should_wake {
             self.wake.notify_one();
         }
     }
@@ -228,7 +233,9 @@ impl WorkerQueue {
     fn drain_into(&self, batch: &mut Vec<WorkItem>) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         while guard.0.is_empty() && !guard.1 {
+            guard.2 = true;
             guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+            guard.2 = false;
         }
         batch.extend(guard.0.drain(..));
         !batch.is_empty() || !guard.1
@@ -449,12 +456,12 @@ pub extern "system" fn XApuConnect(
         process: input.process,
         chunk: input.frames_per_output as usize,
         stream_count: streams,
+        queued: (0..streams).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+        commands: AtomicU32::new(0),
         ready_count: AtomicU32::new(0),
         dequeued_total: AtomicU32::new(0),
         queue: Mutex::new(QueueState {
-            queued: vec![0; streams],
             results: VecDeque::new(),
-            commands: 0,
             dequeued: 0,
         }),
     });
@@ -606,15 +613,17 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         _ => return INVALID_COMMAND,
     };
-    let commands_now = {
-        let mut q = lock_queue(&connection.shared);
-        if q.queued[stream] >= connection.shared.per_stream {
+    let q_slot = &connection.shared.queued[stream];
+    loop {
+        let cur = q_slot.load(Ordering::Acquire);
+        if cur >= connection.shared.per_stream {
             return QUEUE_FULL;
         }
-        q.queued[stream] += 1;
-        q.commands = q.commands.wrapping_add(1);
-        q.commands
-    };
+        if q_slot.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            break;
+        }
+    }
+    let commands_now = connection.shared.commands.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let item = WorkItem { handle_id: handle as usize, id, kind };
     if connection.queues.is_empty() {
         let _measured = vivivi_gpu::drawmeas::audio(vivivi_gpu::drawmeas::Audio::Decoder);
@@ -1064,7 +1073,7 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     };
     shared.ready_count.fetch_sub(1, Ordering::AcqRel);
     let stream = result.id.stream as usize;
-    state.queued[stream] -= 1;
+    shared.queued[stream].fetch_sub(1, Ordering::Release);
     state.dequeued = state.dequeued.wrapping_add(1);
     shared.dequeued_total.store(state.dequeued, Ordering::Release);
     // SAFETY: the title passes room for one result.
