@@ -1053,15 +1053,12 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 
 /// `VIVIVI_FEED_DIRECT`'s value: on for `1`, `on` or `true`.
 fn direct_switch(value: Option<&str>) -> bool {
-    match value {
-        None => true,
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | ""),
-    }
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
-/// `VIVIVI_FEED_DIRECT`: the mapped heap is written at announcements without
-/// the feed's lock ([`written_direct`]) by default when ReBAR GPU upload is
-/// mapped; `0`/`off`/`false` reverts to taking the feed's lock. Read once.
+/// `VIVIVI_FEED_DIRECT=1`: the mapped heap is written at announcements without
+/// the feed's lock ([`written_direct`]); unset, under it, as before (avoids
+/// stripe-lock contention across 8 recording threads sharing the transient ring).
 fn direct_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| direct_switch(std::env::var("VIVIVI_FEED_DIRECT").ok().as_deref()))
@@ -2507,13 +2504,13 @@ mod tests {
 
     #[test]
     fn heapfeed_direct_switch() {
-        assert!(direct_switch(None));
         for on in ["1", "on", "ON", "true", " TRUE "] {
             assert!(direct_switch(Some(on)), "{on}");
         }
-        for off in ["0", "", "off", "OFF", "false", " FALSE "] {
+        for off in ["0", "", "off", "yes", "2"] {
             assert!(!direct_switch(Some(off)), "{off}");
         }
+        assert!(!direct_switch(None));
     }
 
     fn set_of(a: usize, b: usize) -> Vec<usize> {

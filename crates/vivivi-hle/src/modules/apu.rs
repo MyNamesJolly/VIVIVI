@@ -361,6 +361,16 @@ pub extern "system" fn XApuConnect(
         match std::thread::Builder::new()
             .name(format!("vivivi-apu-{w}"))
             .spawn(move || {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // Keep Opus decoding off the title thread without preempting
+                    // the 8 render-recording workers on 6-core CPUs.
+                    // SAFETY: this thread's own handle.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
                 vivivi_gpu::phasetimes::thread_role("audio (opus worker)");
                 let mut local_streams: Vec<Option<Stream>> = (0..shard_len).map(|_| None).collect();
                 while let Ok(item) = rx.recv() {
