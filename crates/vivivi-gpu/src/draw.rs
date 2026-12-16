@@ -6434,8 +6434,8 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let prev_e = if same_layout { e } else { built.before[i] };
-                let before = (from_before && record.is_some() && built.records[i] == record).then_some(prev_e);
+                let before = (from_before && record.is_some() && built.records[i] == record)
+                    .then(|| if same_layout { e } else { built.before[i] });
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
