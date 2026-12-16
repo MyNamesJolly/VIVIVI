@@ -2906,9 +2906,7 @@ impl State {
             input_index,
             input_copies,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();

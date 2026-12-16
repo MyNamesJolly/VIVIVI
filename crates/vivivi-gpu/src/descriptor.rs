@@ -378,6 +378,32 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back a batch of `(heap, first, n)` dynamic slot ranges under a single
+/// `SHADER_HEAPS` read lock, grouping contiguous runs for the same heap into
+/// one `HostHeap::release_batch` call.
+pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        let heap = items[i].0;
+        batch.clear();
+        while i < items.len() && items[i].0 == heap {
+            batch.push((items[i].1, items[i].2));
+            i += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(&batch);
+        }
+    }
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

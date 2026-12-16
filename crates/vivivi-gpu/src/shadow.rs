@@ -252,7 +252,7 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
-const CARD_LEAST: u64 = 1 << 20;
+const CARD_LEAST: u64 = 256 << 10;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;

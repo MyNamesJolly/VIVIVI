@@ -36,6 +36,7 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    needs_reset: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -104,15 +105,12 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// Marks an allocator no lease and no thread holds for lazy reset and keeps
+/// it for reuse. Deferring `ID3D12CommandAllocator::Reset()` to [`take`]
+/// spreads driver reset overhead across parallel recording threads instead of
+/// serializing it on `vivivi-land`.
 fn free(pooled: Arc<Pooled>) {
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
-        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
-    }
-    COUNTS[RESET].fetch_add(1, Relaxed);
+    pooled.needs_reset.store(true, Relaxed);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -206,7 +204,17 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
     let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
     let pooled = match kept {
-        Some(p) => p,
+        Some(p) => {
+            if p.needs_reset.swap(false, Relaxed) {
+                // SAFETY: every list recorded from it gave its lease back
+                // before `free` pushed it to `FREE`.
+                if let Err(e) = unsafe { p.allocator.Reset() } {
+                    crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+                }
+                COUNTS[RESET].fetch_add(1, Relaxed);
+            }
+            p
+        }
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
@@ -215,7 +223,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::CommandAllocator); unsafe { host.device.CreateCommandAllocator(KINDS[kind]) } }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, needs_reset: AtomicBool::new(false), state: Mutex::default() })
         }
     };
     lock(&pooled).taken = taken;

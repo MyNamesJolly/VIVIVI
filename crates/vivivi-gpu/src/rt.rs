@@ -2989,7 +2989,13 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
             let cpu_hdr = if cpu.is_null() { 0 } else { read::<u64>(cpu as u64 + 8 * i).unwrap_or(0) };
-            if let Some(key) = rehydrate_cache::key_for(&job, d + 8) {
+            size_job(ready, &mut job);
+            // Check prebuild size cap BEFORE BLAKE3-hashing geometry inputs so >2 MiB
+            // BLASes that cannot enter the cache do not waste CPU hashing their VBs/IBs.
+            if job.info.ResultDataMaxSizeInBytes > 0
+                && job.info.ResultDataMaxSizeInBytes <= rehydrate_cache::MAX_CACHED_BLAS_BYTES
+                && let Some(key) = rehydrate_cache::key_for(&job, d + 8)
+            {
                 if let Some(hit) = rehydrate_cache::lookup(&key) {
                     COPIES.with(|c| c.borrow_mut().truncate(copies_before));
                     let mut m = map();
@@ -3022,7 +3028,6 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                 }
                 job.cache_key = Some(key);
             }
-            size_job(ready, &mut job);
             mark_rehydrate(&job, d, cpu_hdr);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);

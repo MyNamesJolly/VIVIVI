@@ -643,25 +643,23 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// `VIVIVI_DSTORAGE_PRIORITY=below|lowest` (unset: normal, as before): the workers' thread
-/// priority. A burst of the title's reads runs every worker at once (one a logical processor,
-/// [`scheduler`]): file reads and inflate on all of them, at the priority of the threads that
-/// make the frame. On the boat the frames over 40 ms fall where such bursts do (the same
-/// seconds in every run, lfs-b samples, 10 Dec: the workers on the processor 31 ticks a long
-/// frame against 2.6 a usual one). Below normal, a frame thread that becomes ready takes a
-/// processor from a worker at once; the reads still run on whatever is free. Not measured on
-/// the card as written: off until it is.
+/// `VIVIVI_DSTORAGE_PRIORITY=normal|below|lowest|above|highest` (unset: `below`, -1):
+/// the workers' thread priority. A burst of the title's reads runs every worker at once
+/// (one a logical processor, [`scheduler`]): file reads and decode on all of them. Running
+/// below normal lets a frame/render thread preempt a worker immediately while reads still
+/// run on all idle logical processors.
 fn worker_priority() -> Option<i32> {
     static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
         let v = std::env::var("VIVIVI_DSTORAGE_PRIORITY").unwrap_or_default();
         let priority = match v.trim() {
-            "below" | "-1" => -1,
+            "normal" | "0" => return None,
+            "" | "below" | "-1" => -1,
             "lowest" | "-2" => -2,
             // (12 December: the other way, for the user's drives with late reads.)
             "above" | "1" => 1,
             "highest" | "2" => 2,
-            _ => return None,
+            _ => -1,
         };
         tracing::info!(priority, "dstorage: workers' priority set (VIVIVI_DSTORAGE_PRIORITY)");
         Some(priority)

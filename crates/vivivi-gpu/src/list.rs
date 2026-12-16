@@ -363,11 +363,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                crate::host::reap_now(0, Idle(host, 0));
                 continue;
             }
             if projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                crate::host::reap_now(0, Idle(host, 0));
                 continue;
             }
             let bytes = host.release_mut();
@@ -393,6 +395,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 } else {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    crate::host::reap_now(0, Idle(host, 0));
                 }
             }
         }

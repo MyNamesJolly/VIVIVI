@@ -1794,7 +1794,7 @@ fn quad_later_threads() -> usize {
 }
 
 fn parse_later_threads(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(4, |n| n.clamp(1, 32))
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, 32))
 }
 
 /// The variants [`listed`] left to the background, those of pipelines drawn
@@ -2877,8 +2877,7 @@ fn workers() -> bool {
                             }
                         };
                         let priority = match tier {
-                            WorkTier::Background => THREAD_PRIORITY_IDLE,
-                            WorkTier::Later => THREAD_PRIORITY_LOWEST,
+                            WorkTier::Background | WorkTier::Later => THREAD_PRIORITY_IDLE,
                             WorkTier::Rest if DRAWN_RELEASED.load(Ordering::Relaxed) => THREAD_PRIORITY_LOWEST,
                             _ => THREAD_PRIORITY_BELOW_NORMAL,
                         };
@@ -3394,7 +3393,7 @@ mod tests {
         assert_eq!(name(queue.pop_work(0, true, false)), "none");
         assert_eq!(name(queue.pop_work(0, true, true)), "make l Later");
         assert_eq!(name(queue.pop_work(0, true, true)), "none");
-        assert_eq!(parse_later_threads(None), 4);
+        assert_eq!(parse_later_threads(None), 1);
         assert_eq!(parse_later_threads(Some("0")), 1);
         assert_eq!(parse_later_threads(Some(" 6 ")), 6);
     }

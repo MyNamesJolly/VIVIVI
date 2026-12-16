@@ -34,7 +34,6 @@ use super::{BCPACK, INVALID_DATA, MEMORY_SOURCE, Request, ZLIB};
 pub(crate) struct Archive {
     idx: &'static [u8],
     data: PathBuf,
-    readers: Mutex<Vec<std::fs::File>>,
     /// The index was made by this build's BCPack decoder.
     bcpack: bool,
 }
@@ -115,7 +114,7 @@ pub(super) fn open(dir: &std::path::Path, rel: &str, size: u64, time: u64) -> Op
         tracing::warn!(archive = rel, "dstorage ahead: the store was made by another BCPack decoder; its BCPack chunks are not served");
     }
     tracing::debug!(archive = rel, records = (idx.len() - ahead::HEADER) / ahead::RECORD, "dstorage ahead: store attached");
-    Some(Arc::new(Archive { idx, data, readers: Mutex::new(Vec::new()), bcpack }))
+    Some(Arc::new(Archive { idx, data, bcpack }))
 }
 
 /// The whole file mapped read-only, for the rest of the process.
@@ -158,23 +157,37 @@ impl Archive {
     }
 
     fn read(&self, rec: &Record, out: &mut [u8]) -> bool {
-        let reader = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop().or_else(|| {
-            const FILE_SHARE_READ: u32 = 1;
-            std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&self.data).ok()
-        });
-        let Some(reader) = reader else { return false };
-        let mut done = 0;
-        let ok = loop {
-            if done == out.len() {
-                break true;
+        // Per-worker thread-local open file handle cache: each dstorage worker
+        // keeps its own synchronous handle per `.dat` archive with zero mutex
+        // locking or cross-thread contention. (`Archive`s stay in `OPENED` for
+        // the process lifetime, so `self as *const Archive as usize` is stable.)
+        thread_local! {
+            static LOCAL_READERS: std::cell::RefCell<HashMap<usize, std::fs::File>> =
+                std::cell::RefCell::new(HashMap::new());
+        }
+        let key = std::ptr::from_ref(self) as usize;
+        LOCAL_READERS.with_borrow_mut(|map| {
+            let reader = match map.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    const FILE_SHARE_READ: u32 = 1;
+                    let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&self.data) else {
+                        return false;
+                    };
+                    e.insert(f)
+                }
+            };
+            let mut done = 0;
+            loop {
+                if done == out.len() {
+                    return true;
+                }
+                match reader.seek_read(&mut out[done..], rec.at + done as u64) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => done += n,
+                }
             }
-            match reader.seek_read(&mut out[done..], rec.at + done as u64) {
-                Ok(0) | Err(_) => break false,
-                Ok(n) => done += n,
-            }
-        };
-        self.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
-        ok
+        })
     }
 }
 
@@ -197,25 +210,36 @@ pub(super) fn serve(
     }
     let rec = archive.lookup(request)?;
     let size = request.destination_size as usize;
-    let served = STORED.with_borrow_mut(|stored| {
-        if stored.len() < rec.stored_size as usize {
-            stored.resize(rec.stored_size as usize, 0);
-        }
-        let stored = &mut stored[..rec.stored_size as usize];
-        if !stats::timed(Phase::Read, || archive.read(&rec, stored)) {
-            return false;
-        }
-        if check() {
-            compare(request, &rec, stored, bc, tables, scratch);
-        }
-        stats::timed(Phase::Write, || {
-            super::into_destination(request, into, size, |out| match ahead::decode(rec.store, stored, out) {
-                Ok(n) if n == size => Ok(n),
-                _ => Err(INVALID_DATA),
+    // Fast path for uncompressed (RAW) chunks: read straight into the destination
+    // buffer with zero intermediate `STORED` copy.
+    let served = if rec.store == ahead::RAW && rec.stored_size as usize == size && !check() {
+        stats::timed(Phase::Read, || {
+            super::into_destination(request, into, size, |out| {
+                if archive.read(&rec, out) { Ok(size) } else { Err(INVALID_DATA) }
             })
         })
         .is_ok()
-    });
+    } else {
+        STORED.with_borrow_mut(|stored| {
+            if stored.len() < rec.stored_size as usize {
+                stored.resize(rec.stored_size as usize, 0);
+            }
+            let stored = &mut stored[..rec.stored_size as usize];
+            if !stats::timed(Phase::Read, || archive.read(&rec, stored)) {
+                return false;
+            }
+            if check() {
+                compare(request, &rec, stored, bc, tables, scratch);
+            }
+            stats::timed(Phase::Write, || {
+                super::into_destination(request, into, size, |out| match ahead::decode(rec.store, stored, out) {
+                    Ok(n) if n == size => Ok(n),
+                    _ => Err(INVALID_DATA),
+                })
+            })
+            .is_ok()
+        })
+    };
     if !served {
         FAILED.fetch_add(1, Relaxed);
         return None;

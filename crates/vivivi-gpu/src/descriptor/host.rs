@@ -1490,18 +1490,50 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.dynamic_base) else {
+        self.release_batch(&[(first, n)]);
+    }
+
+    /// Gives back multiple `(first, n)` dynamic slot ranges under a single
+    /// `self.next` lock acquisition (used by `draw::State::clear` on `vivivi-land`).
+    pub(crate) fn release_batch(&self, ranges: &[(u32, u32)]) {
+        if ranges.is_empty() {
             return;
-        };
+        }
         let kept = if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
             self.kept.as_slice()
         } else {
             &[]
         };
-        let old = give_back(&self.next, kept, self.dynamic_base, self.dynamic, at, n, |given| {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        });
+        let mut old = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total_given = 0u32;
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.dynamic_base) else {
+                    continue;
+                };
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    for (i, taken) in slots.iter_mut().enumerate() {
+                        if !*taken {
+                            continue;
+                        }
+                        total_given += 1;
+                        let index = (self.dynamic_base as usize).saturating_add(at as usize + i);
+                        if let Some(slot) = kept.get(index)
+                            && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            old.push(resource);
+                        }
+                        *taken = false;
+                    }
+                }
+            }
+            if total_given != 0 {
+                self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         for old in old {
             crate::host::retire(old);
         }

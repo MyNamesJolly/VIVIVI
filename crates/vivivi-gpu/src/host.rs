@@ -1118,11 +1118,11 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
                     };
-                    // (At highest with `VIVIVI_TEX_PRIORITY_FLOOR`: a release takes the locks a placement holds.)
-                    let level = if crate::texheap::floor_on() { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                    let _ = SetThreadPriority(GetCurrentThread(), level);
+                    // Always run the background COM reaper at BELOW_NORMAL; any
+                    // D3D12MA lock it touches raises briefly to NORMAL via `floor`.
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
@@ -3783,17 +3783,39 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
-        copies.reuse();
-        uploads.reuse();
+        let dropped_upload_bytes = *upload_bytes as usize;
         *upload_bytes = 0;
-        kept.reuse();
+        copies.reuse();
+        // Offload COM `Release()` storms (upload buffers, kept pipelines/heaps,
+        // readback buffers) from `vivivi-land` onto `vivivi-reaper` when a list
+        // holds substantial COM objects.
+        if uploads.len() + kept.len() + backs.len() >= 4 || dropped_upload_bytes > 0 {
+            struct DeferredCom {
+                _uploads: Vec<ID3D12Resource>,
+                _kept: Vec<windows::core::IUnknown>,
+                _backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+            }
+            // SAFETY: D3D12 COM objects are free-threaded and their submission has finished.
+            unsafe impl Send for DeferredCom {}
+            reap_now(
+                dropped_upload_bytes,
+                DeferredCom {
+                    _uploads: std::mem::take(uploads),
+                    _kept: std::mem::take(kept),
+                    _backs: std::mem::take(backs),
+                },
+            );
+        } else {
+            uploads.reuse();
+            kept.reuse();
+            backs.reuse();
+        }
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
-        backs.reuse();
         wrote.reuse();
         texture_backs.reuse();
         readbacks.reuse();
@@ -5794,11 +5816,8 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    // Non-blocking background recycler: run at NORMAL priority by default so
-    // it does not steal fast-core CPU from the title's render/recording
-    // threads (+2), boosting temporarily to ABOVE_NORMAL only if landed
-    // batches back up.
-    let mut boosted = false;
+    // Non-blocking background recycler: keep at NORMAL priority (never boost
+    // to ABOVE_NORMAL) so list recycling bursts never preempt render threads.
     loop {
         let landed = {
             let mut line = line();
@@ -5808,19 +5827,6 @@ fn lander() {
             }
             std::mem::take(&mut line.landed)
         };
-        let want_boost = landed.len() >= 16;
-        if want_boost != boosted {
-            boosted = want_boost;
-            #[cfg(windows)]
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                    THREAD_PRIORITY_NORMAL,
-                };
-                let level = if boosted { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
-                let _ = SetThreadPriority(GetCurrentThread(), level);
-            }
-        }
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
             crate::list::recycle(lists, &order);

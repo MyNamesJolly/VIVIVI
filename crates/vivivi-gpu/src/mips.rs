@@ -600,15 +600,18 @@ static PENDING_REMAKES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static REMAKES_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 /// Whether a change's host texture is made on the thread that landed its
-/// last bytes, once they are detiled (`VIVIVI_MIPS_PREMAKE`, on unless
-/// `0`). Made by the drain otherwise, on the submitting thread: one run
-/// made up to 2,071 there in one frame, about 0.2 ms each (a 310 ms frame
-/// had 210 ms of it). The texture is the same either way (`Hosted::texture`
-/// makes it once, whoever asks first) and starts in the copy destination
-/// state; only the thread and the moment differ.
+/// last bytes, once they are detiled (`VIVIVI_MIPS_PREMAKE`). When
+/// `VIVIVI_TEX_AHEAD > 0` (the default), dedicated `ahead` workers already
+/// create host textures in the background at BELOW_NORMAL priority, so
+/// `premake` defaults OFF to prevent 12 `dstorage` threads from racing them
+/// and creating unpaced bursts of thousands of textures in one frame.
 fn premake() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VIVIVI_MIPS_PREMAKE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var("VIVIVI_MIPS_PREMAKE").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => ahead::level() == 0,
+    })
 }
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
@@ -764,7 +767,7 @@ mod ahead {
     /// 0 off; 1 mip changes (`1`, `on`, `true`); 2 also loaded textures (`2`, `all`:
     /// [`super::hand_out_loaded`]'s). Defaults to 2 so neither loaded textures nor
     /// mip-level drops stall the graphics submit thread (`Host::mips_send`).
-    fn level() -> u8 {
+    pub(super) fn level() -> u8 {
         static LEVEL: OnceLock<u8> = OnceLock::new();
         *LEVEL.get_or_init(|| {
             let level = match std::env::var("VIVIVI_TEX_AHEAD").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -780,15 +783,17 @@ mod ahead {
         })
     }
 
-    /// Makes `hosted`'s texture on a 2-thread worker pool, unless something else
-    /// has by then or nothing holds it any more. `loaded`: a loaded texture's
-    /// (level 2 only).
+    /// Makes `hosted`'s texture on a 2-thread BELOW_NORMAL worker pool, unless
+    /// something else has by then or nothing holds it any more. `loaded`: a
+    /// loaded texture's (level 2 only).
     pub(super) fn make(hosted: &Arc<Hosted>, loaded: bool) {
         if level() < if loaded { 2 } else { 1 } {
             return;
         }
         type Shared = (Mutex<VecDeque<Job>>, Condvar);
         static POOL: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
+        static PACE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static PACE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let pool = POOL.get_or_init(|| {
             let shared: Arc<Shared> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
             let mut spawned = 0usize;
@@ -797,6 +802,13 @@ mod ahead {
                 let ok = std::thread::Builder::new()
                     .name(format!("vivivi: mip textures ahead-{i}"))
                     .spawn(move || {
+                        #[cfg(windows)]
+                        unsafe {
+                            use windows::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        }
                         let (lock, ready) = &*shared;
                         loop {
                             let job = {
@@ -810,6 +822,21 @@ mod ahead {
                                 && Arc::strong_count(&hosted) > 1
                             {
                                 hosted.texture(crate::texevents::Maker::Thread);
+                                // Gentle burst pacing during live play: first 64 creations
+                                // per frame run unthrottled, then yield briefly every 16
+                                // creations so 1,000+ texture streaming bursts do not
+                                // saturate CPU/D3D12MA locks during a single frame.
+                                let frame = crate::queue::presented();
+                                if frame > 0 {
+                                    if PACE_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+                                        PACE_COUNT.store(1, std::sync::atomic::Ordering::Relaxed);
+                                    } else {
+                                        let n = PACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                        if n > 64 && n % 16 == 0 {
+                                            std::thread::sleep(std::time::Duration::from_millis(1));
+                                        }
+                                    }
+                                }
                             }
                         }
                     })
