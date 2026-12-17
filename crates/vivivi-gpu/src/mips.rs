@@ -594,10 +594,15 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS: Mutex<VecDeque<Op>> = Mutex::new(VecDeque::new());
 static OPS_NONEMPTY: AtomicBool = AtomicBool::new(false);
-static PENDING_REMAKES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static OPS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PENDING_REMAKES: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
 static REMAKES_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn ops_len() -> usize {
+    OPS_LEN.load(Relaxed)
+}
 
 /// Whether a change's host texture is made on the thread that landed its
 /// last bytes, once they are detiled (`VIVIVI_MIPS_PREMAKE`). When
@@ -618,20 +623,23 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     let before = queued.len();
     queued.extend(ops);
-    if queued.len() > before {
+    let len = queued.len();
+    if len > before {
+        OPS_LEN.store(len, Relaxed);
         OPS_NONEMPTY.store(true, Release);
     }
 }
 
-/// What waits for the submission about to start, in order, paced on `Op::Shows`
-/// boundaries so a massive streaming burst spreads across consecutive submissions
-/// without starving frame submit.
+/// What waits for the submission about to start, in order, drained in O(cut)
+/// from the front of `VecDeque<Op>` (avoiding O(N) `Vec::split_off` VirtualAlloc /
+/// memcpy / VirtualFree storms during 40k-op save-load waves).
 pub(crate) fn take_paced(max_shows: usize, max_ops: usize) -> Vec<Op> {
     if !OPS_NONEMPTY.load(Acquire) {
         return Vec::new();
     }
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
+        OPS_LEN.store(0, Relaxed);
         OPS_NONEMPTY.store(false, Release);
         return Vec::new();
     }
@@ -645,47 +653,51 @@ pub(crate) fn take_paced(max_shows: usize, max_ops: usize) -> Vec<Op> {
                 break;
             }
         }
-        // Enforce `max_ops` even across large `Op::Upload` / `Op::Copy` bursts
-        // queued ahead of their `Op::Shows`, preventing unbounded single-submit
-        // `texmips` spikes. Splitting uploads ahead of `Op::Shows` is safe:
-        // uploads finish on the GPU in order before the later `Op::Shows` flips.
         if i + 1 >= max_ops {
             cut = i + 1;
             break;
         }
     }
-    if cut >= queued.len() {
+    let taken: Vec<Op> = queued.drain(..cut).collect();
+    let rem = queued.len();
+    OPS_LEN.store(rem, Relaxed);
+    if rem == 0 {
         OPS_NONEMPTY.store(false, Release);
-        std::mem::take(&mut *queued)
+        if queued.capacity() > 16_384 {
+            queued.shrink_to(4_096);
+        }
     } else {
-        let rest = queued.split_off(cut);
-        let taken = std::mem::replace(&mut *queued, rest);
         OPS_NONEMPTY.store(true, Release);
-        taken
     }
+    taken
 }
 
-/// Takes any overflow slot remakes left over from a paced `mips_send` burst.
-pub(crate) fn take_pending_remakes() -> Vec<u64> {
-    if !REMAKES_NONEMPTY.load(Acquire) {
+/// Takes up to `max` overflow slot remakes from the front of `PENDING_REMAKES` in O(k).
+pub(crate) fn take_pending_remakes_max(max: usize) -> Vec<u64> {
+    if !REMAKES_NONEMPTY.load(Acquire) || max == 0 {
         return Vec::new();
     }
     let mut pending = PENDING_REMAKES.lock().unwrap_or_else(|e| e.into_inner());
-    REMAKES_NONEMPTY.store(false, Release);
-    std::mem::take(&mut *pending)
+    let n = pending.len().min(max);
+    let out: Vec<u64> = pending.drain(..n).collect();
+    if pending.is_empty() {
+        REMAKES_NONEMPTY.store(false, Release);
+        if pending.capacity() > 16_384 {
+            pending.shrink_to(4_096);
+        }
+    }
+    out
 }
 
-/// Pushes overflow slot remakes back so the next submission drains them via
-/// `descriptor::remake(..., By::Drain)`.
+/// Pushes overflow slot remakes back to the front of `PENDING_REMAKES` in O(k).
 pub(crate) fn requeue_remakes(rest: &[u64]) {
     if rest.is_empty() {
         return;
     }
     let mut pending = PENDING_REMAKES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next = Vec::with_capacity(rest.len() + pending.len());
-    next.extend_from_slice(rest);
-    next.append(&mut pending);
-    *pending = next;
+    for &slot in rest.iter().rev() {
+        pending.push_front(slot);
+    }
     REMAKES_NONEMPTY.store(true, Release);
 }
 
@@ -840,11 +852,11 @@ mod ahead {
                             {
                                 hosted.texture(crate::texevents::Maker::Thread);
                                 burst = burst.wrapping_add(1);
-                                // Pace massive zone-load waves (hundreds/thousands of textures
-                                // queued at once) so kernel/driver CreatePlacedResource calls
-                                // spread smoothly instead of starving render threads on 6C/12T.
-                                if backlog > 64 && (burst & 63) == 0 {
-                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                // Lightly yield during large waves without sleeping 1 ms during
+                                // initial save load (`ahead` already runs BELOW_NORMAL with
+                                // `Floor` released before `CreatePlacedResource`).
+                                if backlog > 256 && (burst & 63) == 0 {
+                                    std::thread::yield_now();
                                 }
                             }
                         }

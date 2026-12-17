@@ -497,13 +497,15 @@ fn recycle_flights(flights: impl IntoIterator<Item = (Vec<Detached>, Vec<usize>)
         if dynamic_all.len() > 1 {
             dynamic_all.sort_unstable_by_key(|&(heap, _, _)| heap);
         }
-        // Raise priority briefly ONLY across the global-lock flushes; offload
-        // all reaper submissions outside `floor::locks()` so `vivivi-land`
-        // never runs COM/descriptor drops at elevated priority.
+        // Raise priority briefly ONLY across the global-lock flushes (including
+        // `stage::take_ready` so `ORDER` lock is never held at NORMAL priority);
+        // offload all reaper submissions and `Ended` drops outside `floor::locks()`.
         let mut overflow_idle: Vec<Idle> = Vec::new();
+        let ready_ended;
         {
             let _raised = crate::floor::locks();
             crate::descriptor::release_dynamic_batch(&dynamic_all);
+            ready_ended = crate::descriptor::stage::take_ready(&live_serials);
             batch.flush_locks();
             if !states.is_empty() {
                 let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,7 +531,7 @@ fn recycle_flights(flights: impl IntoIterator<Item = (Vec<Detached>, Vec<usize>)
                 }
             }
         }
-        crate::descriptor::stage::end_batch(&live_serials);
+        crate::descriptor::stage::let_go_batch(ready_ended);
         batch.flush_reap();
         if !overflow_idle.is_empty() {
             crate::host::reap_now(0, overflow_idle);

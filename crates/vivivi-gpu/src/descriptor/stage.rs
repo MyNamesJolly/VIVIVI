@@ -587,22 +587,40 @@ impl Live {
     }
 }
 
+/// Opaque handle for ended staged entries taken under `ORDER` inside
+/// `floor::locks()`, to be released outside `floor::locks()` via [`let_go_batch`].
+pub(crate) struct ReadyBatch(Vec<Ended>);
+
+/// Removes a batch of live serials under `ORDER` and returns ended entries ready
+/// to be released. Designed to run inside `floor::locks()`, paired with
+/// [`let_go_batch`] called *outside* `floor::locks()` so `ORDER` never suffers
+/// priority inversion and `Ended` drops never run at elevated priority.
+pub(crate) fn take_ready(serials: &[u64]) -> ReadyBatch {
+    if serials.is_empty() {
+        return ReadyBatch(Vec::new());
+    }
+    let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    for &s in serials {
+        if s != 0 {
+            order.live.remove(&s);
+        }
+    }
+    ReadyBatch(order.ready())
+}
+
+/// Releases ended entries returned by [`take_ready`] (offloading `Ended::Set`
+/// and large batches to `vivivi-reaper`).
+pub(crate) fn let_go_batch(ready: ReadyBatch) {
+    if !ready.0.is_empty() {
+        let_go(ready.0);
+    }
+}
+
 /// Ends a batch of live serials (from [`Live::take_serial`]) under one
 /// `ORDER` lock acquisition.
 pub(crate) fn end_batch(serials: &[u64]) {
-    if serials.is_empty() {
-        return;
-    }
-    let ready = {
-        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        for &s in serials {
-            if s != 0 {
-                order.live.remove(&s);
-            }
-        }
-        order.ready()
-    };
-    let_go(ready);
+    let ready = take_ready(serials);
+    let_go_batch(ready);
 }
 
 impl Drop for Live {

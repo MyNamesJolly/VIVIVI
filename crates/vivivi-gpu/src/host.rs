@@ -1089,7 +1089,9 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// across all ~10-12 submissions in a frame so massive bursts stay smooth.
 static TEXSEND_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static TEXSEND_USED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const TEXSEND_FRAME_BUDGET_US: u64 = 2_000;
+static TEXSEND_SUBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_FRAME_SUBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+const TEXSEND_FRAME_BUDGET_US: u64 = 3_000;
 
 const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
@@ -3802,13 +3804,16 @@ struct BatchCom {
     kept: Vec<windows::core::IUnknown>,
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
     held: Vec<Box<dyn std::any::Any + Send>>,
+    copies_held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    wrote: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
     extra: Vec<Box<dyn std::any::Any + Send>>,
 }
-// SAFETY: D3D12 COM objects are free-threaded and their submission has finished.
+// SAFETY: D3D12 COM objects and Arcs are free-threaded and their submission has finished.
 unsafe impl Send for BatchCom {}
 
 /// Scratch chunk buffer returned by [`HostList::release_mut_batched`] so
-/// `list::recycle` flushes chunks, leases, and deferred COM drops once per landing.
+/// `list::recycle` flushes chunks, leases, and deferred COM/Arc drops once per landing.
 pub(crate) struct RecycleBatch {
     chunks: Vec<(Chunk, u64)>,
     leases: [Vec<std::sync::Arc<crate::allocators::Pooled>>; 2],
@@ -3822,10 +3827,13 @@ impl RecycleBatch {
             chunks: Vec::with_capacity(cap),
             leases: [Vec::new(), Vec::new()],
             com: BatchCom {
-                uploads: Vec::new(),
-                kept: Vec::new(),
+                uploads: Vec::with_capacity(cap),
+                kept: Vec::with_capacity(cap * 4),
                 backs: Vec::new(),
                 held: Vec::new(),
+                copies_held: Vec::with_capacity(cap * 4),
+                wrote: Vec::with_capacity(cap * 2),
+                open_uses: Vec::with_capacity(cap),
                 extra: Vec::new(),
             },
             reap_bytes: 0,
@@ -3852,12 +3860,15 @@ impl RecycleBatch {
         }
     }
 
-    /// Offloads accumulated COM drops to `vivivi-reaper` (called outside `floor::locks()`).
+    /// Offloads accumulated COM and Arc drops to `vivivi-reaper` (called outside `floor::locks()`).
     pub(crate) fn flush_reap(self) {
         let has_any = !self.com.uploads.is_empty()
             || !self.com.kept.is_empty()
             || !self.com.backs.is_empty()
             || !self.com.held.is_empty()
+            || !self.com.copies_held.is_empty()
+            || !self.com.wrote.is_empty()
+            || !self.com.open_uses.is_empty()
             || !self.com.extra.is_empty();
         if has_any {
             reap_now(self.reap_bytes, self.com);
@@ -3917,10 +3928,19 @@ impl Deferred {
                 b.com.backs.extend(backs.drain(..));
                 b.com.held.extend(held.drain(..));
             }
+            // Drain Arcs into pre-sized flat BatchCom Vecs via `.drain(..)` so
+            // BOTH: (1) every HostList container keeps its warm heap capacity, AND
+            // (2) atomic Arc::drop / final resource destructions run on vivivi-reaper.
             copies.reuse();
-            copies_held.reuse();
-            wrote.reuse();
-            open_uses.reuse();
+            if !copies_held.is_empty() {
+                b.com.copies_held.extend(copies_held.drain().map(|(_, v)| v));
+            }
+            if !wrote.is_empty() {
+                b.com.wrote.extend(wrote.drain().map(|(_, v)| v));
+            }
+            if !open_uses.is_empty() {
+                b.com.open_uses.extend(open_uses.drain(..));
+            }
         } else {
             copies.reuse();
             if uploads.len() + kept.len() + backs.len() + held.len() >= 4 || dropped_upload_bytes > 0 {
@@ -7642,10 +7662,32 @@ impl Host {
         let frame = crate::frame::current();
         if TEXSEND_FRAME.load(Ordering::Relaxed) != frame {
             TEXSEND_FRAME.store(frame, Ordering::Relaxed);
+            let prev_subs = TEXSEND_SUBS.swap(0, Ordering::Relaxed);
+            if prev_subs > 0 {
+                LAST_FRAME_SUBS.store(prev_subs, Ordering::Relaxed);
+            }
             TEXSEND_USED_US.store(0, Ordering::Relaxed);
             return 0;
         }
         TEXSEND_USED_US.load(Ordering::Relaxed)
+    }
+
+    /// Adaptive `z_texsend` pacing budget:
+    /// - Loading screen / menu (`last_frame_subs <= 4`): drain ~38k save-load textures
+    ///   at full speed *before* world entry so props never appear black for 1-2s.
+    /// - Post-entry / teleport catch-up (`ops_len > 1024`): clear backlog in <0.3s.
+    /// - Steady driving: keep `z_texsend` bounded cleanly under 3 ms/frame.
+    fn texsend_budget() -> (u64, bool, bool) {
+        let loading = LAST_FRAME_SUBS.load(Ordering::Relaxed) <= 4;
+        let catchup = !loading && crate::mips::ops_len() > 1_024;
+        let budget = if loading {
+            14_000
+        } else if catchup {
+            5_000
+        } else {
+            TEXSEND_FRAME_BUDGET_US
+        };
+        (budget, loading, catchup)
     }
 
     fn texsend_charge(us: u64) {
@@ -7658,6 +7700,8 @@ impl Host {
         pre: &mut Option<&mut Vec<Option<ID3D12CommandList>>>,
     ) {
         let _zone = vivivi_tracy::zone!("texture_send");
+        let _ = Self::texsend_frame_used();
+        TEXSEND_SUBS.fetch_add(1, Ordering::Relaxed);
         use crate::slowframes::{time, Part};
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
@@ -7674,7 +7718,17 @@ impl Host {
             let _timed = time(Part::TexDrainList);
             self.texture_drain(number, drained, pre, synced_gfx);
         }
-        let max_due = if Self::texsend_frame_used() < TEXSEND_FRAME_BUDGET_US { 192 } else { 8 };
+        let (budget_us, loading, catchup) = Self::texsend_budget();
+        let under = Self::texsend_frame_used() < budget_us;
+        let max_due = if loading {
+            512
+        } else if under {
+            192
+        } else if catchup {
+            64
+        } else {
+            32
+        };
         let due = crate::texevents::due_paced(max_due);
         if !due.is_empty() {
             let _timed = time(Part::TexMirror);
@@ -7689,7 +7743,13 @@ impl Host {
         }
         let _timed = time(Part::TexLinger);
         let linger_began = std::time::Instant::now();
-        let max_linger = if Self::texsend_frame_used() < TEXSEND_FRAME_BUDGET_US { 64 } else { 16 };
+        let max_linger = if loading {
+            256
+        } else if Self::texsend_frame_used() < budget_us {
+            64
+        } else {
+            16
+        };
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         let lingered = crate::texevents::lingered_paced(finished(), max_linger);
@@ -7827,9 +7887,19 @@ impl Host {
                 crate::descriptor::mirror_now(handle);
             }
         } else {
+            let (budget_us, loading, catchup) = Self::texsend_budget();
             let frame_used = Self::texsend_frame_used();
-            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_000));
-            let min_mirrors: usize = if rem_us == 0 { 4 } else { 32 };
+            let cap_us = if loading { 6_000 } else if catchup { 2_500 } else { 1_500 };
+            let rem_us = u128::from(budget_us.saturating_sub(frame_used).min(cap_us));
+            let min_mirrors: usize = if loading {
+                256
+            } else if rem_us == 0 {
+                if catchup { 32 } else { 16 }
+            } else if catchup {
+                96
+            } else {
+                48
+            };
             let began = std::time::Instant::now();
             let mut seen = FastSet::default();
             seen.reserve(drained.mirrors.len());
@@ -7860,18 +7930,33 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         let mips_began = std::time::Instant::now();
+        let (budget_us, loading, catchup) = Self::texsend_budget();
         let frame_used = Self::texsend_frame_used();
-        let mut pending_remakes = crate::mips::take_pending_remakes();
-        let (max_shows, max_ops) = if frame_used < TEXSEND_FRAME_BUDGET_US {
-            (48, 192)
+        let max_pending = if loading { 2_048 } else if catchup { 512 } else { 256 };
+        let mut pending_remakes = crate::mips::take_pending_remakes_max(max_pending);
+        let (max_shows, max_ops) = if loading {
+            (512, 2_048)
+        } else if frame_used < budget_us {
+            if catchup { (128, 512) } else { (48, 192) }
+        } else if catchup {
+            (16, 64)
         } else {
-            (4, 16)
+            (8, 32)
         };
         let ops = crate::mips::take_paced(max_shows, max_ops);
         if ops.is_empty() {
             if !pending_remakes.is_empty() {
-                let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_000));
-                let min_remakes: usize = if rem_us == 0 { 8 } else { 32 };
+                let cap_us = if loading { 6_000 } else if catchup { 2_500 } else { 1_500 };
+                let rem_us = u128::from(budget_us.saturating_sub(frame_used).min(cap_us));
+                let min_remakes: usize = if loading {
+                    256
+                } else if rem_us == 0 {
+                    if catchup { 32 } else { 16 }
+                } else if catchup {
+                    96
+                } else {
+                    48
+                };
                 let began = std::time::Instant::now();
                 let mut seen_slots = FastSet::default();
                 seen_slots.reserve(pending_remakes.len());
@@ -8124,8 +8209,17 @@ impl Host {
             let so_far = mips_began.elapsed().as_micros() as u64;
             Self::texsend_charge(so_far);
             let used_now = Self::texsend_frame_used();
-            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(used_now).min(1_000));
-            let min_remakes: usize = if rem_us == 0 { 8 } else { 32 };
+            let cap_us = if loading { 6_000 } else if catchup { 2_500 } else { 1_500 };
+            let rem_us = u128::from(budget_us.saturating_sub(used_now).min(cap_us));
+            let min_remakes: usize = if loading {
+                256
+            } else if rem_us == 0 {
+                if catchup { 32 } else { 16 }
+            } else if catchup {
+                96
+            } else {
+                48
+            };
             let began = std::time::Instant::now();
             let mut seen_slots = FastSet::default();
             seen_slots.reserve(pending_remakes.len());

@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1227,8 +1227,8 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
-    /// Title slots the events wrote, to make at the drain.
-    mirrors: Vec<u64>,
+    /// Title slots the events wrote, to make at the drain (`VecDeque` for O(k) paced drain/requeue).
+    mirrors: VecDeque<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
@@ -1749,7 +1749,7 @@ pub(crate) fn can_direct_mirror(view: &View) -> bool {
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| {
-        q.mirrors.push(handle);
+        q.mirrors.push_back(handle);
         QUEUE_NONEMPTY.store(true, Release);
     });
 }
@@ -4138,8 +4138,17 @@ pub(crate) fn take() -> Option<Drained> {
                 return Some(None);
             }
             q.bytes = 0;
-            QUEUE_NONEMPTY.store(false, Release);
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            let uploads = std::mem::take(&mut q.uploads);
+            let unbind = std::mem::take(&mut q.unbind);
+            // Cap per-submission mirror drain at 1024 so huge bursts stay O(k) without
+            // allocating/requeueing giant Vecs every submission.
+            let take_m = q.mirrors.len().min(1024);
+            let mirrors: Vec<u64> = q.mirrors.drain(..take_m).collect();
+            if q.mirrors.is_empty() && q.mirrors.capacity() > 16_384 {
+                q.mirrors.shrink_to(4_096);
+            }
+            QUEUE_NONEMPTY.store(!q.mirrors.is_empty(), Release);
+            Some(Some((uploads, mirrors, unbind)))
         });
         match taken {
             Some(taken) => break taken?,
@@ -4178,10 +4187,9 @@ pub(crate) fn requeue_mirrors(rest: &[u64]) {
         return;
     }
     with_queue(|q| {
-        let mut next = Vec::with_capacity(rest.len() + q.mirrors.len());
-        next.extend_from_slice(rest);
-        next.append(&mut q.mirrors);
-        q.mirrors = next;
+        for &handle in rest.iter().rev() {
+            q.mirrors.push_front(handle);
+        }
         QUEUE_NONEMPTY.store(true, Release);
     });
 }

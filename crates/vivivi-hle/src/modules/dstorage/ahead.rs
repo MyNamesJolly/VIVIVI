@@ -315,7 +315,10 @@ struct ChunkCache {
 
 impl ChunkCache {
     const SHARDS: usize = 16;
-    const MAX_ENTRY: usize = 4 << 20;
+    /// Cap cached entries at 256 KiB (strictly below mimalloc's 512 KiB OS-alloc
+    /// threshold) so cache churn stays 100% inside mimalloc's warm slab allocator
+    /// and never triggers Windows `VirtualAlloc`/`VirtualFree` demand-zero fault storms.
+    const MAX_ENTRY: usize = 256 << 10;
 
     fn new(total_bytes: usize) -> Self {
         let per_shard = total_bytes / Self::SHARDS;
@@ -353,8 +356,8 @@ fn chunk_cache() -> Option<&'static ChunkCache> {
     CACHE
         .get_or_init(|| {
             let mb: usize = match std::env::var("VIVIVI_DSTORAGE_AHEAD_CACHE_MB") {
-                Ok(v) => v.trim().parse().unwrap_or(256),
-                Err(_) => 256,
+                Ok(v) => v.trim().parse().unwrap_or(64),
+                Err(_) => 64,
             };
             if mb == 0 {
                 tracing::info!("dstorage ahead: compressed chunk cache disabled (VIVIVI_DSTORAGE_AHEAD_CACHE_MB=0)");
