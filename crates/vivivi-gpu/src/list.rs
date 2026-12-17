@@ -422,74 +422,89 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    let n = lists.len();
-    let mut ran_bits = 0u128;
-    let mut ran_vec = Vec::new();
-    if n <= 128 {
-        for &idx in ran {
-            if idx < 128 {
-                ran_bits |= 1u128 << idx;
-            }
-        }
-    } else {
-        ran_vec.resize(n, false);
-        for &idx in ran {
-            if idx < n {
-                ran_vec[idx] = true;
-            }
-        }
+    recycle_flights(std::iter::once((lists, ran.to_vec())));
+}
+
+/// Coalesces all landed flights drained by `lander()` into a single
+/// `RecycleBatch`, single `floor::locks()` raise, and single `IDLE` /
+/// `SPARE_STATES` lock acquisition.
+pub(crate) fn recycle_all(
+    landed: Vec<(std::time::Instant, Vec<Detached>, Vec<usize>)>,
+    max_age_us: &std::sync::atomic::AtomicU64,
+) {
+    let ages: Vec<std::time::Instant> = landed.iter().map(|(at, _, _)| *at).collect();
+    recycle_flights(landed.into_iter().map(|(_, lists, order)| (lists, order)));
+    for at in ages {
+        max_age_us.fetch_max(at.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    let was_ran = |i: usize| -> bool {
-        if n <= 128 {
-            (ran_bits & (1u128 << i)) != 0
-        } else {
-            ran_vec[i]
-        }
-    };
+}
+
+fn recycle_flights(flights: impl IntoIterator<Item = (Vec<Detached>, Vec<usize>)>) {
+    let flights: Vec<(Vec<Detached>, Vec<usize>)> = flights.into_iter().collect();
+    let total: usize = flights.iter().map(|(l, _)| l.len()).sum();
+    if total == 0 {
+        return;
+    }
     if crate::perf_flags::opt_list_reuse() {
-        let mut states = Vec::with_capacity(n);
-        let mut live_serials = Vec::with_capacity(n);
+        let mut states = Vec::with_capacity(total);
+        let mut live_serials = Vec::with_capacity(total);
         let mut dynamic_all: Vec<(usize, u32, u32)> = Vec::new();
-        let mut batch = crate::host::RecycleBatch::new(n);
-        let mut to_idle = Vec::with_capacity(n);
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
-        let mut projected = idle_len;
-        for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
-            if let Some(mut state) = _state {
-                state.clear_batched(Some(&mut live_serials), Some(&mut dynamic_all), Some(batch.reap_vec()));
-                states.push(state);
+        let mut batch = crate::host::RecycleBatch::new(total);
+        let mut to_idle = Vec::with_capacity(total);
+        for (lists, ran) in flights {
+            let n = lists.len();
+            let mut ran_bits = 0u128;
+            let mut ran_vec = Vec::new();
+            if n <= 128 {
+                for &idx in &ran {
+                    if idx < 128 {
+                        ran_bits |= 1u128 << idx;
+                    }
+                }
+            } else {
+                ran_vec.resize(n, false);
+                for &idx in &ran {
+                    if idx < n {
+                        ran_vec[idx] = true;
+                    }
+                }
             }
-            if !_uploads.is_empty() {
-                batch.push_reap(0, _uploads);
+            let was_ran = |i: usize| -> bool {
+                if n <= 128 {
+                    (ran_bits & (1u128 << i)) != 0
+                } else {
+                    ran_vec[i]
+                }
+            };
+            for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
+                if let Some(mut state) = _state {
+                    state.clear_batched(Some(&mut live_serials), Some(&mut dynamic_all), Some(batch.reap_vec()));
+                    states.push(state);
+                }
+                if !_uploads.is_empty() {
+                    batch.push_reap(0, _uploads);
+                }
+                if !was_ran(i) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                    batch.push_reap(0, Idle(host, 0));
+                    continue;
+                }
+                let bytes = host.release_mut_batched(&mut batch);
+                to_idle.push((host, bytes));
             }
-            if !was_ran(i) {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-                batch.push_reap(0, Idle(host, 0));
-                continue;
-            }
-            if projected >= IDLE_MOST.0 {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                batch.push_reap(0, Idle(host, 0));
-                continue;
-            }
-            let bytes = host.release_mut_batched(&mut batch);
-            to_idle.push((host, bytes));
-            projected += 1;
         }
         if dynamic_all.len() > 1 {
             dynamic_all.sort_unstable_by_key(|&(heap, _, _)| heap);
         }
-        // Raise priority briefly across the 6 batched global-lock flushes so
-        // `vivivi-land` cannot be preempted while holding locks shared with
-        // HIGHEST-priority recording and submit threads.
+        // Raise priority briefly ONLY across the global-lock flushes; offload
+        // all reaper submissions outside `floor::locks()` so `vivivi-land`
+        // never runs COM/descriptor drops at elevated priority.
         let mut overflow_idle: Vec<Idle> = Vec::new();
         {
             let _raised = crate::floor::locks();
             crate::descriptor::release_dynamic_batch(&dynamic_all);
-            crate::descriptor::stage::end_batch(&live_serials);
-            batch.flush();
+            batch.flush_locks();
             if !states.is_empty() {
                 let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
                 for state in states {
@@ -514,44 +529,72 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 }
             }
         }
+        crate::descriptor::stage::end_batch(&live_serials);
+        batch.flush_reap();
         if !overflow_idle.is_empty() {
             crate::host::reap_now(0, overflow_idle);
         }
         return;
     }
-    let mut live_serials = Vec::with_capacity(n);
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named
-        // (the state cleared as dropping it did, and kept for another).
-        if let Some(mut state) = _state {
-            state.clear_batched(Some(&mut live_serials), None, None);
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
+    let mut live_serials = Vec::with_capacity(total);
+    for (lists, ran) in flights {
+        let n = lists.len();
+        let mut ran_bits = 0u128;
+        let mut ran_vec = Vec::new();
+        if n <= 128 {
+            for &idx in &ran {
+                if idx < 128 {
+                    ran_bits |= 1u128 << idx;
+                }
+            }
+        } else {
+            ran_vec.resize(n, false);
+            for &idx in &ran {
+                if idx < n {
+                    ran_vec[idx] = true;
+                }
             }
         }
-        drop(_uploads);
-        if !was_ran(i) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            continue;
-        }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes; and its allocators' leases.
-        host.release();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        let was_ran = |i: usize| -> bool {
+            if n <= 128 {
+                (ran_bits & (1u128 << i)) != 0
+            } else {
+                ran_vec[i]
+            }
+        };
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            // The descriptor slots and the upload memory its commands named
+            // (the state cleared as dropping it did, and kept for another).
+            if let Some(mut state) = _state {
+                state.clear_batched(Some(&mut live_serials), None, None);
+                let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+                if spare.len() < IDLE_MOST.0 {
+                    spare.push(state);
+                }
+            }
+            drop(_uploads);
+            if !was_ran(i) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                continue;
+            }
+            if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                continue;
+            }
+            // As the title's reset does: what the list kept for its commands
+            // goes; and its allocators' leases.
+            host.release();
+            let bytes = host.scratch_kept();
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            }
         }
     }
     crate::descriptor::stage::end_batch(&live_serials);

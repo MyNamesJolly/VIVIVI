@@ -715,29 +715,81 @@ impl Layout {
                 body.iter()
                     .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
             });
-            for z in 0..depth {
-                let (s, inner) = self.split(first + z);
-                let base = u64::from(s) * self.slice_size + m.offset;
-                for y in 0..m.height {
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                    if linear {
-                        let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                        copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                    } else {
-                        let tiled_row = (base + self.row(m, y, inner)) as usize;
-                        match chunk_size {
-                            Some(8) if tiled_row.is_multiple_of(8) => {
-                                copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+            // When detiling swizzled rows into a destination that may live in
+            // Write-Combined D3D12 upload heap memory, assemble each row (or
+            // contiguous strip of rows when there is no row-pitch padding) in a
+            // thread-local L1-cached buffer before flushing with one contiguous
+            // write so 8/16/32-byte runs never cause partial WC flushes.
+            if DETILE && !linear && runs.len() > 1 {
+                thread_local! {
+                    static ROW_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                const MAX_STRIP_BYTES: usize = 64 * 1024;
+                let strip_rows = if row_pitch == bytes && bytes > 0 {
+                    (MAX_STRIP_BYTES / bytes).clamp(1, 8).min(m.height as usize)
+                } else {
+                    1
+                };
+                ROW_BUF.with_borrow_mut(|row_buf| {
+                    let need_buf = bytes * strip_rows;
+                    if row_buf.len() < need_buf {
+                        row_buf.resize(need_buf, 0);
+                    }
+                    for z in 0..depth {
+                        let (s, inner) = self.split(first + z);
+                        let base = u64::from(s) * self.slice_size + m.offset;
+                        let mut y = 0u32;
+                        while y < m.height {
+                            let count = strip_rows.min((m.height - y) as usize);
+                            let linear_start = z as usize * depth_pitch + y as usize * row_pitch;
+                            for dy in 0..count {
+                                let tiled_row = (base + self.row(m, y + dy as u32, inner)) as usize;
+                                let buf_off = dy * bytes;
+                                match chunk_size {
+                                    Some(8) if tiled_row.is_multiple_of(8) => {
+                                        copy_runs::<8, true>(src, row_buf, body, tiled_row, buf_off)
+                                    }
+                                    Some(16) if tiled_row.is_multiple_of(16) => {
+                                        copy_runs::<16, true>(src, row_buf, body, tiled_row, buf_off)
+                                    }
+                                    Some(32) if tiled_row.is_multiple_of(32) => {
+                                        copy_runs::<32, true>(src, row_buf, body, tiled_row, buf_off)
+                                    }
+                                    _ => copy_runs::<0, true>(src, row_buf, body, tiled_row, buf_off),
+                                }
+                                copy_runs::<0, true>(src, row_buf, last, tiled_row, buf_off);
                             }
-                            Some(16) if tiled_row.is_multiple_of(16) => {
-                                copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                            }
-                            Some(32) if tiled_row.is_multiple_of(32) => {
-                                copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                            }
-                            _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                            let total = count * bytes;
+                            dst[linear_start..][..total].copy_from_slice(&row_buf[..total]);
+                            y += count as u32;
                         }
-                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    }
+                });
+            } else {
+                for z in 0..depth {
+                    let (s, inner) = self.split(first + z);
+                    let base = u64::from(s) * self.slice_size + m.offset;
+                    for y in 0..m.height {
+                        let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                        if linear {
+                            let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                            copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                        } else {
+                            let tiled_row = (base + self.row(m, y, inner)) as usize;
+                            match chunk_size {
+                                Some(8) if tiled_row.is_multiple_of(8) => {
+                                    copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                Some(16) if tiled_row.is_multiple_of(16) => {
+                                    copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                Some(32) if tiled_row.is_multiple_of(32) => {
+                                    copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                            }
+                            copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                        }
                     }
                 }
             }

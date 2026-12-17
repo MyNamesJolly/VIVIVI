@@ -16,11 +16,11 @@
 //! served request the usual way as well and compares (counted and said; for checks, not play).
 //! Counts are logged every 30 s while requests are served.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vivivi_formats::ahead::{self, Header, Record};
@@ -32,6 +32,8 @@ use super::{BCPACK, INVALID_DATA, MEMORY_SOURCE, Request, ZLIB};
 
 /// An archive's store: its index, mapped, its coarse offset directory, and its data file.
 pub(crate) struct Archive {
+    /// Small monotonic identifier used for direct per-worker reader indexing and chunk caching.
+    id: usize,
     idx: &'static [u8],
     dir: Vec<u64>,
     data: PathBuf,
@@ -41,8 +43,11 @@ pub(crate) struct Archive {
     bcpack: bool,
 }
 
+static NEXT_ARCHIVE_ID: AtomicUsize = AtomicUsize::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static NO_RECORD: AtomicU64 = AtomicU64::new(0);
 static OTHER: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -162,7 +167,9 @@ pub(super) fn open(dir: &std::path::Path, rel: &str, size: u64, time: u64) -> Op
     }
     let dir = ahead::build_dir(idx);
     let align = volume_align(&data);
+    let id = NEXT_ARCHIVE_ID.fetch_add(1, Relaxed);
     tracing::debug!(
+        id,
         archive = rel,
         records = (idx.len() - ahead::HEADER) / ahead::RECORD,
         dir_entries = dir.len(),
@@ -170,7 +177,7 @@ pub(super) fn open(dir: &std::path::Path, rel: &str, size: u64, time: u64) -> Op
         unbuffered = unbuffered(),
         "dstorage ahead: store attached"
     );
-    Some(Arc::new(Archive { idx, dir, data, align, bcpack }))
+    Some(Arc::new(Archive { id, idx, dir, data, align, bcpack }))
 }
 
 /// The whole file mapped read-only, for the rest of the process.
@@ -256,6 +263,114 @@ impl Drop for AlignedScratch {
     }
 }
 
+type CacheKey = (usize, u64, u32);
+
+struct CacheShard {
+    entries: HashMap<CacheKey, Arc<[u8]>>,
+    order: VecDeque<CacheKey>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl CacheShard {
+    fn new(budget: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn get(&self, key: &CacheKey) -> Option<Arc<[u8]>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: CacheKey, data: Arc<[u8]>) {
+        let len = data.len();
+        if len == 0 || len > self.budget || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.bytes + len > self.budget {
+            let Some(old_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_val) = self.entries.remove(&old_key) {
+                self.bytes = self.bytes.saturating_sub(old_val.len());
+            }
+        }
+        self.bytes += len;
+        self.entries.insert(key, data);
+        self.order.push_back(key);
+    }
+}
+
+/// Bounded, sharded in-memory FIFO cache of compressed `.dat` chunks
+/// (`VIVIVI_DSTORAGE_AHEAD_CACHE_MB`, default 256 MiB, `0` disables).
+/// Eliminates repeat NTFS + NVMe IRPs on city re-streaming without touching
+/// the OS Standby List.
+struct ChunkCache {
+    shards: [Mutex<CacheShard>; Self::SHARDS],
+}
+
+impl ChunkCache {
+    const SHARDS: usize = 16;
+    const MAX_ENTRY: usize = 4 << 20;
+
+    fn new(total_bytes: usize) -> Self {
+        let per_shard = total_bytes / Self::SHARDS;
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(CacheShard::new(per_shard))),
+        }
+    }
+
+    #[inline]
+    fn shard_index(key: CacheKey) -> usize {
+        let mut h = key.1
+            ^ (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(key.2);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        (h as usize) & (Self::SHARDS - 1)
+    }
+
+    fn get(&self, key: CacheKey) -> Option<Arc<[u8]>> {
+        let idx = Self::shard_index(key);
+        let shard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        shard.get(&key)
+    }
+
+    fn insert(&self, key: CacheKey, data: Arc<[u8]>) {
+        let idx = Self::shard_index(key);
+        let mut shard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        shard.insert(key, data);
+    }
+}
+
+fn chunk_cache() -> Option<&'static ChunkCache> {
+    static CACHE: OnceLock<Option<ChunkCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mb: usize = match std::env::var("VIVIVI_DSTORAGE_AHEAD_CACHE_MB") {
+                Ok(v) => v.trim().parse().unwrap_or(256),
+                Err(_) => 256,
+            };
+            if mb == 0 {
+                tracing::info!("dstorage ahead: compressed chunk cache disabled (VIVIVI_DSTORAGE_AHEAD_CACHE_MB=0)");
+                return None;
+            }
+            let bytes = mb.saturating_mul(1024 * 1024);
+            tracing::info!(
+                mb,
+                shards = ChunkCache::SHARDS,
+                "dstorage ahead: compressed chunk cache enabled (VIVIVI_DSTORAGE_AHEAD_CACHE_MB)"
+            );
+            Some(ChunkCache::new(bytes))
+        })
+        .as_ref()
+}
+
 struct WorkerReader {
     file: std::fs::File,
     unbuffered: bool,
@@ -280,49 +395,51 @@ impl Archive {
     /// `FILE_FLAG_NO_BUFFERING` is active) and returns the `(start, end)` slice range inside `scratch`.
     fn read_into_scratch(&self, rec: &Record, scratch: &mut AlignedScratch) -> Option<(usize, usize)> {
         thread_local! {
-            static LOCAL_READERS: std::cell::RefCell<HashMap<usize, WorkerReader>> =
-                std::cell::RefCell::new(HashMap::new());
+            static LOCAL_READERS: std::cell::RefCell<Vec<Option<WorkerReader>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
         let stored_len = rec.stored_size as usize;
         if stored_len == 0 {
             return Some((0, 0));
         }
-        let key = std::ptr::from_ref(self) as usize;
+        let id = self.id;
         let want_unbuf = unbuffered();
-        LOCAL_READERS.with_borrow_mut(|map| {
-            let reader = match map.entry(key) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    const FILE_SHARE_READ: u32 = 1;
-                    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
-                    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
-                    let opened = if want_unbuf {
-                        std::fs::OpenOptions::new()
-                            .read(true)
-                            .share_mode(FILE_SHARE_READ)
-                            .custom_flags(FILE_FLAG_NO_BUFFERING)
-                            .open(&self.data)
-                            .map(|file| WorkerReader { file, unbuffered: true })
-                            .or_else(|_| {
-                                std::fs::OpenOptions::new()
-                                    .read(true)
-                                    .share_mode(FILE_SHARE_READ)
-                                    .custom_flags(FILE_FLAG_RANDOM_ACCESS)
-                                    .open(&self.data)
-                                    .map(|file| WorkerReader { file, unbuffered: false })
-                            })
-                    } else {
-                        std::fs::OpenOptions::new()
-                            .read(true)
-                            .share_mode(FILE_SHARE_READ)
-                            .custom_flags(FILE_FLAG_RANDOM_ACCESS)
-                            .open(&self.data)
-                            .map(|file| WorkerReader { file, unbuffered: false })
-                    };
-                    let Ok(wr) = opened else { return None };
-                    e.insert(wr)
-                }
-            };
+        LOCAL_READERS.with_borrow_mut(|readers| {
+            if readers.len() <= id {
+                readers.resize_with(id + 1, || None);
+            }
+            let slot = &mut readers[id];
+            if slot.is_none() {
+                const FILE_SHARE_READ: u32 = 1;
+                const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+                const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+                let opened = if want_unbuf {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ)
+                        .custom_flags(FILE_FLAG_NO_BUFFERING)
+                        .open(&self.data)
+                        .map(|file| WorkerReader { file, unbuffered: true })
+                        .or_else(|_| {
+                            std::fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(FILE_SHARE_READ)
+                                .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+                                .open(&self.data)
+                                .map(|file| WorkerReader { file, unbuffered: false })
+                        })
+                } else {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ)
+                        .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+                        .open(&self.data)
+                        .map(|file| WorkerReader { file, unbuffered: false })
+                };
+                let Ok(wr) = opened else { return None };
+                *slot = Some(wr);
+            }
+            let reader = slot.as_mut().unwrap();
             if reader.unbuffered {
                 let align = self.align;
                 let aligned_start = rec.at & !(align - 1);
@@ -404,31 +521,57 @@ pub(super) fn serve(
     }
     let rec = archive.lookup(request)?;
     let size = request.destination_size as usize;
-    let served = STORED.with_borrow_mut(|stored_buf| {
-        let Some((s, e)) = stats::timed(Phase::Read, || archive.read_into_scratch(&rec, stored_buf)) else {
-            return false;
-        };
-        let stored = stored_buf.slice(s, e);
+    let cache = chunk_cache();
+    let cache_key = (archive.id, rec.at, rec.stored_size);
+    let served = if let Some(cached) = cache.and_then(|c| c.get(cache_key)) {
+        CACHE_HITS.fetch_add(1, Relaxed);
         if check() {
-            compare(request, &rec, stored, bc, tables, scratch);
+            compare(request, &rec, &cached, bc, tables, scratch);
         }
-        let ok = stats::timed(Phase::Write, || {
-            super::into_destination(request, into, size, |out| match ahead::decode(rec.store, stored, out) {
+        stats::timed(Phase::Write, || {
+            super::into_destination(request, into, size, |out| match ahead::decode(rec.store, &cached, out) {
                 Ok(n) if n == size => Ok(n),
                 _ => Err(INVALID_DATA),
             })
         })
-        .is_ok();
-        stored_buf.trim_if_huge();
-        ok
-    });
+        .is_ok()
+    } else {
+        if cache.is_some() {
+            CACHE_MISSES.fetch_add(1, Relaxed);
+        }
+        STORED.with_borrow_mut(|stored_buf| {
+            let Some((s, e)) = stats::timed(Phase::Read, || archive.read_into_scratch(&rec, stored_buf)) else {
+                return false;
+            };
+            let stored = stored_buf.slice(s, e);
+            if let Some(c) = cache {
+                if !stored.is_empty() && stored.len() <= ChunkCache::MAX_ENTRY {
+                    c.insert(cache_key, Arc::<[u8]>::from(stored));
+                }
+            }
+            if check() {
+                compare(request, &rec, stored, bc, tables, scratch);
+            }
+            let ok = stats::timed(Phase::Write, || {
+                super::into_destination(request, into, size, |out| match ahead::decode(rec.store, stored, out) {
+                    Ok(n) if n == size => Ok(n),
+                    _ => Err(INVALID_DATA),
+                })
+            })
+            .is_ok();
+            stored_buf.trim_if_huge();
+            ok
+        })
+    };
     if !served {
         FAILED.fetch_add(1, Relaxed);
         return None;
     }
-    HITS.fetch_add(1, Relaxed);
+    let hits = HITS.fetch_add(1, Relaxed);
     HIT_BYTES.fetch_add(size as u64, Relaxed);
-    say();
+    if (hits & 4095) == 0 {
+        say();
+    }
     Some(Served::Stored)
 }
 
@@ -465,10 +608,12 @@ fn say() {
         return;
     }
     tracing::info!(
-        "dstorage ahead (VIVIVI_DSTORAGE_AHEAD), in total: served {} ({:.1} MB), not in the store {}, other sizes or codec {}, \
-         failed (went the usual way) {}; checked {}, different {}",
+        "dstorage ahead (VIVIVI_DSTORAGE_AHEAD), in total: served {} ({:.1} MB, cache hits {} / misses {}), \
+         not in the store {}, other sizes or codec {}, failed (went the usual way) {}; checked {}, different {}",
         HITS.load(Relaxed),
         HIT_BYTES.load(Relaxed) as f64 / 1e6,
+        CACHE_HITS.load(Relaxed),
+        CACHE_MISSES.load(Relaxed),
         NO_RECORD.load(Relaxed),
         OTHER.load(Relaxed),
         FAILED.load(Relaxed),

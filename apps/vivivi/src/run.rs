@@ -237,6 +237,7 @@ pub fn run(
     crate::hooks::job_pool_wake(&hash, image.base());
     crate::hooks::dedup_merge(&hash, image.base());
     crate::hooks::sparse_bitset_collect(&hash, image.base());
+    crate::hooks::install_cmdbuf_chunks_hook(&hash, image.base());
     // Mouse and keyboard (`VIVIVI_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vivivi_hle::mousehook::install(image.base()) };

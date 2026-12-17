@@ -244,11 +244,13 @@ fn ahead_start(allocator: &Allocator) {
     }
     let heaps = allocator.0 as usize;
     let made = std::thread::Builder::new().name("vivivi-heaps".to_owned()).spawn(move || {
-        // Short work a frame's threads would otherwise do under a lock: above them.
+        // Background 64 MiB CreateHeap calls must NOT run at TIME_CRITICAL (+15)
+        // or they preempt HIGHEST (+2) render/recording/submit threads on 6C/12T CPUs.
+        // With spare heaps buffered ahead, NORMAL (0) is ample.
         // SAFETY: this thread's own handle.
         unsafe {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
         let (lock, cvar) = ahead_wake_pair();
         loop {
@@ -281,7 +283,7 @@ fn ahead_start(allocator: &Allocator) {
             }
             let seq = lock.lock().unwrap_or_else(|e| e.into_inner());
             AHEAD_WAKE_NEEDED.store(true, std::sync::atomic::Ordering::Release);
-            let _ = cvar.wait_timeout(seq, std::time::Duration::from_millis(2));
+            let _ = cvar.wait_timeout(seq, std::time::Duration::from_millis(50));
             AHEAD_WAKE_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     });

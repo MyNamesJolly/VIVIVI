@@ -447,18 +447,18 @@ unsafe impl Sync for Memory {}
 /// streaming waves reuse warm, already-committed pages instead of churning
 /// `NtAllocateVirtualMemory` / demand-zero page faults / `NtFreeVirtualMemory`.
 struct MemPool {
-    buckets: [Vec<Box<[u8]>>; 9], // 2^16 (64 KiB) ..= 2^24 (16 MiB)
+    buckets: [Vec<Box<[u8]>>; 10], // 2^16 (64 KiB) ..= 2^25 (32 MiB)
     bytes: usize,
 }
 
 impl MemPool {
     const MIN_SHIFT: u32 = 16;
-    const MAX_SHIFT: u32 = 24;
-    const CAP_BYTES: usize = 384 << 20;
+    const MAX_SHIFT: u32 = 25;
+    const CAP_BYTES: usize = 512 << 20;
 
     const fn new() -> Self {
         Self {
-            buckets: [const { Vec::new() }; 9],
+            buckets: [const { Vec::new() }; 10],
             bytes: 0,
         }
     }
@@ -640,10 +640,18 @@ pub(crate) fn take_paced(max_shows: usize, max_ops: usize) -> Vec<Op> {
     for (i, op) in queued.iter().enumerate() {
         if matches!(op, Op::Shows { .. }) {
             shows += 1;
-            if shows >= max_shows || i + 1 >= max_ops {
+            if shows >= max_shows {
                 cut = i + 1;
                 break;
             }
+        }
+        // Enforce `max_ops` even across large `Op::Upload` / `Op::Copy` bursts
+        // queued ahead of their `Op::Shows`, preventing unbounded single-submit
+        // `texmips` spikes. Splitting uploads ahead of `Op::Shows` is safe:
+        // uploads finish on the GPU in order before the later `Op::Shows` flips.
+        if i + 1 >= max_ops {
+            cut = i + 1;
+            break;
         }
     }
     if cut >= queued.len() {
@@ -794,8 +802,16 @@ mod ahead {
         static POOL: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
         let pool = POOL.get_or_init(|| {
             let shared: Arc<Shared> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+            // Default to 1 paced BELOW_NORMAL worker: eliminates 2-thread self-contention
+            // on `D3D12MA::BlockVector::m_Mutex` and AMD's `CreatePlacedResource` lock
+            // while still creating >1,000 textures/frame without starving 6C/12T render threads.
+            let threads = std::env::var("VIVIVI_TEX_AHEAD_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 2);
             let mut spawned = 0usize;
-            for i in 0..2 {
+            for i in 0..threads {
                 let shared = Arc::clone(&shared);
                 let ok = std::thread::Builder::new()
                     .name(format!("vivivi: mip textures ahead-{i}"))
@@ -808,22 +824,28 @@ mod ahead {
                             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                         }
                         let (lock, ready) = &*shared;
+                        let mut burst = 0u32;
                         loop {
-                            let job = {
+                            let (job, backlog) = {
                                 let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 while q.is_empty() {
+                                    burst = 0;
                                     q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
                                 }
-                                q.pop_front()
+                                let job = q.pop_front();
+                                (job, q.len())
                             };
                             if let Some(Job(hosted)) = job
                                 && Arc::strong_count(&hosted) > 1
                             {
-                                // Background workers already run at BELOW_NORMAL with pre-allocated
-                                // 64 MiB spare heaps (`vivivi-heaps`) and priority-floor locking;
-                                // drain freely so `Host::mips_send` never stalls synchronously on
-                                // uncreated textures.
                                 hosted.texture(crate::texevents::Maker::Thread);
+                                burst = burst.wrapping_add(1);
+                                // Pace massive zone-load waves (hundreds/thousands of textures
+                                // queued at once) so kernel/driver CreatePlacedResource calls
+                                // spread smoothly instead of starving render threads on 6C/12T.
+                                if backlog > 64 && (burst & 63) == 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
                             }
                         }
                     })
@@ -2613,10 +2635,24 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
         Got::Card(hosted, plan) => (hosted, plan),
     };
+    // Bounded 16 MiB CPU-RAM cache of completed GPU readbacks for immutable
+    // loaded texture levels (`(handle, level)` is generation-tagged, so stale
+    // hits across handle reuse cannot occur).
+    static READBACK_CACHE: Mutex<(VecDeque<((u64, u32), Vec<u8>)>, usize)> =
+        Mutex::new((VecDeque::new(), 0));
+    const READBACK_CACHE_CAP: usize = 16 << 20;
+    if let Some(cached) = {
+        let g = READBACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.iter().find(|(k, _)| *k == (handle, level)).map(|(_, v)| v.clone())
+    } {
+        add(IMAGES_UPLOAD, 1);
+        return Some(plan.image(cached));
+    }
     let began = std::time::Instant::now();
+    let sent_sub = hosted.sent_number();
     let read = crate::host::host()
         .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total, sent_sub));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
@@ -2625,6 +2661,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     add(IMAGES_CARD, 1);
     // SAFETY: the read-back buffer's bytes hold each footprint.
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
+    if bytes.len() <= 4 << 20 {
+        let mut g = READBACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        while g.1.saturating_add(bytes.len()) > READBACK_CACHE_CAP {
+            let Some((_, old)) = g.0.pop_front() else { break };
+            g.1 = g.1.saturating_sub(old.len());
+        }
+        g.1 = g.1.saturating_add(bytes.len());
+        g.0.push_back(((handle, level), bytes.clone()));
+    }
     Some(plan.image(bytes))
 }
 

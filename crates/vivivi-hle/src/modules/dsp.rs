@@ -1079,7 +1079,7 @@ impl DspWorker {
 
     fn enqueue(&self, job: AsyncJob) {
         let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let should_wake = g.2;
+        let should_wake = std::mem::replace(&mut g.2, false);
         g.0.push_back(job);
         drop(g);
         if should_wake {

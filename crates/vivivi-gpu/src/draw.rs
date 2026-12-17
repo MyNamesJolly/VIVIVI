@@ -2988,13 +2988,11 @@ impl State {
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
-        if !held.is_empty() {
-            match reap_out {
-                Some(out) => out.push(Box::new(std::mem::take(held))),
-                None if held.len() >= 4 => crate::host::reap_now(0, std::mem::take(held)),
-                None => held.reuse(),
-            }
-        }
+        // Preserve `held`'s backing Vec capacity across list reuses (its `Arc`
+        // refs almost always have strong_count > 1; taking+boxing it forced
+        // ~230 Vec reallocations/frame on recording threads).
+        let _ = reap_out;
+        held.reuse();
         match live_serials {
             Some(buf) => {
                 let s = live.take_serial();

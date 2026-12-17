@@ -58,7 +58,7 @@ impl Policy {
             cache,
             linger: linger_us * f / 1_000_000,
             most: most_us * f / 1_000_000,
-            period_us: (linger_us / 2).max(250),
+            period_us: (linger_us / 2).max(1_000),
         }
     }
 }
@@ -458,11 +458,11 @@ fn start_watcher(p: &'static Policy) {
 fn watch(p: &'static Policy) {
     use windows_sys::Win32::System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
-        THREAD_PRIORITY_TIME_CRITICAL, WaitForSingleObject,
+        THREAD_PRIORITY_ABOVE_NORMAL, WaitForSingleObject,
     };
     // SAFETY: this thread's own priority; a timer of its own.
     let timer = unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         CreateWaitableTimerExW(
             std::ptr::null(),
             std::ptr::null(),

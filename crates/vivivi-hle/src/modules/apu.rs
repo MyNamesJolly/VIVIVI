@@ -215,7 +215,7 @@ impl WorkerQueue {
 
     fn push(&self, item: WorkItem) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let should_wake = guard.2;
+        let should_wake = std::mem::replace(&mut guard.2, false);
         guard.0.push_back(item);
         drop(guard);
         if should_wake {
@@ -279,7 +279,7 @@ impl WorkerScratch {
             2 => &mut self.stereo_pool,
             _ => return,
         };
-        if pool.len() < 32 {
+        if pool.len() < 128 {
             pool.push(d);
         }
     }
@@ -668,7 +668,11 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
     let (kind, stream, error) = (id.kind, id.stream, result.error);
     let (frames, bytes, input) = (result.frames, result.input_length, result.input);
     if error == S_OK {
-        if kind == PROCESS && frames > 0 && !DECODED.swap(true, Ordering::Relaxed) {
+        if kind == PROCESS
+            && frames > 0
+            && !DECODED.load(Ordering::Relaxed)
+            && !DECODED.swap(true, Ordering::Relaxed)
+        {
             tracing::info!(process, frames, bytes, "audio decoder: first packet decoded");
         }
         return;

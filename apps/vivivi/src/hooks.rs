@@ -748,6 +748,150 @@ pub fn sparse_bitset_collect(blake3_hex: &str, base: usize) {
     sparse_bitset_hook::install(blake3_hex, base);
 }
 
+// ---------------------------------------------------------------------------
+// Wave 11B: Raise command-buffer chunk pool 216 -> 448 (`VIVIVI_CMDBUF_CHUNKS`)
+// ---------------------------------------------------------------------------
+
+mod cmdbuf_chunks_hook {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    const DEFAULT_CHUNKS: u32 = 448;
+    const MIN_CHUNKS: u32 = 216;
+    const MAX_CHUNKS: u32 = 512;
+
+    static ORIG_POOL_INIT: AtomicUsize = AtomicUsize::new(0);
+    static CHUNK_COUNT_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static TARGET_CHUNKS: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn parse_target(env: Option<&str>) -> Option<u32> {
+        let Some(raw) = env else {
+            return Some(DEFAULT_CHUNKS);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Some(DEFAULT_CHUNKS);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "off" | "false" | "none") {
+            return None;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(n) => Some(n.clamp(MIN_CHUNKS, MAX_CHUNKS)),
+            Err(_) => {
+                tracing::warn!(
+                    "hook: VIVIVI_CMDBUF_CHUNKS={raw:?} is not a number or off; using default {DEFAULT_CHUNKS}"
+                );
+                Some(DEFAULT_CHUNKS)
+            }
+        }
+    }
+
+    extern "system" fn cmdbuf_pool_init_detour(a: usize, b: usize, c: usize, d: usize) -> usize {
+        let ptr = CHUNK_COUNT_ADDR.load(Ordering::Acquire) as *mut u32;
+        let target = TARGET_CHUNKS.load(Ordering::Acquire);
+        if !ptr.is_null() && target != 0 {
+            // SAFETY: `chunk_count` global (`0x0A94_3914`) in the mapped title image;
+            // `cmdbuf_pool_init` (`0x05C5_FF00`) runs once during graphics init before
+            // `transient_pool_init` or any recording worker reads `chunk_count`.
+            let old = unsafe { ptr.read_volatile() };
+            if old > 0 && old < target {
+                // SAFETY: same aligned writable u32 global in the title's `.data` section.
+                unsafe { ptr.write_volatile(target) };
+                tracing::info!(
+                    old,
+                    new = target,
+                    "hook: cmdbuf_pool_init raised chunk_count {old} -> {target} (VIVIVI_CMDBUF_CHUNKS)"
+                );
+            } else {
+                tracing::info!(
+                    old,
+                    target,
+                    "hook: cmdbuf_pool_init left chunk_count at {old} (target {target}, VIVIVI_CMDBUF_CHUNKS)"
+                );
+            }
+        }
+        // SAFETY: displaced prologue + jump-back stored by `vivivi_loader::detour` before
+        // this hook can run; preserves all four register args and returns `rax` verbatim.
+        let original: extern "system" fn(usize, usize, usize, usize) -> usize =
+            unsafe { std::mem::transmute(ORIG_POOL_INIT.load(Ordering::Acquire)) };
+        original(a, b, c, d)
+    }
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        let env = std::env::var("VIVIVI_CMDBUF_CHUNKS").ok();
+        let Some(target) = parse_target(env.as_deref()) else {
+            return;
+        };
+        let Some(phases) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
+            return;
+        };
+        let f = phases.cmdbuf_pool_init;
+        // Verify the 11-byte prologue before detouring; fail gracefully on mismatch.
+        // SAFETY: `base` is the mapped title image and no title thread runs yet.
+        let got = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+        if got != f.entry {
+            tracing::warn!(
+                "hook: cmdbuf_pool_init at title+{:#x} prologue mismatch (got {:02x?}, expected {:02x?}); chunk_count unchanged",
+                f.rva,
+                got,
+                f.entry
+            );
+            return;
+        }
+        CHUNK_COUNT_ADDR.store(base + phases.chunk_count, Ordering::Release);
+        TARGET_CHUNKS.store(target, Ordering::Release);
+        // SAFETY: exact verified 11-byte prologue with no RIP-relative operands; no title threads run yet.
+        match unsafe {
+            vivivi_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                cmdbuf_pool_init_detour as *const () as usize,
+                &ORIG_POOL_INIT,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                "hook: cmdbuf_pool_init at title+{:#x} raises chunk_count to {target} (VIVIVI_CMDBUF_CHUNKS)",
+                f.rva
+            ),
+            Err(e) => tracing::warn!(
+                "hook: cmdbuf_pool_init at title+{:#x} not placed: {e}; chunk_count unchanged",
+                f.rva
+            ),
+        }
+    }
+}
+
+/// Raises the title's command-buffer chunk pool count (`0x0A94_3914`, stock `216`)
+/// to `448` (configurable via `VIVIVI_CMDBUF_CHUNKS`, clamped to `216..=512`,
+/// `"0"` or `"off"` disables) right before `cmdbuf_pool_init` (`0x05C5_FF00`)
+/// allocates the pool and calls `transient_pool_init`. Call before the title runs.
+pub fn install_cmdbuf_chunks_hook(blake3_hex: &str, base: usize) {
+    cmdbuf_chunks_hook::install(blake3_hex, base);
+}
+
+#[cfg(test)]
+mod cmdbuf_chunks_tests {
+    use super::cmdbuf_chunks_hook::parse_target;
+
+    #[test]
+    fn parse_cmdbuf_chunks_env() {
+        assert_eq!(parse_target(None), Some(448));
+        assert_eq!(parse_target(Some("")), Some(448));
+        assert_eq!(parse_target(Some("0")), None);
+        assert_eq!(parse_target(Some("off")), None);
+        assert_eq!(parse_target(Some(" OFF ")), None);
+        assert_eq!(parse_target(Some("false")), None);
+        assert_eq!(parse_target(Some("100")), Some(216));
+        assert_eq!(parse_target(Some("216")), Some(216));
+        assert_eq!(parse_target(Some("384")), Some(384));
+        assert_eq!(parse_target(Some("448")), Some(448));
+        assert_eq!(parse_target(Some("512")), Some(512));
+        assert_eq!(parse_target(Some("999")), Some(512));
+        assert_eq!(parse_target(Some("bogus")), Some(448));
+    }
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`vivivi_game::hooks::Hooks::constant_alignments`): a table's

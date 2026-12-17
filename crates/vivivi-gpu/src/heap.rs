@@ -200,6 +200,19 @@ pub fn kept<T: Clone>(value: T) -> T {
 pub fn translations_ended(what: &str) {
     #[cfg(feature = "mimalloc")]
     if MODE.load(Relaxed) != OFF && collect_on() {
+        // Mid-session `mi_collect(true)` decommits all mimalloc arena pages,
+        // causing 9k-19k demand-zero page-fault storms when the next pipeline
+        // batch translates. Keep the big startup/hold collection, and skip
+        // mid-session forced decommits while >= 4 GiB physical RAM is free.
+        let is_startup = what.contains("hold") || what.contains("startup") || what.contains("earlier");
+        if !is_startup {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullAvailPhys >= (4u64 << 30) {
+                return;
+            }
+        }
         COLLECT_EPOCH.fetch_add(1, Relaxed);
         let before = mimalloc_commit_mb();
         collect_if_asked();

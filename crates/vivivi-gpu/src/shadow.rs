@@ -3356,35 +3356,46 @@ impl Shadow {
         let last = last_difference(gpu, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
-        let skip: Vec<(usize, usize)> = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
-                .iter()
-                .copied()
-                .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
-                .filter(|&(a, b)| a < at + n && b > at)
-                .collect()
-        };
-        title.clear();
-        title.resize(n, 0);
-        let mapped = crate::host::read_into((start + at) as *const u8, title);
-        let mut runs = Vec::new();
-        for (a, b) in outside(at, at + n, skip) {
-            let (a, b) = (a - at, b - at);
-            // Title memory that is not mapped: the CPU's side keeps what
-            // the card wrote, as before; `title` is scratch then.
-            merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
-            held[a..b].copy_from_slice(&gpu[a..b]);
+        thread_local! {
+            static RELAY_SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
-        if !mapped && !runs.is_empty() {
-            let id = self.id;
-            race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
-        }
-        if !mapped {
-            return 0;
-        }
-        store_runs(start + at, title, &runs)
+        RELAY_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (skip, runs) = &mut *scratch;
+            skip.clear();
+            {
+                let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+                skip.extend(
+                    dirty
+                        .iter()
+                        .copied()
+                        .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
+                        .filter(|&(a, b)| a < at + n && b > at),
+                );
+            }
+            title.clear();
+            title.resize(n, 0);
+            let mapped = crate::host::read_into((start + at) as *const u8, title);
+            runs.clear();
+            let skip_owned = std::mem::take(skip);
+            for (a, b) in outside(at, at + n, skip_owned) {
+                let (a, b) = (a - at, b - at);
+                // Title memory that is not mapped: the CPU's side keeps what
+                // the card wrote, as before; `title` is scratch then.
+                merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, runs);
+                held[a..b].copy_from_slice(&gpu[a..b]);
+            }
+            if !mapped && !runs.is_empty() {
+                let id = self.id;
+                race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
+            }
+            if !mapped {
+                return 0;
+            }
+            store_runs(start + at, title, runs)
+        })
     }
 }
 

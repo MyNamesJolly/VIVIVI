@@ -108,7 +108,7 @@ const BOUND: u64 = 256 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
-const OWN_UPLOAD: u64 = 8 << 20;
+const OWN_UPLOAD: u64 = 16 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -606,7 +606,11 @@ impl Hosted {
     /// no move (`crate::mips::level_image`).
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
-        hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        // Rest immutable loaded textures in COMMON: DIRECT implicitly promotes
+        // COMMON -> SHADER_RESOURCE and decays to COMMON at execute end, while
+        // `Host::read_now`'s independent COPY queue implicitly promotes
+        // COMMON -> COPY_SOURCE (<0.15 ms SDMA vs 16-21 ms behind graphics).
+        hosted.rest = D3D12_RESOURCE_STATE_COMMON;
         Some(Arc::new(hosted))
     }
 
@@ -728,6 +732,12 @@ impl Hosted {
         self.ready.store(true, Relaxed);
     }
 
+    /// The first submission number whose lists run after this texture's upload
+    /// copy (0 if not sent yet).
+    pub(crate) fn sent_number(&self) -> u64 {
+        self.sent.load(Relaxed)
+    }
+
     /// Whether every list that runs after a write of a slot now is ordered
     /// after its first copy: the copy is on the queue, and every submission
     /// sent before it has finished (the host's one queue runs them in
@@ -749,7 +759,10 @@ impl Drop for Hosted {
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it; release COM object on background reaper.
-        crate::host::retire_release(bytes as usize, texture);
+        // Pass 0 for system-RAM reaper budget: `bytes` is VRAM (D3D12 DEFAULT heap),
+        // not system upload memory; charging VRAM against REAPER_BYTE_BUDGET caused
+        // inline synchronous COM/descriptor drop storms on `vivivi-land`.
+        crate::host::retire_release(0, texture);
     }
 }
 
@@ -1168,7 +1181,7 @@ struct PooledArena {
 unsafe impl Send for PooledArena {}
 unsafe impl Sync for PooledArena {}
 
-const MAX_FREE_ARENAS: usize = 8;
+const MAX_FREE_ARENAS: usize = 12;
 static FREE_ARENAS: Mutex<Vec<RawArena>> = Mutex::new(Vec::new());
 
 impl Drop for PooledArena {
@@ -1324,6 +1337,7 @@ impl Queue {
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
+        let _raised = crate::floor::locks();
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
@@ -1335,16 +1349,19 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
     };
     let made = make_upload(want)?;
+    let _raised = crate::floor::locks();
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(_raised);
         drop(made);
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    drop(_raised);
     drop(spare);
     Some(r)
 }
@@ -1352,6 +1369,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
+    let _raised = crate::floor::locks();
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Queue::default))
 }
@@ -1700,6 +1718,33 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
     with_registry(|r| r.written.insert(handle, key));
 }
 
+/// Returns true if `view` references a mip/loaded handle whose host texture is
+/// already created, uploaded, finished on the GPU, has no pending mip change in
+/// flight, and no slot holds are active — so `descriptor::write_mip_view` can
+/// mirror the SRV directly on the calling thread instead of queueing into
+/// `QUEUE.mirrors` and stalling `Host::texture_drain` on the submit thread.
+pub(crate) fn can_direct_mirror(view: &View) -> bool {
+    if HOLDING.load(Relaxed) > 0 {
+        return false;
+    }
+    let View::Placed(false, resource, desc) = view else {
+        return false;
+    };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    let addr = address(desc);
+    if !crate::mips::is_handle(addr) {
+        return false;
+    }
+    with_registry(|r| {
+        !r.waiting.contains_key(&addr)
+            && r.entries
+                .get(&addr)
+                .is_some_and(|e| e.hosted.made().is_some() && e.hosted.copied_before_any_reader())
+    })
+}
+
 /// The record of an event was written at `handle` ([`slot_writing`]): its
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
@@ -2030,8 +2075,28 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+struct HeldGuard {
+    guard: std::sync::MutexGuard<'static, BTreeMap<u64, Held>>,
+    _raised: crate::floor::Raised,
+}
+
+impl std::ops::Deref for HeldGuard {
+    type Target = BTreeMap<u64, Held>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for HeldGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+fn held() -> HeldGuard {
+    let _raised = crate::floor::locks();
+    let guard = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    HeldGuard { guard, _raised }
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2517,8 +2582,8 @@ pub(crate) fn linger_batch(items: Vec<(u64, Arc<Hosted>)>, number: u64) {
 /// until its hold ends (the flip makes it), and so does one the title freed
 /// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
 /// made from a record since is not among them.
-pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+pub(crate) fn lingered_paced(finished: u64, max: usize) -> Vec<(u64, Arc<Hosted>)> {
+    if LINGERING.load(Relaxed) == 0 || max == 0 {
         return Vec::new();
     }
     let frame = crate::frame::current();
@@ -2530,7 +2595,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
-        while i < all.len() {
+        while i < all.len() && over.len() < max {
             let (number, since, handle, _) = &all[i];
             if *number <= finished
                 && since + LINGER_FRAMES <= frame
@@ -2561,6 +2626,10 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         });
     });
     over
+}
+
+pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
+    lingered_paced(finished, usize::MAX)
 }
 
 /// Whether the linger of the slot at `handle`, over by [`lingered`], is

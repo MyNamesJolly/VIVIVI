@@ -840,6 +840,10 @@ pub struct RenderPhases {
     /// 216 chunks of 128 KiB).
     pub chunk_size: usize,
     pub chunk_count: usize,
+    /// `cmdbuf_pool_init()`: allocates the command-buffer chunk pool
+    /// (`chunk_size * chunk_count`) dynamically from `chunk_size` and
+    /// `chunk_count` before `transient_pool_init` runs.
+    pub cmdbuf_pool_init: Function,
 }
 
 /// The ring of tasks the title's recording workers take from, first in
@@ -1700,6 +1704,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         chunk_size: 0xA94_3910,
         chunk_count: 0xA94_3914,
+        // push r15; push r14; push rsi; push rdi; push rbx; sub rsp, 40h (11 bytes, no RIP-rel).
+        cmdbuf_pool_init: Function {
+            rva: 0x05C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
     }),
     global_tables: Some(GlobalTables {
         // Each begins with four pushes (r15, r14, r13, r12).

@@ -668,6 +668,7 @@ fn worker_priority() -> Option<i32> {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::background_thread();
     if let Some(priority) = worker_priority() {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -898,10 +899,14 @@ impl Lane {
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
+            let first = if self.failures.is_empty() {
+                None
+            } else {
+                let later = self.failures.split_off(&seq);
+                std::mem::replace(&mut self.failures, later)
+                    .into_values()
+                    .next()
+            };
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);

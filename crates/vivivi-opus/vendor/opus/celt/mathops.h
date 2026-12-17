@@ -113,10 +113,17 @@ static OPUS_INLINE opus_val32 celt_maxabs32(const opus_val32 *x, int len)
 
 #ifndef FIXED_POINT
 
+#include <math.h>
+
+#ifdef FLOAT_APPROX
+#define celt_sqrt(x) (sqrtf((float)(x)))
+#define celt_cos_norm(x) (cosf((float)((.5f*PI)*(x))))
+#else
 #define celt_sqrt(x) ((float)sqrt(x))
+#define celt_cos_norm(x) ((float)cos((.5f*PI)*(x)))
+#endif
 #define celt_rsqrt(x) (1.f/celt_sqrt(x))
 #define celt_rsqrt_norm(x) (celt_rsqrt(x))
-#define celt_cos_norm(x) ((float)cos((.5f*PI)*(x)))
 #define celt_rcp(x) (1.f/(x))
 #define celt_div(a,b) ((a)/(b))
 #define frac_div32(a,b) ((float)(a)/(b))

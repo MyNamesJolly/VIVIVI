@@ -8737,6 +8737,11 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+// (The layer's: priority floor around D3D12MA pool lock in BlockVector::Free so
+// BELOW_NORMAL background reaper threads cannot hold m_Mutex across preemption.)
+extern "C" UINT32 vivivi_floor_tex_enter();
+extern "C" void vivivi_floor_tex_leave(UINT32 token);
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -8753,6 +8758,11 @@ void BlockVector::Free(Allocation* hAllocation)
 
     // Scope for lock.
     {
+        struct ViviviFreeFloor {
+            UINT32 token;
+            ViviviFreeFloor() : token(vivivi_floor_tex_enter()) {}
+            ~ViviviFreeFloor() { if (token != 0) vivivi_floor_tex_leave(token); }
+        } viviviFloor;
         MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
 
         NormalBlock* pBlock = hAllocation->m_Placed.block;

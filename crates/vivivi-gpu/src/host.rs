@@ -1089,9 +1089,9 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// across all ~10-12 submissions in a frame so massive bursts stay smooth.
 static TEXSEND_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static TEXSEND_USED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const TEXSEND_FRAME_BUDGET_US: u64 = 3_500;
+const TEXSEND_FRAME_BUDGET_US: u64 = 2_000;
 
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
@@ -1111,7 +1111,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(512);
         std::thread::Builder::new()
             .name("vivivi-reaper".into())
             .spawn(move || {
@@ -1145,8 +1145,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
+        if retired.is_empty() || !retired.iter().any(|(at, _)| *at <= finished) {
             Vec::new()
+        } else if retired.iter().all(|(at, _)| *at <= finished) {
+            std::mem::take(&mut *retired)
         } else {
             let (done, keep) = std::mem::take(&mut *retired)
                 .into_iter()
@@ -1158,14 +1160,17 @@ fn bury(finished: u64) {
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
+        if retired.is_empty() || !retired.iter().any(|(at, ..)| *at <= finished) {
             return;
+        } else if retired.iter().all(|(at, ..)| *at <= finished) {
+            std::mem::take(&mut *retired)
+        } else {
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, ..)| *at <= finished);
+            *retired = keep;
+            done
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
     };
     if release_done.is_empty() {
         return;
@@ -3792,12 +3797,22 @@ impl Deferred {
     }
 }
 
+struct BatchCom {
+    uploads: Vec<ID3D12Resource>,
+    kept: Vec<windows::core::IUnknown>,
+    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    held: Vec<Box<dyn std::any::Any + Send>>,
+    extra: Vec<Box<dyn std::any::Any + Send>>,
+}
+// SAFETY: D3D12 COM objects are free-threaded and their submission has finished.
+unsafe impl Send for BatchCom {}
+
 /// Scratch chunk buffer returned by [`HostList::release_mut_batched`] so
 /// `list::recycle` flushes chunks, leases, and deferred COM drops once per landing.
 pub(crate) struct RecycleBatch {
     chunks: Vec<(Chunk, u64)>,
     leases: [Vec<std::sync::Arc<crate::allocators::Pooled>>; 2],
-    reap: Vec<Box<dyn std::any::Any + Send>>,
+    com: BatchCom,
     reap_bytes: usize,
 }
 
@@ -3806,29 +3821,46 @@ impl RecycleBatch {
         Self {
             chunks: Vec::with_capacity(cap),
             leases: [Vec::new(), Vec::new()],
-            reap: Vec::with_capacity(cap),
+            com: BatchCom {
+                uploads: Vec::new(),
+                kept: Vec::new(),
+                backs: Vec::new(),
+                held: Vec::new(),
+                extra: Vec::new(),
+            },
             reap_bytes: 0,
         }
     }
 
     pub(crate) fn push_reap<T: Send + 'static>(&mut self, bytes: usize, item: T) {
         self.reap_bytes = self.reap_bytes.saturating_add(bytes);
-        self.reap.push(Box::new(item));
+        self.com.extra.push(Box::new(item));
     }
 
     pub(crate) fn reap_vec(&mut self) -> &mut Vec<Box<dyn std::any::Any + Send>> {
-        &mut self.reap
+        &mut self.com.extra
     }
 
-    /// Flushes all accumulated chunks, allocator leases, and COM drops in one
-    /// batched pass (called once per landing instead of ~230x/frame).
-    pub(crate) fn flush(self) {
+    /// Flushes chunks and allocator leases (called under `floor::locks()`).
+    pub(crate) fn flush_locks(&mut self) {
         if !self.chunks.is_empty() {
-            give_chunks(self.chunks);
+            give_chunks(std::mem::take(&mut self.chunks));
         }
-        crate::allocators::free_batch(self.leases);
-        if !self.reap.is_empty() {
-            reap_now(self.reap_bytes, self.reap);
+        let leases = std::mem::take(&mut self.leases);
+        if !leases[0].is_empty() || !leases[1].is_empty() {
+            crate::allocators::free_batch(leases);
+        }
+    }
+
+    /// Offloads accumulated COM drops to `vivivi-reaper` (called outside `floor::locks()`).
+    pub(crate) fn flush_reap(self) {
+        let has_any = !self.com.uploads.is_empty()
+            || !self.com.kept.is_empty()
+            || !self.com.backs.is_empty()
+            || !self.com.held.is_empty()
+            || !self.com.extra.is_empty();
+        if has_any {
+            reap_now(self.reap_bytes, self.com);
         }
     }
 }
@@ -3873,41 +3905,22 @@ impl Deferred {
         let dropped_upload_bytes = *upload_bytes as usize;
         *upload_bytes = 0;
         let has_com = !uploads.is_empty() || !kept.is_empty() || !backs.is_empty() || !held.is_empty();
-        // Offload COM `Release()` storms (upload buffers, kept pipelines/heaps,
-        // readback buffers, held boxed objects) from `vivivi-land` onto
-        // `vivivi-reaper` in one batch per landing.
+        // Offload ONLY true COM `Release()` objects into flat typed vectors on
+        // `RecycleBatch` via `.drain(..)` (preserving container capacities across
+        // list reuses!) and keep capacity-preserving `.reuse()` on Arc containers
+        // (`copies`, `copies_held`, `wrote`, `open_uses`).
         if let Some(b) = batch.as_deref_mut() {
             if has_com || dropped_upload_bytes > 0 {
-                struct DeferredCom {
-                    _uploads: Vec<ID3D12Resource>,
-                    _kept: Vec<windows::core::IUnknown>,
-                    _backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
-                    _held: Vec<Box<dyn std::any::Any + Send>>,
-                }
-                // SAFETY: D3D12 COM objects are free-threaded and their submission has finished.
-                unsafe impl Send for DeferredCom {}
-                b.push_reap(
-                    dropped_upload_bytes,
-                    DeferredCom {
-                        _uploads: std::mem::take(uploads),
-                        _kept: std::mem::take(kept),
-                        _backs: std::mem::take(backs),
-                        _held: std::mem::take(held),
-                    },
-                );
+                b.reap_bytes = b.reap_bytes.saturating_add(dropped_upload_bytes);
+                b.com.uploads.extend(uploads.drain(..));
+                b.com.kept.extend(kept.drain(..));
+                b.com.backs.extend(backs.drain(..));
+                b.com.held.extend(held.drain(..));
             }
-            if !copies.is_empty() {
-                b.push_reap(0, std::mem::take(copies));
-            }
-            if !copies_held.is_empty() {
-                b.push_reap(0, std::mem::take(copies_held));
-            }
-            if !wrote.is_empty() {
-                b.push_reap(0, std::mem::take(wrote));
-            }
-            if !open_uses.is_empty() {
-                b.push_reap(0, std::mem::take(open_uses));
-            }
+            copies.reuse();
+            copies_held.reuse();
+            wrote.reuse();
+            open_uses.reuse();
         } else {
             copies.reuse();
             if uploads.len() + kept.len() + backs.len() + held.len() >= 4 || dropped_upload_bytes > 0 {
@@ -4130,6 +4143,9 @@ static RELAY_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// Told when flights have landed ([`late`]): who waits for that looks
 /// again, and the lander ([`lander`]) takes their lists.
 static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
+/// Dedicated condvar for `lander()` so `relay_wait` notifications do not
+/// spuriously wake `lander()` when no new lists landed.
+static LANDER_READY: std::sync::Condvar = std::sync::Condvar::new();
 
 /// With [`late`], the order of what we put on the queue: the number of
 /// sends of changed ranges to copies in the card's memory so far
@@ -4272,7 +4288,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 384;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -5960,15 +5976,12 @@ fn lander() {
             let mut line = line();
             while line.landed.is_empty() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+                line = LANDER_READY.wait(line).unwrap_or_else(|e| e.into_inner());
             }
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        for (at, lists, order) in landed {
-            crate::list::recycle(lists, &order);
-            LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
+        crate::list::recycle_all(landed, &LAND_STATS[1]);
     }
 }
 
@@ -6087,20 +6100,20 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let n = line
+                    .line
+                    .iter()
+                    .position(|l| matches!(l, Late::Run(flight) if flight.fence > completed[flight.queue]))
+                    .unwrap_or(line.line.len());
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    let first = match line.line.first() {
+                        Some(Late::Run(flight)) => (flight.queue, flight.fence),
+                        _ => (crate::queues::GRAPHICS, 0),
+                    };
+                    break Err(first);
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -7651,12 +7664,17 @@ impl Host {
         let timed = time(Part::TexMips);
         let synced_gfx = self.mips_send(number, pre);
         drop(timed);
+        let take_began = std::time::Instant::now();
         if let Some(drained) = crate::texevents::take() {
+            let take_us = take_began.elapsed().as_micros() as u64;
+            if take_us > 0 {
+                Self::texsend_charge(take_us);
+            }
             crate::slowframes::count(Part::TexUploads, drained.uploads.len() as u64);
             let _timed = time(Part::TexDrainList);
             self.texture_drain(number, drained, pre, synced_gfx);
         }
-        let max_due = if Self::texsend_frame_used() < TEXSEND_FRAME_BUDGET_US { 192 } else { 32 };
+        let max_due = if Self::texsend_frame_used() < TEXSEND_FRAME_BUDGET_US { 192 } else { 8 };
         let due = crate::texevents::due_paced(max_due);
         if !due.is_empty() {
             let _timed = time(Part::TexMirror);
@@ -7670,21 +7688,27 @@ impl Host {
             crate::texevents::flips_took(elapsed);
         }
         let _timed = time(Part::TexLinger);
+        let linger_began = std::time::Instant::now();
+        let max_linger = if Self::texsend_frame_used() < TEXSEND_FRAME_BUDGET_US { 64 } else { 16 };
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
-            // (A slot shows only a texture that was made.)
-            if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
-            {
-                crate::slotfree::nulled(
-                    handle,
-                    false,
-                    || "a released texture of the registry".to_string(),
-                    || "by the end of a linger".to_string(),
-                );
-                crate::texevents::nulled();
+        let lingered = crate::texevents::lingered_paced(finished(), max_linger);
+        if !lingered.is_empty() {
+            for (handle, hosted) in lingered {
+                // (A slot shows only a texture that was made.)
+                if let Some(texture) = hosted.made()
+                    && crate::descriptor::unmake_shown(handle, texture)
+                {
+                    crate::slotfree::nulled(
+                        handle,
+                        false,
+                        || "a released texture of the registry".to_string(),
+                        || "by the end of a linger".to_string(),
+                    );
+                    crate::texevents::nulled();
+                }
             }
+            Self::texsend_charge(linger_began.elapsed().as_micros() as u64);
         }
     }
 
@@ -7804,8 +7828,8 @@ impl Host {
             }
         } else {
             let frame_used = Self::texsend_frame_used();
-            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_500));
-            let min_mirrors: usize = if rem_us == 0 { 16 } else { 48 };
+            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_000));
+            let min_mirrors: usize = if rem_us == 0 { 4 } else { 32 };
             let began = std::time::Instant::now();
             let mut seen = FastSet::default();
             seen.reserve(drained.mirrors.len());
@@ -7835,21 +7859,19 @@ impl Host {
     ) -> bool {
         use crate::mips::Op;
         use crate::texevents::Hosted;
-        // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
         let mips_began = std::time::Instant::now();
         let frame_used = Self::texsend_frame_used();
         let mut pending_remakes = crate::mips::take_pending_remakes();
         let (max_shows, max_ops) = if frame_used < TEXSEND_FRAME_BUDGET_US {
             (48, 192)
         } else {
-            (8, 32)
+            (4, 16)
         };
         let ops = crate::mips::take_paced(max_shows, max_ops);
         if ops.is_empty() {
             if !pending_remakes.is_empty() {
-                let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_500));
-                let min_remakes: usize = if rem_us == 0 { 16 } else { 48 };
+                let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(frame_used).min(1_000));
+                let min_remakes: usize = if rem_us == 0 { 8 } else { 32 };
                 let began = std::time::Instant::now();
                 let mut seen_slots = FastSet::default();
                 seen_slots.reserve(pending_remakes.len());
@@ -8102,8 +8124,8 @@ impl Host {
             let so_far = mips_began.elapsed().as_micros() as u64;
             Self::texsend_charge(so_far);
             let used_now = Self::texsend_frame_used();
-            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(used_now).min(1_500));
-            let min_remakes: usize = if rem_us == 0 { 16 } else { 48 };
+            let rem_us = u128::from(TEXSEND_FRAME_BUDGET_US.saturating_sub(used_now).min(1_000));
+            let min_remakes: usize = if rem_us == 0 { 8 } else { 32 };
             let began = std::time::Instant::now();
             let mut seen_slots = FastSet::default();
             seen_slots.reserve(pending_remakes.len());
@@ -8850,9 +8872,12 @@ impl Host {
         texture: &ID3D12Resource,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
+        sent_submission: u64,
     ) -> Option<Vec<u8>> {
         struct Own {
             list: Prelude,
+            copy_queue: Option<ID3D12CommandQueue>,
+            copy_list: Option<Prelude>,
             fence: ID3D12Fence,
             event: HANDLE,
             sent: u64,
@@ -8860,6 +8885,11 @@ impl Host {
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
         static OWN: Mutex<Option<Own>> = Mutex::new(None);
+        static USE_COPY_QUEUE: OnceLock<bool> = OnceLock::new();
+        let copy_queue_enabled = *USE_COPY_QUEUE.get_or_init(|| {
+            !std::env::var("VIVIVI_READBACK_COPY_QUEUE")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        });
         let _zone = vivivi_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
@@ -8868,13 +8898,52 @@ impl Host {
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                let (copy_queue, copy_list) = if copy_queue_enabled {
+                    let qdesc = D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    };
+                    match self.device.CreateCommandQueue::<ID3D12CommandQueue>(&qdesc) {
+                        Ok(q) => {
+                            let pair = (|| -> windows::core::Result<Prelude> {
+                                let a: ID3D12CommandAllocator =
+                                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                                let l: ID3D12GraphicsCommandList =
+                                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &a, None)?;
+                                l.Close()?;
+                                Ok((a, l))
+                            })()
+                            .ok();
+                            if pair.is_some() { (Some(q), pair) } else { (None, None) }
+                        }
+                        Err(_) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                Some(Own { list, copy_queue, copy_list, fence, event, sent: 0 })
             };
         }
         let o = own.as_mut()?;
         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
         o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
+        // Immutable loaded textures rest in COMMON. Once their initial upload
+        // submission has completed on the graphics queue, an independent COPY
+        // (SDMA) queue executes the readback in <0.15 ms without waiting behind
+        // ~18 ms of queued graphics rendering.
+        let use_copy = (sent_submission == 0 || finished() >= sent_submission)
+            && o.copy_queue.is_some()
+            && o.copy_list.is_some();
+        let ((allocator, list), fence, event, sent) = if use_copy {
+            (o.copy_list.as_ref().unwrap(), &o.fence, o.event, o.sent)
+        } else {
+            (&o.list, &o.fence, o.event, o.sent)
+        };
+        let queue_ref: &ID3D12CommandQueue = if use_copy {
+            o.copy_queue.as_ref().unwrap()
+        } else {
+            &self.queues[crate::queues::GRAPHICS]
+        };
         // SAFETY: the list's last run was waited for under this lock; a live
         // texture and buffer, footprints inside the buffer, subresources of
         // the texture; the fence and the event are ours.
@@ -8896,10 +8965,11 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
-                let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
-                self.card_sent(crate::queues::GRAPHICS);
+                queue_ref.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                queue_ref.Signal(fence, sent)?;
+                if !use_copy {
+                    self.card_sent(crate::queues::GRAPHICS);
+                }
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = vivivi_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a level read back");
@@ -9361,6 +9431,7 @@ impl Host {
             presents_landed(last);
         }
         self.log_messages();
+        let had_landed = !landed.is_empty();
         {
             let mut line = line();
             let Line {
@@ -9374,7 +9445,7 @@ impl Host {
                 in_hand,
                 ..
             } = &mut *line;
-            if !landed.is_empty() {
+            if had_landed {
                 let at = std::time::Instant::now();
                 kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
                 let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
@@ -9382,30 +9453,35 @@ impl Host {
             }
             in_hand.clear();
             // What is still in the air, from the flights that are.
+            let was_empty = written.is_empty() && by_copy.is_empty();
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
+            if !items.is_empty() {
+                let mut ranges = Vec::new();
+                let mut copy_ranges = Vec::new();
+                for item in items.iter() {
+                    if let Late::Run(flight) = item {
+                        *lists += flight.order.len().max(1);
+                        for (shadow, r) in &flight.back {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            ranges.extend(r.iter().copied());
+                            copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+                        }
+                        ranges.extend(flight.backs.iter().copied());
+                        copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
+                        for (owner, a, b) in closed_in_line(&flight.closed) {
+                            ranges.push((a, b));
+                            copy_ranges.push((owner, a, b));
+                        }
                     }
                 }
+                join_ranges(written, ranges);
+                join_copy_ranges(by_copy, copy_ranges);
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
-            in_air_changed(written, by_copy);
+            if !was_empty || !written.is_empty() || !by_copy.is_empty() {
+                in_air_changed(written, by_copy);
+            }
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
             // locks a waiter may hold); the landed lists are reset by the
@@ -9415,6 +9491,9 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+        if had_landed {
+            LANDER_READY.notify_one();
+        }
         // Only now, with no lock held and the waiters woken: the drops need
         // neither the line's lock nor the submission lock, and no waiter
         // counts on these objects being gone when it wakes (a settle is for
@@ -11344,12 +11423,12 @@ impl HostList {
         *self.dirty.get_mut() = false;
         let twins = self.twins.get_mut().unwrap_or_else(|e| e.into_inner());
         if !twins.is_empty() {
-            batch.push_reap(0, std::mem::take(twins));
+            twins.clear();
         }
         *self.pass_state.get_mut() = false;
         let pipelines = self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner());
         if !pipelines.is_empty() {
-            batch.push_reap(0, std::mem::take(pipelines));
+            pipelines.clear();
         }
         let card_reads = self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner());
         if !card_reads.is_empty() {
@@ -14348,6 +14427,9 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = vivivi_tracy::zone!("present: copy and Present");
+        // Check kept-texture VRAM budget once per frame at Present instead of
+        // mid-frame inside `Host::mips_send` (10x/frame DXGI query).
+        crate::mips::submission();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };

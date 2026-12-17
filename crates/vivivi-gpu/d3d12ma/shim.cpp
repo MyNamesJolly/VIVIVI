@@ -172,25 +172,31 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
-    const Floor floor;
     const bool timed = g_timed.load(std::memory_order_relaxed) != 0;
     const UINT64 t0 = timed ? now_ns() : 0;
-    if (info->SizeInBytes > heaps->block) {
-        D3D12MA::ALLOCATION_DESC own = {};
-        own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-        own.ExtraHeapFlags = holds(target);
-        own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-        hr = heaps->allocator->AllocateMemory(&own, info, &piece);
-        *how = 2;
-    } else {
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+    {
+        // Only hold the priority floor across AllocateMemory (which takes
+        // BlockVector::m_Mutex), releasing it before CreatePlacedResource so
+        // BELOW_NORMAL background texture workers do not preempt render/update
+        // threads during driver/kernel resource creation.
+        const Floor floor;
+        if (info->SizeInBytes > heaps->block) {
+            D3D12MA::ALLOCATION_DESC own = {};
+            own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+            own.ExtraHeapFlags = holds(target);
+            own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
+            hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+            *how = 2;
+        } else {
+            D3D12MA::ALLOCATION_DESC in = {};
+            in.CustomPool = heaps->pools[on_small ? 2 : target];
+            in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-            *how = 1;
+            if (FAILED(hr) && !grow) {
+                in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+                hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+                *how = 1;
+            }
         }
     }
     if (FAILED(hr)) return hr;

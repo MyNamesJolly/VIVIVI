@@ -466,9 +466,9 @@ impl Drop for Ended {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
         drop(framed);
-        // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
+        // A running submission may still read them: retire the whole Vec in one lock+Box.
+        if !resources.is_empty() {
+            crate::host::retire_release(0, resources);
         }
     }
 }

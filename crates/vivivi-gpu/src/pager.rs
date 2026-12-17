@@ -661,13 +661,39 @@ impl State {
     fn free(&mut self, page: u32, order: usize, committed: u32) {
         let cap = hot_cap_bytes();
         let bytes = committed as usize * PAGE;
-        if cap > 0 && committed > 0 && self.hot_bytes.saturating_add(bytes) <= cap {
-            if self.hot.len() <= order {
-                self.hot.resize_with(order + 1, Vec::new);
+        if cap > 0 && committed > 0 && bytes <= cap {
+            // Preserve large streaming chunks (order >= 4, i.e. >= 1 MiB) in the
+            // hot committed pool by evicting accumulated smaller blocks to limbo
+            // rather than dumping 1-16 MiB chunks to VirtualFree(MEM_DECOMMIT)
+            // and paying 10k+ demand-zero page faults on the next zone load.
+            if self.hot_bytes.saturating_add(bytes) > cap && order >= 4 {
+                let target = cap.saturating_sub(bytes);
+                for o in 0..order.min(self.hot.len()) {
+                    while self.hot_bytes > target {
+                        let Some((ep, ec)) = self.hot[o].pop() else { break };
+                        self.hot_bytes = self.hot_bytes.saturating_sub(ec as usize * PAGE);
+                        if later_on() {
+                            self.limbo.push((ep, o, ec));
+                            LIMBO_NOW.store(self.limbo.len(), Relaxed);
+                            add(LIMBO, 1);
+                        } else {
+                            self.decommit(ep, ec);
+                            self.buddy.give(ep, o);
+                        }
+                    }
+                    if self.hot_bytes <= target {
+                        break;
+                    }
+                }
             }
-            self.hot[order].push((page, committed));
-            self.hot_bytes += bytes;
-            return;
+            if self.hot_bytes.saturating_add(bytes) <= cap {
+                if self.hot.len() <= order {
+                    self.hot.resize_with(order + 1, Vec::new);
+                }
+                self.hot[order].push((page, committed));
+                self.hot_bytes += bytes;
+                return;
+            }
         }
         if later_on() {
             self.limbo.push((page, order, committed));
@@ -1014,8 +1040,14 @@ fn hot_cap_bytes() -> usize {
             use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
             let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
             status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullAvailPhys >= (4u64 << 30) {
-                512
+            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+                if status.ullAvailPhys >= (6u64 << 30) {
+                    768
+                } else if status.ullAvailPhys >= (4u64 << 30) {
+                    512
+                } else {
+                    128
+                }
             } else {
                 128
             }

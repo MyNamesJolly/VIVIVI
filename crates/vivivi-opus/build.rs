@@ -6,11 +6,23 @@ fn main() {
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    let presume_avx2 = target_arch == "x86_64" && target_features.split(',').any(|f| f == "avx2");
+    println!("cargo:rerun-if-env-changed=CFLAGS_x86_64_pc_windows_msvc");
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    let cflags_has_avx2 = ["CFLAGS_x86_64_pc_windows_msvc", "CFLAGS"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .any(|v| {
+            let low = v.to_ascii_lowercase();
+            low.contains("/arch:avx2") || low.contains("-mavx2")
+        });
+    let presume_avx2 = target_arch == "x86_64"
+        && (target_features.split(',').any(|f| f == "avx2") || cflags_has_avx2);
     let is_msvc = target_env == "msvc";
 
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/mathops.h");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/x86/pitch_sse.c");
 
     let common_sources: &[&str] = &[
         // CELT core
@@ -185,13 +197,14 @@ fn main() {
             .include(&opus)
             .define("OPUS_BUILD", "1")
             .define("FLOATING_POINT", "1")
+            .define("FLOAT_APPROX", "1")
             .define("USE_ALLOCA", "1")
             .define("HAVE_LRINTF", "1")
             .define("HAVE_LRINT", "1")
             .define("PACKAGE_VERSION", "\"1.5.2\"")
             .warnings(false);
         if is_msvc {
-            b.flag("/O2").flag("/Oi").flag("/Ot");
+            b.flag("/O2").flag("/Oi").flag("/Ot").flag("/fp:fast");
         } else {
             b.opt_level(3);
         }

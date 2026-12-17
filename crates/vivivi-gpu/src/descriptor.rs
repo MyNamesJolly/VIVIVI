@@ -1727,7 +1727,8 @@ pub(crate) extern "system" fn create_placed_srv(
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
 /// the title slot `handle`, as a texture event's ([`event_record`]).
 pub(crate) fn write_mip_view(handle: u64, view: View) {
-    event_record(handle, view);
+    let direct = crate::texevents::can_direct_mirror(&view);
+    event_record_inner(handle, view, direct);
 }
 
 /// The record of a texture event's `view` (a placed texture of
@@ -1745,6 +1746,10 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
+    event_record_inner(handle, view, false);
+}
+
+fn event_record_inner(handle: u64, view: View, direct_mirror: bool) {
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1757,7 +1762,11 @@ fn event_record(handle: u64, view: View) {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
     });
-    crate::texevents::slot_written(handle);
+    if direct_mirror {
+        mirror_now(handle);
+    } else {
+        crate::texevents::slot_written(handle);
+    }
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot

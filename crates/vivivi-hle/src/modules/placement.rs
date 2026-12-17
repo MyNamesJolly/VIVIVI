@@ -323,6 +323,140 @@ fn frame_thread() {
     raise_frame_thread();
 }
 
+type SetThreadSelectedCpuSetsFn = unsafe extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+type GetSystemCpuSetInformationFn =
+    unsafe extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+
+/// Soft CPU-set preference for bulk background workers on uniform multi-core
+/// CPUs (`>= 4` physical cores, e.g. Ryzen 5 5600 6C/12T): prefers the upper
+/// half of physical cores via `SetThreadSelectedCpuSets` so background I/O,
+/// pipeline compiles, and streaming workers avoid polluting cores `0..N/2`
+/// L1/L2 caches while still allowing Windows to schedule them anywhere if
+/// lower cores are idle. Disabled when `VIVIVI_BG_CPUSETS=0` or
+/// `VIVIVI_CORES=free`, or on non-uniform CPUs where [`bound_to`] already
+/// isolates the title's threads.
+fn bg_cpu_sets() -> Option<(SetThreadSelectedCpuSetsFn, &'static [u32])> {
+    static SETS: OnceLock<Option<(SetThreadSelectedCpuSetsFn, Vec<u32>)>> = OnceLock::new();
+    SETS.get_or_init(|| {
+        if mode() != Mode::Fast || bound_to().is_some() {
+            return None;
+        }
+        if std::env::var("VIVIVI_BG_CPUSETS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        {
+            tracing::info!("thread placement: background CPU-set preference disabled (VIVIVI_BG_CPUSETS=0)");
+            return None;
+        }
+        let get_info_addr = crate::host::function("kernel32.dll", "GetSystemCpuSetInformation")?;
+        let set_sets_addr = crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets")?;
+        // SAFETY: standard Win10+ kernel32.dll exports with the exact Win32 signatures.
+        let get_info: GetSystemCpuSetInformationFn = unsafe { std::mem::transmute(get_info_addr) };
+        let set_sets: SetThreadSelectedCpuSetsFn = unsafe { std::mem::transmute(set_sets_addr) };
+
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get_mask = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get_mask(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let allowed_u64 = allowed as u64;
+
+        let mut len = 0u32;
+        // SAFETY: querying required buffer size with null buffer.
+        unsafe { get_info(std::ptr::null_mut(), 0, &mut len, process, 0) };
+        if len == 0 {
+            return None;
+        }
+        let mut words = vec![0u64; (len as usize).div_ceil(8)];
+        let mut returned = 0u32;
+        // SAFETY: `words` is 8-byte aligned and holds at least `len` bytes.
+        if unsafe { get_info(words.as_mut_ptr().cast::<u8>(), len, &mut returned, process, 0) } == 0
+            || returned == 0
+        {
+            return None;
+        }
+        let bytes: Vec<u8> = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .take(returned as usize)
+            .collect();
+
+        // Parse SYSTEM_CPU_SET_INFORMATION records (Type == 0 = CpuSetInformation):
+        // offset 0: Size (u32), 4: Type (u32), 8: Id (u32), 12: Group (u16),
+        // 14: LogicalProcessorIndex (u8), 15: CoreIndex (u8).
+        let mut entries: Vec<(u8, u8, u32)> = Vec::new();
+        let mut at = 0usize;
+        while at + 8 <= bytes.len() {
+            let size = word(&bytes, at, 4) as usize;
+            if size < 8 || at + size > bytes.len() {
+                break;
+            }
+            let kind = word(&bytes, at + 4, 4) as u32;
+            if kind == 0 && size >= 20 {
+                let id = word(&bytes, at + 8, 4) as u32;
+                let group = word(&bytes, at + 12, 2) as u16;
+                let logical = bytes[at + 14];
+                let core = bytes[at + 15];
+                if group == 0 && logical < 64 && (allowed_u64 >> logical) & 1 != 0 {
+                    entries.push((core, logical, id));
+                }
+            }
+            at += size;
+        }
+
+        let mut cores: Vec<u8> = entries.iter().map(|&(c, _, _)| c).collect();
+        cores.sort_unstable();
+        cores.dedup();
+        if cores.len() < 4 {
+            return None;
+        }
+        let split = cores.len() / 2;
+        let upper = &cores[split..];
+        let mut chosen: Vec<(u8, u32)> = entries
+            .into_iter()
+            .filter(|(c, _, _)| upper.contains(c))
+            .map(|(_, logical, id)| (logical, id))
+            .collect();
+        chosen.sort_unstable_by_key(|&(logical, _)| logical);
+        if chosen.is_empty() {
+            return None;
+        }
+        let logical_mask = chosen.iter().fold(0u64, |m, &(l, _)| m | (1u64 << l));
+        let ids: Vec<u32> = chosen.into_iter().map(|(_, id)| id).collect();
+        tracing::info!(
+            upper_cores = upper.len(),
+            total_cores = cores.len(),
+            logical = listed(logical_mask),
+            "thread placement: background workers softly prefer upper physical cores (SetThreadSelectedCpuSets; VIVIVI_BG_CPUSETS)"
+        );
+        Some((set_sets, ids))
+    })
+    .as_ref()
+    .map(|(f, ids)| (*f, ids.as_slice()))
+}
+
+/// Applies a soft CPU-set preference for bulk background worker threads
+/// (`dstorage`, pipeline compilation, texture streaming, memory cleanup) so
+/// they prefer the upper half of physical cores on uniform CPUs (`>= 4`
+/// physical cores) without restricting Windows from scheduling them elsewhere
+/// when lower cores are idle.
+pub fn background_thread() {
+    let Some((set_sets, ids)) = bg_cpu_sets() else {
+        return;
+    };
+    // SAFETY: current thread pseudo-handle and valid CPU Set ID slice.
+    let ok = unsafe { set_sets(current_thread(), ids.as_ptr(), ids.len() as u32) };
+    if ok == 0 {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: SetThreadSelectedCpuSets refused for a background thread"
+            );
+        });
+    }
+}
+
 /// `VIVIVI_RECORD_PRIORITY=1` (lisan-al-gaib 2bf5cb99a, larp-amd #248): the title's
 /// recording threads (those it places on console processors 8 to 12 alone) and the
 /// layer's frame threads are raised to `THREAD_PRIORITY_HIGHEST`, the title's task

@@ -43,6 +43,8 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+/// How often to enumerate pads with `SDL_GetGamepads` for newly connected devices.
+const PLUG_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -260,10 +262,15 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     // to tell, and stops SDL.
     let (ready, started) = std::sync::mpsc::sync_channel(0);
     let theirs = shared.clone();
-    std::thread::spawn(move || {
-        vivivi_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
-    });
+    if let Err(e) = std::thread::Builder::new()
+        .name("vivivi-gameinput".into())
+        .spawn(move || {
+            vivivi_tracy::thread_name("gameinput: sdl");
+            run(ready, &theirs);
+        })
+    {
+        return Err(format!("could not start SDL's thread: {e}"));
+    }
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
             tracing::info!("host pads: from {what}");
@@ -389,6 +396,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// When `self.plug()` last enumerated devices with `SDL_GetGamepads`.
+    last_plug: Option<Instant>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -408,6 +417,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        last_plug: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -426,7 +436,14 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let disconnected = self.pads.iter().flatten().any(|pad| {
+            // SAFETY: an open gamepad.
+            !unsafe { (self.api.gamepad_connected)(pad.gamepad) }
+        });
+        if disconnected || self.last_plug.is_none_or(|t| t.elapsed() >= PLUG_INTERVAL) {
+            self.plug();
+            self.last_plug = Some(Instant::now());
+        }
         self.read();
         self.rumble();
     }
