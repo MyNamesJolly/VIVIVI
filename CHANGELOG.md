@@ -1,7 +1,33 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Wave 11.1] – 2026-12-17
+
+`psl-v14` PGO (`fat-LTO`, `x86-64-v3`), zero shader-cache invalidation (`~39 s` warm load), `usable=86 refused=0`.
+
+### Fixed
+- Restored exact IEEE `precise` math and helpers across `191ecaed66eea3b1.compute.hlsl` (keeping `[WaveSize(64)]`) and 35 RT shadow replacement shaders (preserving `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` and Wave 7A `TMin` clamps; added matching `TMin` clamp to `17829ac71aab4e8d.compute.hlsl`) to fix close-range ground shadow mismatch at `0.00 ms` GPU cost on Porch.
+- Eliminated the 1–2 s black-prop delay on initial save load: converted `mips::OPS`, `mips::PENDING_REMAKES`, and `texevents::Queue::mirrors` to `VecDeque` `O(k)` drains, replaced `mips::ahead`'s `1 ms` sleep with `yield_now()` above 256 backlog, and added adaptive loading-screen (`LAST_FRAME_SUBS <= 4`) and catch-up upload budgets in `host.rs` (`entry-60 z_texsend`: `21.59 -> 0.69 ms`).
+- Fixed steady-state demand-zero page-fault regression by capping `ChunkCache::MAX_ENTRY` at `256 KiB` (below mimalloc's `512 KiB` OS-alloc threshold) and defaulting `VIVIVI_DSTORAGE_AHEAD_CACHE_MB=64` (live steady faults: `327.6 -> 102.3` avg, `53,018 -> 5,853` max).
+- Split `descriptor::stage::end_batch` into `take_ready()` inside `floor::locks()` + `let_go_batch()` outside, and drained `copies_held` / `wrote` / `open_uses` Arcs into pre-sized flat `BatchCom` vectors via `.drain(..)` (live steady `ours_cpu_ms`: `24.75 -> 21.60 ms`, `z_land_ours_ms` p50 `5.16 -> 4.28 ms`).
+
+### Verified Live Numbers (Ryzen 5 5600 + RX 6800 XT, `1920x1080`, FSR `3.1.6` Native AA)
+- **Short downtown drive (`2,911`f, avg `8,905` draws):** `29.97` FPS avg, `28.47` 1% low, `24.72` 0.1% low, `1.4 / 1k` `>40 ms`, `0` frames `>50 ms` (max `49.8 ms`), `0` errors.
+- **Extended 6.3-min downtown drive (`10,819`f, avg `8,255` draws):** `29.44` FPS avg (`33.36 ms` p50), `22.64` 1% low, `18.90` 0.1% low, `1.7 / 1k` `>50 ms`, `26.24 ms` GPU avg (`27.85 ms` ultra `>=9k` draws), `0` errors.
+- **Porch (`1,494`f, 60 cap):** `41.21` FPS avg (`23.67 ms` p50), `31.09` 1% low, `20.40` 0.1% low, `card_busy_ms` `21.07 ms` (`+0.00 ms`), `0` errors.
+
+## [Wave 11] – 2026-12-17
+
+- Raised `cmdbuf_pool_init` chunk count `216 -> 448` (`-96%` max chunk wait), independent COPY-queue readback + `16 MiB` cache, `D3D12MA::BlockVector::Free` priority floor, `768 MiB` large-order-preserving pager hot pool, `libopus` `FLOAT_APPROX` + `/fp:fast` + AVX2 comb filter, `256 MiB` DStorage chunk LRU, throttled SDL gamepad polling, soft background CPU-sets on 6C/12T, and 11-slot `VIVIVI_PHASE_ORDER`.
+
+## [Waves 1–10] – 2026-12-15 to 2026-12-16
+
+- Native AVX2 C `libopus 1.5.2` + AVX2/BMI2 C `libzstd` & `liblz4` `ahead::decode`; 64B-packed AVX2+FMA DSP convolution + RFFT; zero-copy XMA2 + AVX2 IMDCT; lock-free APU enqueue.
+- Native title hooks: `job_pool` `WaitOnAddress`, `fn_50A1190` `O(N)` dedup merge, `fn_03e1f540` 64-bit `tzcnt`/`blsr` sparse-bitset scan, `rdev_fence_wait_q` `WaitOnAddress`.
+- Lock-free `HostList` fields & `List::state`, single-pass `stage::take_or_quick`, `set_targets`/`set_heaps` dedup, ReBAR direct `VIVIVI_FED_GPU_UPLOAD`, unbuffered NVMe `VIVIVI_DSTORAGE_UNBUFFERED`, dedicated RT scratch heaps, VRAM-budgeted BLAS rehydrate cache, and 9 lossless `vivivi-shader` RDNA 2 DXIL codegen optimizations.
+- Embedded window/exe icon, Raw Input keyboard bitmap, and FSR `3.1.6` Native AA default for RDNA 2.
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
