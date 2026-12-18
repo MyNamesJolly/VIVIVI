@@ -1,0 +1,26 @@
+[package]
+name = "v2diff"
+description = "Bit-exactness harness: runs two translations of one console program on the card with the same inputs and compares every output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vivivi-shader = { workspace = true, features = ["host"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true
+
+[features]
+# The translator's debugging switches (VIVIVI_SHADER_LOOP_LIMIT...): for deliberately
+# wrong forms that show the harness catches differences.
+diagnostics = ["vivivi-shader/diagnostics"]

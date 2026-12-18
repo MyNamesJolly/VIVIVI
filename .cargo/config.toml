@@ -1,0 +1,8 @@
+[env]
+# Tracy's client (`vivivi-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# Enable AVX2 + BMI2 (`STATIC_BMI2=1` in libzstd, AVX2 in libopus/liblz4/mimalloc)
+# for all vendored C libraries built with MSVC on x86-64-v3 hosts.
+CFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"

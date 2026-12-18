@@ -1,0 +1,14 @@
+[package]
+name = "vivivi-opus"
+description = "Vendored native Xiph libopus 1.5.2 (AVX2/FMA/SSE4.1) for Xbox APU Opus decoding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "BSD-3-Clause"
+publish.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true
