@@ -59,6 +59,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dof;
+pub mod heathaze;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;

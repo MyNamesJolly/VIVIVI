@@ -92,6 +92,8 @@
     "setting.deepsurface_quality.label": "Głębokie powierzchnie",
     "setting.depth_of_field.about": "Rozmycie głębi ostrości tytułu. Wyłączenie pomija pośrednie mieszanie kompozytowe w miejscu (build 1.0.2.1).",
     "setting.depth_of_field.label": "Głębia ostrości",
+    "setting.heat_haze.about": "Efekt fal gorąca tytułu. Wyłączenie pomija przebiegi maski i przełącza dyfuzję na czysty wariant (build 1.0.2.1).",
+    "setting.heat_haze.label": "Fale gorąca",
     "setting.desired_fps.about": "Liczba klatek utrzymywana poza limitem; brak znalezionego czytelnika.",
     "setting.desired_fps.label": "Docelowe FPS",
     "setting.directional_screen_space_shadow_quality.about": "Jakość cieni słońca w przestrzeni ekranu.",

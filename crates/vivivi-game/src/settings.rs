@@ -61,6 +61,8 @@ pub enum Target {
     DarnerMouse,
     /// The title's depth of field (`vivivi_gpu::dof`): 0 off, 1 on.
     DepthOfField,
+    /// The title's heat haze distortion (`vivivi_gpu::heathaze`): 0 off, 1 on.
+    HeatHaze,
     /// Display language for the layer's menu, overlay and advisor
     /// (`vivivi_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -92,6 +94,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
             Target::DepthOfField => Some("on"),
+            Target::HeatHaze => Some("on"),
         }
     }
 
@@ -113,6 +116,7 @@ impl Target {
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::Language => false,
         }
     }
@@ -427,6 +431,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "The title's heat haze shimmer. Off skips the mask passes and swaps diffusion compute to the clean non-HeatHaze twin (build 1.0.2.1).",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("VIVIVI_HEAT_HAZE"),
     },
     Setting {
         key: "darner_mouse",

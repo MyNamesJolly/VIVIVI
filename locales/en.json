@@ -92,6 +92,8 @@
     "setting.deepsurface_quality.label": "Deep surface quality",
     "setting.depth_of_field.about": "The title's depth of field blur. Off skips the in-place indirect composite blend (build 1.0.2.1).",
     "setting.depth_of_field.label": "Depth of field",
+    "setting.heat_haze.about": "The title's heat haze shimmer. Off skips the mask passes and swaps diffusion compute to the clean non-HeatHaze twin (build 1.0.2.1).",
+    "setting.heat_haze.label": "Heat haze",
     "setting.desired_fps.about": "A frame rate the title keeps beside the cap; no reader of it was found.",
     "setting.desired_fps.label": "Desired frame rate",
     "setting.directional_screen_space_shadow_quality.about": "Quality of the sun's screen-space shadows.",

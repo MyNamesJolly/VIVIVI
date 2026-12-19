@@ -279,7 +279,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson | Target::DarnerMouse | Target::DepthOfField => match text.trim() {
+        Target::TextureDetail
+        | Target::FirstPerson
+        | Target::DarnerMouse
+        | Target::DepthOfField
+        | Target::HeatHaze => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -329,6 +333,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => vivivi_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DepthOfField => vivivi_gpu::dof::set_off(value == Some(0.0)),
+        Target::HeatHaze => vivivi_gpu::heathaze::set_off(value == Some(0.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
@@ -386,6 +391,7 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPerson
         | Target::DarnerMouse
         | Target::DepthOfField
+        | Target::HeatHaze
         | Target::Field { .. }
         | Target::OutputSize { .. } => {
             String::new()
@@ -704,6 +710,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::Language => None,
         }
     }
@@ -745,6 +752,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::Language => {}
         }
     }
@@ -992,5 +1000,25 @@ mod tests {
         ours(Target::DepthOfField, None);
         assert!(!vivivi_gpu::dof::is_off());
         vivivi_gpu::dof::set_off(prev);
+    }
+
+    #[test]
+    fn heat_haze_is_a_live_switch() {
+        let def = SETTINGS.iter().find(|s| s.key == "heat_haze").expect("the heat-haze option");
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("VIVIVI_HEAT_HAZE"));
+        assert!(!def.target.in_block());
+        assert_eq!(parse(def, "off"), Some(Some(0)));
+        assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "default"), Some(None));
+
+        let prev = vivivi_gpu::heathaze::is_off();
+        ours(Target::HeatHaze, Some(0.0));
+        assert!(vivivi_gpu::heathaze::is_off());
+        ours(Target::HeatHaze, Some(1.0));
+        assert!(!vivivi_gpu::heathaze::is_off());
+        ours(Target::HeatHaze, None);
+        assert!(!vivivi_gpu::heathaze::is_off());
+        vivivi_gpu::heathaze::set_off(prev);
     }
 }

@@ -511,6 +511,29 @@ fn of_dof_composite(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| crate::dof::is_composite_indirect_blend(&s.hash))
 }
 
+/// Whether the title's pipeline `this` is a heat-haze mask generation pass
+/// (`PS_HeatHaze`, `PS_HeatHazeDilate`, `PS_HeatHazeUnderwater`).
+#[inline]
+pub(crate) fn is_heat_haze_mask(this: This) -> bool {
+    !this.is_null() && pipeline(this).heat_haze == crate::heathaze::Kind::MaskPass
+}
+
+/// Whether the title's pipeline `this` is an `PS_EarlyComposite_HeatHaze_*` pass.
+#[inline]
+pub(crate) fn is_heat_haze_early_composite(this: This) -> bool {
+    !this.is_null() && pipeline(this).heat_haze == crate::heathaze::Kind::EarlyComposite
+}
+
+fn of_heat_haze(shaders: &[Arc<Shader>]) -> crate::heathaze::Kind {
+    for s in shaders {
+        let k = crate::heathaze::classify_hash(&s.hash);
+        if k != crate::heathaze::Kind::None {
+            return k;
+        }
+    }
+    crate::heathaze::Kind::None
+}
+
 /// Single-pass GFX10 decode classifying `(stores, stores_by_address, stores_images)`.
 /// Replaces three independent `gfx10::decode` passes per shader cache hit.
 fn program_stores(program: &vivivi_shader::NativeProgram) -> (bool, bool, bool) {
@@ -576,6 +599,8 @@ struct Pipeline {
     builder: bool,
     /// The in-place indirect depth-of-field composite blend ([`of_dof_composite`]).
     dof_composite: bool,
+    /// Heat haze classification ([`of_heat_haze`]).
+    heat_haze: crate::heathaze::Kind,
     /// Precomputed `skipped_shader(&shaders).is_some()` so per-draw `is_skipped` is 1 byte load.
     skipped: bool,
 }
@@ -614,7 +639,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if p.heat_haze.is_compute_swap() && crate::heathaze::is_off() {
+        if let Some(clean) = crate::heathaze::clean_host(p.heat_haze) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!("heat haze: off, diffusion/in-scattering compute swapped to clean non-HeatHaze twin (heat_haze)")
+            });
+            return make::ready(clean);
+        }
+    }
+    make::ready(&p.host)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -778,6 +813,7 @@ fn hand_out(
             tracing::info!("depth of field: the title made its composite blend's pipeline (depth_of_field off skips its indirect draws)")
         });
     }
+    let heat_haze = of_heat_haze(&shaders);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -789,6 +825,7 @@ fn hand_out(
         created::note(host.key(), &record, &shaders);
         make::created(host)
     };
+    crate::heathaze::register_clean(heat_haze, &host);
     let skipped = skipped_shader(&shaders).is_some();
     let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
@@ -798,6 +835,7 @@ fn hand_out(
         quad,
         builder,
         dof_composite,
+        heat_haze,
         skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -999,6 +1037,7 @@ mod created;
 pub(crate) mod host;
 mod index;
 mod make;
+pub(crate) use make::Pending;
 mod translate;
 
 /// Has the blobs' writer append to the lists of the title's creations

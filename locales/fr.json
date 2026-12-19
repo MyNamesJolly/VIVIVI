@@ -92,6 +92,8 @@
     "setting.deepsurface_quality.label": "Surfaces profondes",
     "setting.depth_of_field.about": "Le flou de profondeur de champ du jeu. Désactivé ignore le mélange composite indirect sur place (build 1.0.2.1).",
     "setting.depth_of_field.label": "Profondeur de champ",
+    "setting.heat_haze.about": "La distorsion de chaleur du jeu. Désactivé ignore les passes de masque et utilise la variante de diffusion propre (build 1.0.2.1).",
+    "setting.heat_haze.label": "Brume de chaleur",
     "setting.desired_fps.about": "Fréquence d'images conservée par le titre hors plafond ; aucun lecteur trouvé.",
     "setting.desired_fps.label": "IPS souhaités",
     "setting.directional_screen_space_shadow_quality.about": "Qualité des ombres solaires en espace écran.",

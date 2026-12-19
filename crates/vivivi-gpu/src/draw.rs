@@ -7468,6 +7468,19 @@ impl State {
         if vertices == 0 || instances == 0 || self.masked_out() {
             return;
         }
+        if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!("heat haze: off, mask/dilate pixel draws are skipped (heat_haze)")
+            });
+            return;
+        }
+        if crate::pipeline::is_heat_haze_early_composite(self.pipeline as This) {
+            static FIRST_EC: std::sync::Once = std::sync::Once::new();
+            FIRST_EC.call_once(|| {
+                tracing::info!("heat haze: observed PS_EarlyComposite_HeatHaze_* draw")
+            });
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
@@ -7649,6 +7662,19 @@ impl State {
         if indices == 0 || instances == 0 || self.masked_out() {
             return;
         }
+        if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!("heat haze: off, mask/dilate indexed draws are skipped (heat_haze)")
+            });
+            return;
+        }
+        if crate::pipeline::is_heat_haze_early_composite(self.pipeline as This) {
+            static FIRST_EC: std::sync::Once = std::sync::Once::new();
+            FIRST_EC.call_once(|| {
+                tracing::info!("heat haze: observed PS_EarlyComposite_HeatHaze_* indexed draw")
+            });
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -7718,6 +7744,13 @@ impl State {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
                 tracing::info!("depth of field: off, the composite blend's indirect draws are skipped (depth_of_field)")
+            });
+            return true;
+        }
+        if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
+            static FIRST_HH: std::sync::Once = std::sync::Once::new();
+            FIRST_HH.call_once(|| {
+                tracing::info!("heat haze: off, mask/dilate indirect draws are skipped (heat_haze)")
             });
             return true;
         }

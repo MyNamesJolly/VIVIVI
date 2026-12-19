@@ -92,6 +92,8 @@
     "setting.deepsurface_quality.label": "Tiefe Oberflächen",
     "setting.depth_of_field.about": "Die Tiefenschärfe des Spiels. Aus überspringt die indirekte Composite-Überblendung (Build 1.0.2.1).",
     "setting.depth_of_field.label": "Tiefenschärfe",
+    "setting.heat_haze.about": "Das Hitzeflimmern des Spiels. Aus überspringt die Masken-Durchläufe und nutzt die saubere Diffusion-Variante (Build 1.0.2.1).",
+    "setting.heat_haze.label": "Hitzeflimmern",
     "setting.desired_fps.about": "Eine vom Titel neben dem Limit gehaltene Bildrate; kein Leser gefunden.",
     "setting.desired_fps.label": "Ziel-Bildrate",
     "setting.directional_screen_space_shadow_quality.about": "Qualität der Bildschirmraum-Sonnenschatten.",

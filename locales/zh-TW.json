@@ -92,6 +92,8 @@
     "setting.deepsurface_quality.label": "深層地表品質",
     "setting.depth_of_field.about": "遊戲的景深模糊效果。關閉後將跳過原地間接合成混合通道（版本 1.0.2.1）。",
     "setting.depth_of_field.label": "景深",
+    "setting.heat_haze.about": "遊戲的熱浪扭曲效果。關閉後將跳過遮罩通道並切換至無熱浪擴散計算著色器（版本 1.0.2.1）。",
+    "setting.heat_haze.label": "熱浪扭曲",
     "setting.desired_fps.about": "遊戲在上限之外保留的目標幀率，未發現讀取方。",
     "setting.desired_fps.label": "期望幀率",
     "setting.directional_screen_space_shadow_quality.about": "太陽螢幕空間陰影的品質。",
