@@ -1087,7 +1087,7 @@ extern "system" fn present(
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+        && let Some((mut texture, _)) = crate::resource::host_side(resource)
         && let Some(host) = crate::host::host()
     {
         #[cfg(feature = "diagnostics")]
@@ -1095,7 +1095,7 @@ extern "system" fn present(
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
         // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
+        let mut over: Vec<_> = (1..planes as usize)
             // SAFETY: the title passes `planes` plane descriptions; each
             // lists `count` resources.
             .filter_map(|i| unsafe {
@@ -1105,6 +1105,50 @@ extern "system" fn present(
                     .flatten()
             })
             .collect();
+        if crate::hdr::display_info().is_some() {
+            // SAFETY: live D3D12 texture resources.
+            let fmt_of = |t: &crate::resource::HostTexture| unsafe {
+                let d = t.texture.GetDesc();
+                (d.Format.0, d.Width as u32, d.Height)
+            };
+            let p0 = fmt_of(&texture);
+            let rest: Vec<_> = over.iter().map(|t| fmt_of(t)).collect();
+            static LAST_SIG: std::sync::Mutex<Vec<(i32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+            {
+                let mut sig = Vec::with_capacity(1 + rest.len());
+                sig.push(p0);
+                sig.extend_from_slice(&rest);
+                let mut last = LAST_SIG.lock().unwrap_or_else(|e| e.into_inner());
+                if *last != sig {
+                    tracing::info!(
+                        frame,
+                        plane_count = planes,
+                        planes = ?sig,
+                        "HDR present: plane formats"
+                    );
+                    *last = sig;
+                }
+            }
+            // Under an HDR output mode, the title hands the SDR UI plane first and the
+            // HDR10 PQ game plane second (`planes.rs`). Promote the R10G10B10A2 plane to
+            // `shown` so the swap chain gets format 24 and the UI blends over it with PQ.
+            let is_hdr10 = |f: i32| matches!(f, 23..=25);
+            if !is_hdr10(p0.0)
+                && let Some(pos) = rest.iter().position(|&(f, _, _)| is_hdr10(f))
+            {
+                let hdr_tex = over.remove(pos);
+                let ui_tex = std::mem::replace(&mut texture, hdr_tex);
+                over.insert(0, ui_tex);
+                static PROMOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !PROMOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        frame,
+                        from_plane = pos + 1,
+                        "HDR present: promoted R10G10B10A2 game plane ahead of SDR UI plane"
+                    );
+                }
+            }
+        }
         let reflex = crate::reflex::present_begin();
         let timed = crate::slowframes::time(crate::slowframes::Part::HostPresent);
         let shown = host.present(&texture, &over, frame);

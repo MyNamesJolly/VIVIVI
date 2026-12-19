@@ -94,37 +94,82 @@ std::arch::global_asm!(
     "sub r8, 128",
     "cmp r8, 128",
     "jae 1b",
-    "2:",
+    "3:",
     "cmp r8, 32",
-    "jb 3f",
+    "jb 4f",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymmword ptr [rcx], ymm0",
     "add rdx, 32",
     "add rcx, 32",
     "sub r8, 32",
-    "jmp 2b",
-    "3:",
+    "jmp 3b",
+    "4:",
     "cmp r8, 8",
-    "jb 4f",
+    "jb 5f",
     "mov rax, qword ptr [rdx]",
     "mov qword ptr [rcx], rax",
     "add rdx, 8",
     "add rcx, 8",
     "sub r8, 8",
-    "jmp 3b",
-    "4:",
-    "test r8, r8",
-    "jz 5f",
+    "jmp 4b",
+    "5:",
+    "test r8d, 4",
+    "jz 6f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "6:",
+    "test r8d, 2",
+    "jz 7f",
+    "mov ax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "7:",
+    "test r8d, 1",
+    "jz 8f",
     "mov al, byte ptr [rdx]",
     "mov byte ptr [rcx], al",
-    "inc rdx",
-    "inc rcx",
-    "dec r8",
-    "jnz 4b",
+    "8:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    "2:",
+    "cmp r8, 32",
+    "jae 3b",
+    // < 32 bytes: never touches ymm, so skip vzeroupper.
+    "9:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "jmp 9b",
     "5:",
+    "test r8d, 4",
+    "jz 6f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "6:",
+    "test r8d, 2",
+    "jz 7f",
+    "mov ax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "7:",
+    "test r8d, 1",
+    "jz 8f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "8:",
     ".globl vivivi_read_in_place_avx2_end",
     "vivivi_read_in_place_avx2_end:",
-    "vzeroupper",
     "xor eax, eax",
     "ret",
     ".globl vivivi_read_in_place_avx2_fault",
@@ -182,7 +227,7 @@ unsafe fn read_in_place_fast(dst: *mut u8, src: *const u8, len: usize) -> u32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn install() {
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -220,6 +265,9 @@ fn install() {
         AddVectoredExceptionHandler(1, Some(on_fault));
     });
 }
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn install() {}
 
 /// Since the last frame-rate line, reads of title memory that went through
 /// the kernel, by why, as (reads, bytes): 0 into title memory (a title
@@ -380,13 +428,32 @@ pub(crate) fn steps_line(frames: f64) {
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
+/// Like [`copy_known`], but skips the `Once::call_once` check for hot paths
+/// where the caller guarantees [`install`] has already been called.
+///
+/// # Safety
+/// - [`install`] must have already returned on some thread.
+/// - `dst` must be mapped writable memory of at least `len` bytes.
+#[inline]
+pub(crate) unsafe fn copy_known_installed(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: caller guarantees `install()` was called and `dst` is writable for `len` bytes.
+        unsafe { read_in_place_fast(dst, src, len) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst, src, len);
+        false
+    }
+}
+
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
-        // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; a fault reading the source goes to the failure return.
-        unsafe { read_in_place_fast(dst, src, len) == 0 }
+        // SAFETY: `install()` just ran; `dst` is the caller's mapped writable memory of `len` bytes.
+        unsafe { copy_known_installed(dst, src, len) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -519,5 +586,30 @@ mod tests {
         let mut dst = [0u8; 256];
         let rc = unsafe { read_in_place_fast(dst.as_mut_ptr(), std::ptr::null(), 256) };
         assert_eq!(rc, 1);
+    }
+
+    #[test]
+    fn copy_known_installed_matches_lengths_and_alignments() {
+        install();
+        let mut src_buf = vec![0u8; 160];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(53).wrapping_add(17)) as u8;
+        }
+        let mut dst_buf = vec![0xCCu8; 160];
+        for len in 0..=130usize {
+            for off in [0usize, 1, 3, 5, 7] {
+                dst_buf.fill(0xCC);
+                let src = &src_buf[off..off + len];
+                let ok = unsafe { copy_known_installed(dst_buf.as_mut_ptr().add(off), src.as_ptr(), len) };
+                assert!(ok, "copy_known_installed failed for len={len}, off={off}");
+                assert_eq!(&dst_buf[off..off + len], src, "data mismatch for len={len}, off={off}");
+                assert!(dst_buf[..off].iter().all(|&b| b == 0xCC));
+                assert!(dst_buf[off + len..].iter().all(|&b| b == 0xCC));
+            }
+        }
+        // Fault recovery check on both <32 (no vzeroupper) and >=32 paths.
+        let mut dst = [0u8; 64];
+        assert!(!unsafe { copy_known_installed(dst.as_mut_ptr(), std::ptr::null(), 17) });
+        assert!(!unsafe { copy_known_installed(dst.as_mut_ptr(), std::ptr::null(), 64) });
     }
 }

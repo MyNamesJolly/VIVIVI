@@ -32,13 +32,64 @@
 //! shader edits (`Cache: NONE`) and takes effect immediately.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, OnceLock};
+
+use crate::pipeline::Pending;
 
 /// `PS_CompositeIndirectDrawBlend_b2bfd10d`: the in-place indirect alpha-blend
 /// composite pass that applies depth of field over the scene colour target.
 pub const COMPOSITE_INDIRECT_BLEND_HASH: &str = "456f02b52910aabc";
 
+/// Temporal resolve variants that have binary-compatible clean (non-DoF) twins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ResolveVariant {
+    Basic = 0,
+    WithLuma = 1,
+    DualOutput = 2,
+    DualOutputWithLuma = 3,
+}
+
+/// Classification of a pipeline with respect to the title's depth of field effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    None,
+    /// Passes always skipped when `depth_of_field = off`: `Blur`, `Prefilter`,
+    /// `SkipPrefilter`, and `PS_CompositeIndirectDrawBlend`.
+    SkipWhenOff,
+    /// `Role::Classify` passes — skipped when `depth_of_field = off` AND the
+    /// required clean temporal-resolve twins are registered with no missing twin.
+    SkipWithCleanResolve,
+    /// `CS_SceneColorTemporalResolve*DOFAware` — swapped to `CleanResolve(v)` when off.
+    AwareResolve(ResolveVariant),
+    /// `CS_SceneColorTemporalResolve*` (non-DoF) — clean twin registered at creation.
+    CleanResolve(ResolveVariant),
+}
+
+impl Kind {
+    /// Merge priority when a pipeline carries multiple shader stages:
+    /// skip > aware > clean > none.
+    pub(crate) const fn merge(self, other: Self) -> Self {
+        const fn rank(k: Kind) -> u8 {
+            match k {
+                Kind::None => 0,
+                Kind::CleanResolve(_) => 1,
+                Kind::AwareResolve(_) => 2,
+                Kind::SkipWithCleanResolve => 3,
+                Kind::SkipWhenOff => 4,
+            }
+        }
+        if rank(other) > rank(self) { other } else { self }
+    }
+}
+
 /// Whether depth of field is turned off (`depth_of_field = off`).
 static OFF: AtomicBool = AtomicBool::new(false);
+/// Clean (non-DoF) temporal resolve host pipelines indexed by [`ResolveVariant`].
+static CLEAN_TWINS: [OnceLock<Arc<Pending>>; 4] = [const { OnceLock::new() }; 4];
+/// Set if an `AwareResolve(v)` pipeline is ever asked to swap while its clean
+/// twin `CleanResolve(v)` is not registered; prevents skipping `Classify`.
+static AWARE_USED_WITHOUT_TWIN: AtomicBool = AtomicBool::new(false);
 
 /// Turns depth of field off (`true`) or back to the title's default (`false`).
 pub fn set_off(off: bool) {
@@ -56,6 +107,114 @@ pub fn is_off() -> bool {
 #[inline]
 pub fn is_composite_indirect_blend(hash: &str) -> bool {
     hash == COMPOSITE_INDIRECT_BLEND_HASH
+}
+
+/// Classifies a single shader container hash (16 lower-case hex digits).
+///
+/// NEVER skips `Role::Focus`, `Role::Lens`, `Role::Args`, `Role::Downsample`,
+/// non-blend `Role::Composite` (`8bdf68156179f2a0`, `fc1d3a0b71275bae`), or
+/// `Role::SkipComposite` (`0e0a8a266fe79a4a`).
+#[inline]
+pub(crate) fn classify_hash(hash: &str) -> Kind {
+    match hash {
+        // Role::Blur
+        "03c01507703d7449" | "71a05a51672e23a0" | "b8f550455b003db7" => Kind::SkipWhenOff,
+        // Role::Prefilter
+        "44fdeb707f882b7d"
+        | "625d0224090f4914"
+        | "eeed5064d5ad1c77"
+        | "2d6aa72e59ad512f"
+        | "517d613c209f134e"
+        | "fa656998b7943391" => Kind::SkipWhenOff,
+        // Role::SkipPrefilter
+        "3e899614f7e93280" => Kind::SkipWhenOff,
+        // COMPOSITE_INDIRECT_BLEND_HASH
+        "456f02b52910aabc" => Kind::SkipWhenOff,
+        // All 10 Role::Classify hashes
+        "317f9d22d946ff2e"
+        | "291822a279c07067"
+        | "6aa0d2e1c65940f3"
+        | "2b17036bf3a1d615"
+        | "f83f0ca30c60c3ac"
+        | "f8a6133bfedc5759"
+        | "445c61b3089eb8f0"
+        | "1dca253e4b0cc674"
+        | "6fb761d66618176d"
+        | "d3a69677311a5eae" => Kind::SkipWithCleanResolve,
+        // Aware temporal resolve <-> clean temporal resolve twins
+        "83d6b67393c1aa6d" => Kind::AwareResolve(ResolveVariant::Basic),
+        "1b1a62444e4ca639" => Kind::CleanResolve(ResolveVariant::Basic),
+        "857144d087e8dbcb" => Kind::AwareResolve(ResolveVariant::WithLuma),
+        "a8291de05d8b095c" => Kind::CleanResolve(ResolveVariant::WithLuma),
+        "c89f7bd38af4f529" => Kind::AwareResolve(ResolveVariant::DualOutput),
+        "6529806404cec985" => Kind::CleanResolve(ResolveVariant::DualOutput),
+        "b2b1ea29bc3987db" => Kind::AwareResolve(ResolveVariant::DualOutputWithLuma),
+        "fecab3f50f335172" => Kind::CleanResolve(ResolveVariant::DualOutputWithLuma),
+        _ => Kind::None,
+    }
+}
+
+/// Registers a clean (non-DoF) temporal resolve twin when the title creates it.
+pub(crate) fn register_clean(kind: Kind, host: &Arc<Pending>) {
+    if let Kind::CleanResolve(variant) = kind {
+        let (name, hash) = match variant {
+            ResolveVariant::Basic => ("CS_SceneColorTemporalResolve", "1b1a62444e4ca639"),
+            ResolveVariant::WithLuma => ("CS_SceneColorTemporalResolveWithLuma", "a8291de05d8b095c"),
+            ResolveVariant::DualOutput => ("CS_SceneColorTemporalResolveDualOutput", "6529806404cec985"),
+            ResolveVariant::DualOutputWithLuma => {
+                ("CS_SceneColorTemporalResolveDualOutputWithLuma", "fecab3f50f335172")
+            }
+        };
+        if CLEAN_TWINS[variant as usize].set(Arc::clone(host)).is_ok() {
+            tracing::info!(
+                hash,
+                variant = ?variant,
+                "depth of field: registered clean twin {name} (depth_of_field off swaps to it)"
+            );
+        }
+    }
+}
+
+/// Returns whether the active dual-output clean temporal resolve twins are
+/// registered and no `AwareResolve` variant has been observed without a twin.
+#[inline]
+pub(crate) fn has_clean_resolve_twins() -> bool {
+    CLEAN_TWINS[ResolveVariant::DualOutput as usize].get().is_some()
+        && CLEAN_TWINS[ResolveVariant::DualOutputWithLuma as usize].get().is_some()
+        && !AWARE_USED_WITHOUT_TWIN.load(Ordering::Relaxed)
+}
+
+/// Returns whether a pipeline of `kind` should be skipped while `depth_of_field = off`.
+#[inline]
+pub(crate) fn is_skipped(kind: Kind) -> bool {
+    match kind {
+        Kind::SkipWhenOff => true,
+        Kind::SkipWithCleanResolve => has_clean_resolve_twins(),
+        _ => false,
+    }
+}
+
+/// Returns the clean (non-DoF) temporal resolve twin for an `AwareResolve`
+/// pipeline, logging once per swapped variant. Records if an aware variant is
+/// ever used without its clean twin so `Classify` passes stay active.
+#[inline]
+pub(crate) fn clean_host(kind: Kind) -> Option<&'static Arc<Pending>> {
+    let Kind::AwareResolve(variant) = kind else {
+        return None;
+    };
+    if let Some(clean) = CLEAN_TWINS[variant as usize].get() {
+        static LOGGED: [Once; 4] = [const { Once::new() }; 4];
+        LOGGED[variant as usize].call_once(|| {
+            tracing::info!(
+                variant = ?variant,
+                "depth of field: off, temporal resolve swapped to clean non-DoF twin (depth_of_field)"
+            );
+        });
+        Some(clean)
+    } else {
+        AWARE_USED_WITHOUT_TWIN.store(true, Ordering::Relaxed);
+        None
+    }
 }
 
 /// What a program of the effect does.
@@ -250,5 +409,42 @@ mod tests {
         assert!(is_off());
         set_off(prev);
         assert_eq!(is_off(), prev);
+    }
+
+    #[test]
+    fn classifies_all_programs_and_clean_resolve_twins() {
+        for p in PROGRAMS {
+            let kind = classify_hash(p.hash);
+            match p.role {
+                Role::Blur | Role::Prefilter | Role::SkipPrefilter => {
+                    assert_eq!(kind, Kind::SkipWhenOff, "{}", p.name);
+                }
+                Role::Composite if p.hash == COMPOSITE_INDIRECT_BLEND_HASH => {
+                    assert_eq!(kind, Kind::SkipWhenOff, "{}", p.name);
+                }
+                Role::Classify => {
+                    assert_eq!(kind, Kind::SkipWithCleanResolve, "{}", p.name);
+                }
+                Role::AwareResolve => {
+                    assert!(matches!(kind, Kind::AwareResolve(_)), "{}", p.name);
+                }
+                Role::Focus | Role::Lens | Role::Args | Role::Downsample | Role::Composite | Role::SkipComposite => {
+                    assert_eq!(kind, Kind::None, "must never skip {}", p.name);
+                }
+            }
+        }
+        assert_eq!(classify_hash("83d6b67393c1aa6d"), Kind::AwareResolve(ResolveVariant::Basic));
+        assert_eq!(classify_hash("1b1a62444e4ca639"), Kind::CleanResolve(ResolveVariant::Basic));
+        assert_eq!(classify_hash("857144d087e8dbcb"), Kind::AwareResolve(ResolveVariant::WithLuma));
+        assert_eq!(classify_hash("a8291de05d8b095c"), Kind::CleanResolve(ResolveVariant::WithLuma));
+        assert_eq!(classify_hash("c89f7bd38af4f529"), Kind::AwareResolve(ResolveVariant::DualOutput));
+        assert_eq!(classify_hash("6529806404cec985"), Kind::CleanResolve(ResolveVariant::DualOutput));
+        assert_eq!(classify_hash("b2b1ea29bc3987db"), Kind::AwareResolve(ResolveVariant::DualOutputWithLuma));
+        assert_eq!(classify_hash("fecab3f50f335172"), Kind::CleanResolve(ResolveVariant::DualOutputWithLuma));
+        assert_eq!(classify_hash("0000000000000000"), Kind::None);
+        assert_eq!(Kind::None.merge(Kind::CleanResolve(ResolveVariant::Basic)), Kind::CleanResolve(ResolveVariant::Basic));
+        assert_eq!(Kind::CleanResolve(ResolveVariant::Basic).merge(Kind::AwareResolve(ResolveVariant::Basic)), Kind::AwareResolve(ResolveVariant::Basic));
+        assert_eq!(Kind::AwareResolve(ResolveVariant::Basic).merge(Kind::SkipWithCleanResolve), Kind::SkipWithCleanResolve);
+        assert_eq!(Kind::SkipWithCleanResolve.merge(Kind::SkipWhenOff), Kind::SkipWhenOff);
     }
 }

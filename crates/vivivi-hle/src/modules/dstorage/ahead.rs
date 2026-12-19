@@ -306,15 +306,20 @@ impl CacheShard {
 }
 
 /// Bounded, sharded in-memory FIFO cache of compressed `.dat` chunks
-/// (`VIVIVI_DSTORAGE_AHEAD_CACHE_MB`, default 256 MiB, `0` disables).
+/// (`VIVIVI_DSTORAGE_AHEAD_CACHE_MB`, default 256 MiB, `0` disables) gated by
+/// a 2-hit direct-mapped admission filter so one-shot streaming chunks never
+/// allocate `Arc<[u8]>` or churn cache shards.
 /// Eliminates repeat NTFS + NVMe IRPs on city re-streaming without touching
 /// the OS Standby List.
 struct ChunkCache {
     shards: [Mutex<CacheShard>; Self::SHARDS],
+    /// Direct-mapped "seen once" table of `(archive_id, offset)` hashes (0 = empty).
+    seen: Box<[AtomicU64]>,
 }
 
 impl ChunkCache {
     const SHARDS: usize = 16;
+    const ADMISSION_SLOTS: usize = 4096;
     /// Cap cached entries at 256 KiB (strictly below mimalloc's 512 KiB OS-alloc
     /// threshold) so cache churn stays 100% inside mimalloc's warm slab allocator
     /// and never triggers Windows `VirtualAlloc`/`VirtualFree` demand-zero fault storms.
@@ -324,7 +329,30 @@ impl ChunkCache {
         let per_shard = total_bytes / Self::SHARDS;
         Self {
             shards: std::array::from_fn(|_| Mutex::new(CacheShard::new(per_shard))),
+            seen: (0..Self::ADMISSION_SLOTS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         }
+    }
+
+    #[inline]
+    fn admission_slot_and_tag(archive_id: usize, offset: u64) -> (usize, u64) {
+        let mut h = offset ^ (archive_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        ((h as usize) & (Self::ADMISSION_SLOTS - 1), h | 1)
+    }
+
+    /// Returns `true` only on the 2nd (or subsequent) observation of `(archive_id, offset)`
+    /// in this direct-mapped slot, filtering out one-shot streaming chunks.
+    #[inline]
+    fn admit(&self, archive_id: usize, offset: u64) -> bool {
+        let (idx, tag) = Self::admission_slot_and_tag(archive_id, offset);
+        self.seen[idx].swap(tag, Relaxed) == tag
     }
 
     #[inline]
@@ -344,6 +372,12 @@ impl ChunkCache {
         shard.get(&key)
     }
 
+    fn contains(&self, key: CacheKey) -> bool {
+        let idx = Self::shard_index(key);
+        let shard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        shard.entries.contains_key(&key)
+    }
+
     fn insert(&self, key: CacheKey, data: Arc<[u8]>) {
         let idx = Self::shard_index(key);
         let mut shard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
@@ -356,8 +390,8 @@ fn chunk_cache() -> Option<&'static ChunkCache> {
     CACHE
         .get_or_init(|| {
             let mb: usize = match std::env::var("VIVIVI_DSTORAGE_AHEAD_CACHE_MB") {
-                Ok(v) => v.trim().parse().unwrap_or(64),
-                Err(_) => 64,
+                Ok(v) => v.trim().parse().unwrap_or(256),
+                Err(_) => 256,
             };
             if mb == 0 {
                 tracing::info!("dstorage ahead: compressed chunk cache disabled (VIVIVI_DSTORAGE_AHEAD_CACHE_MB=0)");
@@ -374,12 +408,85 @@ fn chunk_cache() -> Option<&'static ChunkCache> {
         .as_ref()
 }
 
+pub(super) const COALESCE_MAX_COUNT: usize = 16;
+pub(super) const COALESCE_MAX_SPAN: u64 = 512 << 10;
+pub(super) const COALESCE_MAX_GAP: u64 = 64 << 10;
+
+/// Checks whether adding `next = (at, end)` to `spans` keeps the batch within
+/// [`COALESCE_MAX_COUNT`] requests, [`COALESCE_MAX_SPAN`] total `.dat` bytes,
+/// and [`COALESCE_MAX_GAP`] unrequested gap bytes (exact union accounting).
+/// Returns `Some((min_at, max_end))` if coalescing is allowed.
+pub(super) fn can_coalesce_span(spans: &[(u64, u64)], next: (u64, u64)) -> Option<(u64, u64)> {
+    if spans.is_empty() || spans.len() >= COALESCE_MAX_COUNT {
+        return None;
+    }
+    let (n_at, n_end) = next;
+    if n_end <= n_at {
+        return None;
+    }
+    let mut min_at = n_at;
+    let mut max_end = n_end;
+    for &(a, e) in spans {
+        min_at = min_at.min(a);
+        max_end = max_end.max(e);
+    }
+    let total_span = max_end.checked_sub(min_at)?;
+    if total_span > COALESCE_MAX_SPAN {
+        return None;
+    }
+    let mut all = [(0u64, 0u64); COALESCE_MAX_COUNT];
+    let n = spans.len() + 1;
+    all[..spans.len()].copy_from_slice(spans);
+    all[spans.len()] = next;
+    all[..n].sort_unstable();
+    let mut union_bytes = 0u64;
+    let (mut cur_a, mut cur_e) = all[0];
+    for &(a, e) in &all[1..n] {
+        if a <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            union_bytes += cur_e - cur_a;
+            cur_a = a;
+            cur_e = e;
+        }
+    }
+    union_bytes += cur_e - cur_a;
+    if total_span - union_bytes > COALESCE_MAX_GAP {
+        return None;
+    }
+    Some((min_at, max_end))
+}
+
 struct WorkerReader {
     file: std::fs::File,
     unbuffered: bool,
 }
 
 impl Archive {
+    #[inline]
+    pub(super) fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Side-effect-free record lookup (does not bump `NO_RECORD`/`OTHER` counters),
+    /// used while peeking consecutive lane entries for read coalescing.
+    pub(super) fn find_record(&self, request: &Request) -> Option<Record> {
+        let rec = ahead::find_with_dir(self.idx, &self.dir, request.offset, false)?;
+        let codec = (request.options & (ZLIB | BCPACK)) as u8;
+        let same = rec.source_size == request.source_size
+            && rec.decoded_size == request.destination_size
+            && rec.codec == codec;
+        if !same || (codec & 0x1e != 0 && !self.bcpack) {
+            return None;
+        }
+        Some(rec)
+    }
+
+    pub(super) fn is_cached(&self, rec: &Record) -> bool {
+        let key = (self.id, rec.at, rec.stored_size);
+        chunk_cache().is_some_and(|c| c.contains(key))
+    }
+
     fn lookup(&self, request: &Request) -> Option<Record> {
         let Some(rec) = ahead::find_with_dir(self.idx, &self.dir, request.offset, check()) else {
             NO_RECORD.fetch_add(1, Relaxed);
@@ -394,16 +501,15 @@ impl Archive {
         Some(rec)
     }
 
-    /// Reads `rec.stored_size` bytes at `rec.at` into `scratch` (sector-aligned when
-    /// `FILE_FLAG_NO_BUFFERING` is active) and returns the `(start, end)` slice range inside `scratch`.
-    fn read_into_scratch(&self, rec: &Record, scratch: &mut AlignedScratch) -> Option<(usize, usize)> {
+    /// Reads `span_len` bytes starting at `span_start` into `scratch` (sector-aligned when
+    /// `FILE_FLAG_NO_BUFFERING` is active) and returns the base offset of `span_start` inside `scratch`.
+    fn read_span_into_scratch(&self, span_start: u64, span_len: usize, scratch: &mut AlignedScratch) -> Option<usize> {
         thread_local! {
             static LOCAL_READERS: std::cell::RefCell<Vec<Option<WorkerReader>>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
-        let stored_len = rec.stored_size as usize;
-        if stored_len == 0 {
-            return Some((0, 0));
+        if span_len == 0 {
+            return Some(0);
         }
         let id = self.id;
         let want_unbuf = unbuffered();
@@ -445,9 +551,9 @@ impl Archive {
             let reader = slot.as_mut().unwrap();
             if reader.unbuffered {
                 let align = self.align;
-                let aligned_start = rec.at & !(align - 1);
-                let lead = (rec.at - aligned_start) as usize;
-                let need_end = lead + stored_len;
+                let aligned_start = span_start & !(align - 1);
+                let lead = (span_start - aligned_start) as usize;
+                let need_end = lead + span_len;
                 let aligned_len = need_end.next_multiple_of(align as usize);
                 let buf = scratch.ensure(aligned_len, align as usize)?;
                 let mut done = 0usize;
@@ -474,22 +580,29 @@ impl Archive {
                     }
                 }
                 if done >= need_end {
-                    return Some((lead, need_end));
+                    return Some(lead);
                 }
                 if reader.unbuffered {
                     return None;
                 }
             }
-            let buf = scratch.ensure(stored_len, 4096)?;
+            let buf = scratch.ensure(span_len, 4096)?;
             let mut done = 0usize;
-            while done < stored_len {
-                match reader.file.seek_read(&mut buf[done..], rec.at + done as u64) {
+            while done < span_len {
+                match reader.file.seek_read(&mut buf[done..], span_start + done as u64) {
                     Ok(0) | Err(_) => return None,
                     Ok(n) => done += n,
                 }
             }
-            Some((0, stored_len))
+            Some(0)
         })
+    }
+
+    /// Reads `rec.stored_size` bytes at `rec.at` into `scratch` (sector-aligned when
+    /// `FILE_FLAG_NO_BUFFERING` is active) and returns the `(start, end)` slice range inside `scratch`.
+    fn read_into_scratch(&self, rec: &Record, scratch: &mut AlignedScratch) -> Option<(usize, usize)> {
+        let base = self.read_span_into_scratch(rec.at, rec.stored_size as usize, scratch)?;
+        Some((base, base + rec.stored_size as usize))
     }
 }
 
@@ -548,7 +661,7 @@ pub(super) fn serve(
             };
             let stored = stored_buf.slice(s, e);
             if let Some(c) = cache {
-                if !stored.is_empty() && stored.len() <= ChunkCache::MAX_ENTRY {
+                if !stored.is_empty() && stored.len() <= ChunkCache::MAX_ENTRY && c.admit(archive.id, rec.offset) {
                     c.insert(cache_key, Arc::<[u8]>::from(stored));
                 }
             }
@@ -576,6 +689,128 @@ pub(super) fn serve(
         say();
     }
     Some(Served::Stored)
+}
+
+pub(super) struct BatchItem<'a> {
+    pub(super) request: &'a Request,
+    pub(super) into: Option<&'a Destination>,
+    pub(super) rec: Record,
+}
+
+/// Serves a coalesced batch of requests from `archive` using a single aligned `.dat`
+/// read covering `[span_start, span_end)`. Items already in [`ChunkCache`] are decoded
+/// directly; any item that fails to read or decode returns `None` so the worker falls
+/// back to `execute` for that item alone.
+pub(super) fn serve_batch(
+    archive: &Archive,
+    span_start: u64,
+    span_end: u64,
+    items: &[BatchItem<'_>],
+    scratch: bool,
+) -> Vec<Option<Served>> {
+    let mut results = vec![None; items.len()];
+    let mut uncached = Vec::with_capacity(items.len());
+    let cache = chunk_cache();
+    let do_check = check();
+    let mut served_count = 0u64;
+    let mut served_bytes = 0u64;
+
+    for (i, item) in items.iter().enumerate() {
+        let rec = &item.rec;
+        let cache_key = (archive.id, rec.at, rec.stored_size);
+        if let Some(cached) = cache.and_then(|c| c.get(cache_key)) {
+            CACHE_HITS.fetch_add(1, Relaxed);
+            let bc = ((item.request.options & BCPACK) >> 1) as u8;
+            if do_check {
+                let tables = if bc != 0 { super::bcpack_tables().ok() } else { None };
+                compare(item.request, rec, &cached, bc, tables, scratch);
+            }
+            let size = item.request.destination_size as usize;
+            let ok = stats::timed(Phase::Write, || {
+                super::into_destination(item.request, item.into, size, |out| match ahead::decode(rec.store, &cached, out) {
+                    Ok(n) if n == size => Ok(n),
+                    _ => Err(INVALID_DATA),
+                })
+            })
+            .is_ok();
+            if ok {
+                results[i] = Some(Served::Stored);
+                served_count += 1;
+                served_bytes += size as u64;
+            } else {
+                FAILED.fetch_add(1, Relaxed);
+            }
+        } else {
+            if cache.is_some() {
+                CACHE_MISSES.fetch_add(1, Relaxed);
+            }
+            uncached.push(i);
+        }
+    }
+
+    if !uncached.is_empty() {
+        // Tighten the read window if leading/trailing items were satisfied from cache.
+        let mut read_start = u64::MAX;
+        let mut read_end = 0u64;
+        for &i in &uncached {
+            let rec = &items[i].rec;
+            read_start = read_start.min(rec.at);
+            read_end = read_end.max(rec.at + u64::from(rec.stored_size));
+        }
+        let read_start = read_start.max(span_start);
+        let read_end = read_end.min(span_end);
+        let span_len = read_end.saturating_sub(read_start) as usize;
+        STORED.with_borrow_mut(|stored_buf| {
+            let Some(base) = stats::timed(Phase::Read, || archive.read_span_into_scratch(read_start, span_len, stored_buf)) else {
+                for _ in &uncached {
+                    FAILED.fetch_add(1, Relaxed);
+                }
+                return;
+            };
+            for &i in &uncached {
+                let item = &items[i];
+                let rec = &item.rec;
+                let rel = (rec.at - read_start) as usize;
+                let stored_len = rec.stored_size as usize;
+                let stored = stored_buf.slice(base + rel, base + rel + stored_len);
+                if let Some(c) = cache {
+                    if !stored.is_empty() && stored.len() <= ChunkCache::MAX_ENTRY && c.admit(archive.id, rec.offset) {
+                        c.insert((archive.id, rec.at, rec.stored_size), Arc::<[u8]>::from(stored));
+                    }
+                }
+                let bc = ((item.request.options & BCPACK) >> 1) as u8;
+                if do_check {
+                    let tables = if bc != 0 { super::bcpack_tables().ok() } else { None };
+                    compare(item.request, rec, stored, bc, tables, scratch);
+                }
+                let size = item.request.destination_size as usize;
+                let ok = stats::timed(Phase::Write, || {
+                    super::into_destination(item.request, item.into, size, |out| match ahead::decode(rec.store, stored, out) {
+                        Ok(n) if n == size => Ok(n),
+                        _ => Err(INVALID_DATA),
+                    })
+                })
+                .is_ok();
+                if ok {
+                    results[i] = Some(Served::Stored);
+                    served_count += 1;
+                    served_bytes += size as u64;
+                } else {
+                    FAILED.fetch_add(1, Relaxed);
+                }
+            }
+            stored_buf.trim_if_huge();
+        });
+    }
+
+    if served_count > 0 {
+        let prev = HITS.fetch_add(served_count, Relaxed);
+        HIT_BYTES.fetch_add(served_bytes, Relaxed);
+        if prev / 4096 != (prev + served_count) / 4096 {
+            say();
+        }
+    }
+    results
 }
 
 /// The check: the stored bytes decoded and the request decoded the usual way, compared.
@@ -770,5 +1005,47 @@ mod tests {
         assert_eq!(hits, n);
         release::<File>(with_store.cast());
         release::<File>(plain.cast());
+    }
+
+    #[test]
+    fn coalesce_span_respects_count_span_and_gap() {
+        // Adjacent spans coalesce and track exact bounds.
+        assert_eq!(can_coalesce_span(&[(0, 4096)], (4096, 8192)), Some((0, 8192)));
+        // Out-of-order span with gap == 64 KiB allowed; 64 KiB + 1 rejected.
+        assert_eq!(
+            can_coalesce_span(&[(100_000, 104_096)], (100_000 - COALESCE_MAX_GAP - 1024, 100_000 - COALESCE_MAX_GAP)),
+            Some((100_000 - COALESCE_MAX_GAP - 1024, 104_096))
+        );
+        assert_eq!(
+            can_coalesce_span(&[(100_000, 104_096)], (100_000 - COALESCE_MAX_GAP - 1025, 100_000 - COALESCE_MAX_GAP - 1)),
+            None
+        );
+        // Overlapping spans contribute 0 gap bytes.
+        assert_eq!(can_coalesce_span(&[(0, 8192)], (4096, 12288)), Some((0, 12288)));
+        // Total span == 512 KiB allowed; 512 KiB + 1 rejected.
+        let half = COALESCE_MAX_SPAN / 2;
+        assert_eq!(can_coalesce_span(&[(0, half)], (half, COALESCE_MAX_SPAN)), Some((0, COALESCE_MAX_SPAN)));
+        assert_eq!(can_coalesce_span(&[(0, half)], (half, COALESCE_MAX_SPAN + 1)), None);
+        // Count cap: 15 -> 16 allowed; 16 -> 17 rejected.
+        let fifteen: Vec<(u64, u64)> = (0..15).map(|i| (i * 1024, (i + 1) * 1024)).collect();
+        assert_eq!(can_coalesce_span(&fifteen, (15 * 1024, 16 * 1024)), Some((0, 16 * 1024)));
+        let sixteen: Vec<(u64, u64)> = (0..16).map(|i| (i * 1024, (i + 1) * 1024)).collect();
+        assert_eq!(can_coalesce_span(&sixteen, (16 * 1024, 17 * 1024)), None);
+    }
+
+    #[test]
+    fn chunk_cache_two_hit_admission_filter() {
+        let cache = ChunkCache::new(1 << 20);
+        // First sighting rejected; second sighting admitted; unrelated archive/offset stay rejected.
+        assert!(!cache.admit(0, 0x1000));
+        assert!(cache.admit(0, 0x1000));
+        assert!(!cache.admit(1, 0x1000));
+        assert!(!cache.admit(0, 0x2000));
+        assert!(cache.admit(0, 0x2000));
+        let key = (0, 0x4000, 4);
+        assert!(!cache.contains(key));
+        cache.insert(key, Arc::from(&b"abcd"[..]));
+        assert!(cache.contains(key));
+        assert_eq!(cache.get(key).as_deref(), Some(&b"abcd"[..]));
     }
 }

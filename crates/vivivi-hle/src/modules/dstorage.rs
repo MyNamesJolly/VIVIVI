@@ -550,7 +550,27 @@ struct Lane {
 // references atomically.
 unsafe impl Send for Lane {}
 
-/// A read a worker runs.
+/// A single extra request coalesced into a [`Job`] for one aligned `.dat` read.
+struct CoalescedItem {
+    seq: u64,
+    request: Request,
+    into: Option<Destination>,
+    staging: u64,
+    queued: Stamp,
+    rec: vivivi_formats::ahead::Record,
+}
+
+/// Coalesced unpack-ahead metadata when `Lanes::start` batches consecutive reads
+/// from the same archive whose `.dat` span stays within `ahead::COALESCE_MAX_*`.
+struct CoalescedBatch {
+    archive: std::sync::Arc<ahead::Archive>,
+    span_start: u64,
+    span_end: u64,
+    head_rec: vivivi_formats::ahead::Record,
+    extras: Vec<CoalescedItem>,
+}
+
+/// A read a worker runs (or a coalesced batch of unpack-ahead reads from one archive).
 struct Job {
     lane: u64,
     seq: u64,
@@ -559,6 +579,7 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    coalesced: Option<CoalescedBatch>,
 }
 
 // SAFETY: as for `Lane`.
@@ -707,30 +728,89 @@ fn work(scheduler: &'static Scheduler) {
                 stats::status_written(stamp);
             }
         }
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Title memory writes for `job` are finished before removing its destination
-        // tracking; doing this outside `scheduler.lock()` avoids nesting `RwLock`
-        // acquisition inside the scheduler mutex.
-        if let Some(dest) = job.request.address_destination() {
-            scheduler.destinations.remove(Some(dest));
+        if let Some(mut batch) = job.coalesced.take() {
+            stats::started(job.queued);
+            for item in &batch.extras {
+                stats::started(item.queued);
+            }
+            let served = {
+                let mut batch_items = Vec::with_capacity(1 + batch.extras.len());
+                batch_items.push(ahead::BatchItem {
+                    request: &job.request,
+                    into: job.into.as_ref(),
+                    rec: batch.head_rec,
+                });
+                for item in &batch.extras {
+                    batch_items.push(ahead::BatchItem {
+                        request: &item.request,
+                        into: item.into.as_ref(),
+                        rec: item.rec,
+                    });
+                }
+                ahead::serve_batch(&batch.archive, batch.span_start, batch.span_end, &batch_items, scratch_on())
+            };
+            let mut completed = Vec::with_capacity(1 + batch.extras.len());
+            let head_result = match served[0] {
+                Some(s) => Ok(s),
+                None => execute(&job.request, job.into.as_ref()),
+            };
+            if let Some(dest) = job.request.address_destination() {
+                scheduler.destinations.remove(Some(dest));
+            }
+            if let Some(into) = job.into.take() {
+                vivivi_gpu::mips::landed(into, head_result.is_ok());
+            }
+            stats::finished(&job.request, *head_result.as_ref().unwrap_or(&Served::Failed));
+            let job_lane = job.lane;
+            completed.push((job.seq, job.staging, head_result.map(drop)));
+            for (idx, item) in batch.extras.iter_mut().enumerate() {
+                let res = match served[idx + 1] {
+                    Some(s) => Ok(s),
+                    None => execute(&item.request, item.into.as_ref()),
+                };
+                if let Some(dest) = item.request.address_destination() {
+                    scheduler.destinations.remove(Some(dest));
+                }
+                if let Some(into) = item.into.take() {
+                    vivivi_gpu::mips::landed(into, res.is_ok());
+                }
+                stats::finished(&item.request, *res.as_ref().unwrap_or(&Served::Failed));
+                completed.push((item.seq, item.staging, res.map(drop)));
+            }
+            drop(batch);
+            drop(job);
+            let asked = stats::lock_asked();
+            lanes = scheduler.lock();
+            stats::lock_got(asked);
+            for (seq, staging, res) in completed {
+                let _ = lanes.finish_parts(job_lane, seq, staging, res, &mut flushed_stamps, &mut dropped_statuses);
+            }
+        } else {
+            stats::started(job.queued);
+            let result = execute(&job.request, job.into.as_ref());
+            // Title memory writes for `job` are finished before removing its destination
+            // tracking; doing this outside `scheduler.lock()` avoids nesting `RwLock`
+            // acquisition inside the scheduler mutex.
+            if let Some(dest) = job.request.address_destination() {
+                scheduler.destinations.remove(Some(dest));
+            }
+            // A read into a mip handle's transient buffer: its bytes are in
+            // (or failed), and the buffer it completes is detiled and its copy
+            // queued here, before the status entry after it is written
+            // (`Lanes::finish`): a view the title writes after the status never
+            // names a level whose copy is not queued. Its hold on the buffer's
+            // memory goes with it.
+            if let Some(into) = job.into.take() {
+                vivivi_gpu::mips::landed(into, result.is_ok());
+            }
+            stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+            let (job_lane, job_seq, job_staging) = (job.lane, job.seq, job.staging);
+            drop(job);
+            let asked = stats::lock_asked();
+            lanes = scheduler.lock();
+            stats::lock_got(asked);
+            let _ = lanes.finish_parts(job_lane, job_seq, job_staging, result.map(drop), &mut flushed_stamps, &mut dropped_statuses);
         }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            vivivi_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        let (job_lane, job_seq, job_staging) = (job.lane, job.seq, job.staging);
-        drop(job);
-        let asked = stats::lock_asked();
-        lanes = scheduler.lock();
-        stats::lock_got(asked);
-        let _ = lanes.finish_parts(job_lane, job_seq, job_staging, result.map(drop), &mut flushed_stamps, &mut dropped_statuses);
         let wake_work = std::mem::take(&mut lanes.starved) && lanes.sleeping_workers > 0;
         let wake_finished = lanes.finished_waiters > 0;
         if wake_work || wake_finished {
@@ -785,12 +865,72 @@ impl Lanes {
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
-        self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let mut total_staging = staging;
+        let mut total_size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let mut coalesced: Option<CoalescedBatch> = None;
+        if ahead::enabled()
+            && !lane.reads.is_empty()
+            && let Some((head_arch, head_rec)) = ahead_coalesce_candidate(&request)
+            && !head_arch.is_cached(&head_rec)
+            && let Some(head_end) = head_rec.at.checked_add(u64::from(head_rec.stored_size))
+        {
+            let arch_id = head_arch.id();
+            let mut spans = [(0u64, 0u64); ahead::COALESCE_MAX_COUNT];
+            let mut span_len = 1usize;
+            let mut span_start = head_rec.at;
+            let mut span_end = head_end;
+            spans[0] = (span_start, span_end);
+            while let Some(next) = lane.reads.front() {
+                let next_staging = staging_bytes(&next.1);
+                if self.staged.saturating_add(total_staging).saturating_add(next_staging) > self.staging {
+                    break;
+                }
+                let Some((next_arch, next_rec)) = ahead_coalesce_candidate(&next.1) else {
+                    break;
+                };
+                if next_arch.id() != arch_id || next_arch.is_cached(&next_rec) {
+                    break;
+                }
+                let Some(next_end) = next_rec.at.checked_add(u64::from(next_rec.stored_size)) else {
+                    break;
+                };
+                let Some((new_start, new_end)) =
+                    ahead::can_coalesce_span(&spans[..span_len], (next_rec.at, next_end))
+                else {
+                    break;
+                };
+                let (n_seq, n_req, n_queued, n_into) = lane.reads.pop_front()?;
+                lane.running.insert(n_seq, n_req.address_destination());
+                spans[span_len] = (next_rec.at, next_end);
+                span_len += 1;
+                span_start = new_start;
+                span_end = new_end;
+                total_staging += next_staging;
+                total_size += u64::from(n_req.destination_size.max(n_req.source_size)).max(1);
+                let batch = coalesced.get_or_insert_with(|| CoalescedBatch {
+                    archive: file_ahead_arc(&request).expect("head request has ahead archive"),
+                    span_start,
+                    span_end,
+                    head_rec,
+                    extras: Vec::new(),
+                });
+                batch.span_start = span_start;
+                batch.span_end = span_end;
+                batch.extras.push(CoalescedItem {
+                    seq: n_seq,
+                    request: n_req,
+                    into: n_into,
+                    staging: next_staging,
+                    queued: n_queued,
+                    rec: next_rec,
+                });
+            }
+        }
+        self.staged += total_staging;
         self.now = self.clock[class];
-        self.clock[class] += size * COST[class];
+        self.clock[class] += total_size * COST[class];
         self.lane_now[class] = lane.clock;
-        lane.clock += size;
+        lane.clock += total_size;
         Some(Job {
             lane: id,
             seq,
@@ -798,6 +938,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            coalesced,
         })
     }
 
@@ -1372,6 +1513,35 @@ fn file_ahead(request: &Request) -> Option<&ahead::Archive> {
     }
     // SAFETY: a file object we created; the title keeps it open until the request completes.
     unsafe { &*request.source.cast::<Instance<File>>() }.state.ahead.as_deref()
+}
+
+/// Owned handle to a request's unpack-ahead store (for coalesced batches).
+fn file_ahead_arc(request: &Request) -> Option<std::sync::Arc<ahead::Archive>> {
+    if request.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.ahead.clone()
+}
+
+/// Side-effect-free check returning `(archive, record)` if `request` is eligible
+/// for adjacent `.dat` read coalescing in `Lanes::start`.
+fn ahead_coalesce_candidate(request: &Request) -> Option<(&ahead::Archive, vivivi_formats::ahead::Record)> {
+    let options = request.options;
+    if options & (MEMORY_SOURCE | PAGE_DESTINATION) != 0
+        || options & (ZLIB | BCPACK) == 0
+        || options & !(ZLIB | BCPACK) != 0
+        || request.source.is_null()
+        || request.destination.is_null()
+    {
+        return None;
+    }
+    let archive = file_ahead(request)?;
+    let rec = archive.find_record(request)?;
+    if rec.stored_size == 0 || u64::from(rec.stored_size) > ahead::COALESCE_MAX_SPAN {
+        return None;
+    }
+    Some((archive, rec))
 }
 
 /// The store's name for a request's file (none for a memory source).

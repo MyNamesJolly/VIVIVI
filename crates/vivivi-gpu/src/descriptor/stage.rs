@@ -657,7 +657,10 @@ pub(crate) fn changed(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
-    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    // Mip handles never live in `RANGED` unless shapes overflowed (`RANGED_HAS_MIP_HANDLE`).
+    if (!crate::mips::is_handle(start) || RANGED_HAS_MIP_HANDLE.load(Acquire))
+        && let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = entry_made(i) {
                 let key = e.key.load(Acquire);
@@ -1064,6 +1067,9 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
 /// The table's kept views with a range: by entry index, with the generation
 /// the view answers.
 static RANGED: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
+/// Set if a mip-handle range is ever inserted into [`RANGED`] (only possible
+/// if the placed-view shape table overflows).
+static RANGED_HAS_MIP_HANDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The same of [`PLACED_TABLE`]'s.
 static RANGED_ENTRIES: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
 
@@ -1688,8 +1694,15 @@ fn take_kept(i: u32, generation: u32) -> Got {
             return Got::Staged(Taken::kept(&kept, Found::Table, true));
         }
         match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
-            None => ranged.remove(i),
+            Some((start, end)) => {
+                if crate::mips::is_handle(start) {
+                    RANGED_HAS_MIP_HANDLE.store(true, Release);
+                }
+                ranged.insert(i, generation, start, end);
+            }
+            None => {
+                ranged.remove(i);
+            }
         };
         put_kept(e, &mut held, &kept, new, now)
     };
@@ -1886,8 +1899,15 @@ fn take_entry_resolved(r: &Record, e: &Entry, i: u32, generation: u32, make: boo
             return Got::Staged(Taken::kept(&kept, Found::Table, true));
         }
         match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
-            None => ranged.remove(i),
+            Some((start, end)) => {
+                if crate::mips::is_handle(start) {
+                    RANGED_HAS_MIP_HANDLE.store(true, Release);
+                }
+                ranged.insert(i, generation, start, end);
+            }
+            None => {
+                ranged.remove(i);
+            }
         };
         put_kept(e, &mut held, &kept, new, now)
     };

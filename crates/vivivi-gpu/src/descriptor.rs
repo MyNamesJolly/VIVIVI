@@ -849,6 +849,13 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
     let desc = normalize_placed_desc(unordered, desc);
+    shape_of_normalized(unordered, resource, desc)
+}
+
+/// A placed view's shape and address when `resource` and `desc` have already
+/// been passed through `placed_desc_key` and `normalize_placed_desc`.
+#[inline]
+fn shape_of_normalized(unordered: bool, resource: [u32; 14], desc: [u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
@@ -1021,6 +1028,29 @@ fn words_for(view: View) -> [u32; 2] {
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// [`words_for`] for a `View::Placed` whose `resource` and `desc` are already
+/// normalized by `placed_desc_key` and `normalize_placed_desc` (avoids doing
+/// both a second time on every placed SRV/UAV creation).
+fn words_for_placed_normalized(unordered: bool, resource: [u32; 14], desc: [u32; 16]) -> [u32; 2] {
+    let (shape, address) = shape_of_normalized(unordered, resource, desc);
+    if crate::mips::is_handle(address)
+        && let Some(shape) = shape_number(shape)
+    {
+        return mip_words(shape, address);
+    }
+    if address >> PLACED_ADDRESS_BITS == 0
+        && let Some(shape) = shape_number(shape)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return placed_words(shape, address);
+    }
+    VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(View::Placed(unordered, resource, desc))
 }
 
 /// Every build's memory line (`crate::shadow::memory_line`), once a minute:
@@ -1697,18 +1727,25 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = vivivi_tracy::zone_fine!("views: the title creates a view");
-    // One priority raise for the whole call (VIVIVI_FLOOR_ONCE): it takes the texture registry's
-    // lock more than once.
-    let _floor = crate::floor::call();
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+            let _floor = crate::floor::call();
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
+        // Buffer views never belong to the texture registry and never take
+        // `texevents`'s locks: skip `floor::call()` and `texevents` checks.
+        if resource[0] == 1 {
+            placed_record_normalized(handle, false, resource, desc);
+            return;
+        }
+        // One priority raise for the whole call (VIVIVI_FLOOR_ONCE): it takes the texture registry's
+        // lock more than once.
+        let _floor = crate::floor::call();
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1720,7 +1757,7 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         crate::texevents::left(&view);
-        placed_record(handle, view);
+        placed_record_normalized(handle, false, resource, desc);
     }
 }
 
@@ -1805,21 +1842,24 @@ pub(crate) extern "system" fn create_placed_uav(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
-        placed_record(handle, View::Placed(true, resource, desc));
+        placed_record_normalized(handle, true, resource, desc);
     }
 }
 
-/// [`record`] of a view of placed memory: a view of per-frame memory has
-/// its host view made now, by the calling thread, and its record carries
-/// the slot, or it reads bytes of the fed heap and its record carries their
-/// place ([`Record::carried`], `stage::carry`).
-fn placed_record(handle: u64, view: View) {
+/// [`record`] of a view of placed memory whose `resource` and `desc` are
+/// already normalized: a view of per-frame memory has its host view made now,
+/// by the calling thread, and its record carries the slot, or it reads bytes
+/// of the fed heap and its record carries their place ([`Record::carried`],
+/// `stage::carry`). Buffer views written at `handle` use the fast
+/// `HostHeap::note_written_buffer` path.
+fn placed_record_normalized(handle: u64, unordered: bool, resource: [u32; 14], desc: [u32; 16]) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let is_buffer = resource[0] == 1;
+    let view = View::Placed(unordered, resource, desc);
+    let [i, generation] = words_for_placed_normalized(unordered, resource, desc);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -1830,7 +1870,11 @@ fn placed_record(handle: u64, view: View) {
     // padding made each record new.
     if let Some((heap, index)) = shader_slot(handle) {
         if let Some(Some(host)) = heap.host.get() {
-            host.remake(index, handle, host::By::Write);
+            if is_buffer {
+                host.note_written_buffer(index, handle, &view);
+            } else {
+                host.remake(index, handle, host::By::Write);
+            }
         } else {
             mirror_slot(heap, index, handle, host::By::Write);
         }

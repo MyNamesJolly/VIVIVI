@@ -545,6 +545,16 @@ pub(crate) struct State {
     /// Last `(heap_key, chunk, view_slot)` hit in `list_views` so repeated
     /// binds on the same scratch chunk skip two `HashMap` lookups per table.
     last_list_view: (usize, usize, u32),
+    /// Cached single-slot fed-heap byte views for `view_entry` on `byte_view_list`:
+    /// `(heap_key, record_index, record_generation) -> dynamic_slot`.
+    byte_view_slots: crate::host::FastMap<(usize, u32, u32), u32>,
+    byte_view_list: u64,
+    /// Cached fed-heap hold state for fast `bytes_word_of` (non-diagnostics builds):
+    /// once the fed heap's permanent `Shadow` is held on `fed_held_list`,
+    /// subsequent entries in `fed_range` skip `copy_holding`/`refresh`/`hold_copy`.
+    fed_held_list: u64,
+    fed_heap_key: usize,
+    fed_range: (u64, u64),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1052,6 +1062,11 @@ impl State {
         self.singles.1.clear();
         self.list_views.clear();
         self.last_list_view = (0, 0, 0);
+        self.byte_view_slots.clear();
+        self.byte_view_list = 0;
+        self.fed_held_list = 0;
+        self.fed_heap_key = 0;
+        self.fed_range = (0, 0);
         self.tables_gone = true;
     }
 }
@@ -1730,8 +1745,10 @@ impl Steady {
 impl Seen {
     fn clear(&mut self) {
         (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
-        self.bits.clear(NAMED);
-        self.empty_list_bits();
+        self.bits.clear_all();
+        self.buffers_emptied += 1;
+        self.textures_emptied += 1;
+        self.objects_emptied += 1;
     }
 
     /// Every made-readable bit, at another host list or serial.
@@ -1945,6 +1962,44 @@ impl Lanes {
                 words[at as usize] = 0;
             }
         }
+    }
+
+    /// Clears all lanes in a single pass over `set[NAMED]` (`NAMED` is always
+    /// a strict superset of lanes `1..LANES`).
+    fn clear_all(&mut self) {
+        for at in self.set[NAMED].drain(..) {
+            self.groups[at as usize] = Group::default();
+        }
+        for lane in 1..LANES {
+            self.set[lane].clear();
+        }
+        #[cfg(debug_assertions)]
+        for g in &self.groups {
+            debug_assert!(g.0.iter().all(|&w| w == 0));
+        }
+        #[cfg(feature = "diagnostics")]
+        for (words, set) in &mut self.apart {
+            for at in set.drain(..) {
+                words[at as usize] = 0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lanes_clear_all_zeros_every_group_and_set() {
+    let mut lanes = Lanes::default();
+    for (n, extra) in [(0, READ), (65, WRITE), (130, TEXTURE), (130, OWNED_READ), (200, OBJECT_READ), (200, OWNED_WRITE)] {
+        lanes.set(NAMED, n);
+        lanes.set(extra, n);
+    }
+    lanes.clear_all();
+    for g in &lanes.groups {
+        assert!(g.0.iter().all(|&w| w == 0));
+    }
+    for lane in 0..LANES {
+        assert!(lanes.set[lane].is_empty());
     }
 }
 
@@ -2938,6 +2993,11 @@ impl State {
             singles,
             list_views,
             last_list_view,
+            byte_view_slots,
+            byte_view_list,
+            fed_held_list,
+            fed_heap_key,
+            fed_range,
             tables_gone,
             upload_blocks,
             part,
@@ -3026,6 +3086,11 @@ impl State {
         singles.1.reuse();
         list_views.reuse();
         *last_list_view = (0, 0, 0);
+        byte_view_slots.clear();
+        *byte_view_list = 0;
+        *fed_held_list = 0;
+        *fed_heap_key = 0;
+        *fed_range = (0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -5011,6 +5076,14 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!("depth of field: off, DoF compute dispatches are skipped (depth_of_field)")
+            });
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
@@ -6617,7 +6690,7 @@ impl State {
                 // Decode the staged record directly from the 32 bytes already read above
                 // (avoids a second unaligned 32-byte read across ~150k descriptor entries/frame).
                 let staged = record.and_then(crate::descriptor::staged_record_from_raw);
-                let entry = match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
+                let entry = match staged.as_ref().and_then(|r| self.bytes_word_of_cached(list, host, heap_key, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -7124,28 +7197,62 @@ impl State {
                         (false, Found::Carried) => Sight::Carried,
                         (false, Found::Fallback) => Sight::Fallback,
                     });
-                    match n {
-                        Some(n) if self.seen.bits.test(NAMED, n) => count_view(Sight::Repeat),
+                    let was_named = match n {
+                        Some(n) if self.seen.bits.test(NAMED, n) => {
+                            count_view(Sight::Repeat);
+                            true
+                        }
                         _ => {
                             count_view(Sight::First);
                             if let Some(n) = n {
                                 self.seen.bits.set(NAMED, n);
                             }
+                            false
                         }
-                    }
+                    };
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
-                    // (A view whose making noted something is made
-                    // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
-                        && let Some(steady) = after(taken.view(), Some(&taken))
-                        && let Some(n) = n
-                        && why == 0
-                    {
-                        self.seen.made_ready(list, n, steady);
-                    }
-                    // Owed at its next read unless the list's bits say the
-                    // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    // Avoid duplicate `seen.ready()` checks: a newly named slot
+                    // cannot already be marked ready, and after `made_ready` we
+                    // derive `(owed, lasts)` directly from `steady`.
+                    let ready = match n {
+                        Some(n) => {
+                            let existing = if was_named {
+                                self.seen.ready(list, n, kind, texture)
+                            } else {
+                                None
+                            };
+                            match existing {
+                                Some(lasts) => Some(lasts),
+                                None => {
+                                    // (A view whose making noted something is made
+                                    // readable at every use: the note is counted so.)
+                                    match after(taken.view(), Some(&taken)) {
+                                        Some(steady) if why == 0 => {
+                                            self.seen.made_ready(list, n, steady);
+                                            match steady {
+                                                Steady::Any => Some(Lasts::Counts),
+                                                Steady::Texture => {
+                                                    (texture && kind == ResourceType::Srv).then_some(Lasts::Counts)
+                                                }
+                                                Steady::Held { writes } => {
+                                                    (!texture && (kind != ResourceType::Uav || writes))
+                                                        .then_some(Lasts::List)
+                                                }
+                                                Steady::Object => {
+                                                    (!texture && kind != ResourceType::Uav).then_some(Lasts::Opening)
+                                                }
+                                                Steady::Read => {
+                                                    (!texture && kind != ResourceType::Uav).then_some(Lasts::Counts)
+                                                }
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                        }
+                        None => None,
+                    };
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
@@ -7268,6 +7375,21 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let list_id = list.id();
+        if self.byte_view_list != list_id {
+            self.byte_view_slots.clear();
+            self.byte_view_list = list_id;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let cache_key = crate::descriptor::staged_record(handle)
+            .filter(|r| crate::descriptor::stage::carried_bytes(r).is_some())
+            .map(|r| (heap_key, r.i, r.generation));
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(key) = cache_key
+            && let Some(&slot) = self.byte_view_slots.get(&key)
+        {
+            return Some(slot);
+        }
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
@@ -7277,6 +7399,10 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(key) = cache_key {
+            self.byte_view_slots.insert(key, index);
+        }
         Some(index)
     }
 
@@ -7466,6 +7592,13 @@ impl State {
         first_instance: u32,
     ) {
         if vertices == 0 || instances == 0 || self.masked_out() {
+            return;
+        }
+        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!("depth of field: off, DoF pixel draws are skipped (depth_of_field)")
+            });
             return;
         }
         if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
@@ -7662,6 +7795,13 @@ impl State {
         if indices == 0 || instances == 0 || self.masked_out() {
             return;
         }
+        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!("depth of field: off, DoF indexed draws are skipped (depth_of_field)")
+            });
+            return;
+        }
         if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
@@ -7740,10 +7880,10 @@ impl State {
             return true;
         }
         // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::dof::is_off() && crate::pipeline::is_dof_composite(self.pipeline as This) {
+        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
-                tracing::info!("depth of field: off, the composite blend's indirect draws are skipped (depth_of_field)")
+                tracing::info!("depth of field: off, DoF indirect draws/dispatches are skipped (depth_of_field)")
             });
             return true;
         }
@@ -8194,6 +8334,46 @@ fn bytes_word_of(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
     Some(vivivi_shader::emit::BYTES_IN_HEAP | units)
+}
+
+impl State {
+    /// Cached [`bytes_word_of`]: in non-diagnostics builds, once the fed
+    /// heap's permanent `Shadow` is held on `list`, subsequent entries within
+    /// `self.fed_range` skip `copy_holding` / `refresh` / `hold_copy`.
+    #[inline]
+    fn bytes_word_of_cached(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        r: &crate::descriptor::Record,
+    ) -> Option<u32> {
+        #[cfg(feature = "diagnostics")]
+        {
+            let _ = heap_key;
+            bytes_word_of(list, host, r)
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
+            let list_id = list.id();
+            if self.fed_held_list == list_id && self.fed_heap_key == heap_key {
+                let (start, end) = self.fed_range;
+                if at >= start && at.saturating_add(u64::from(len)) <= end && (at - start).is_multiple_of(16) {
+                    return Some(vivivi_shader::emit::BYTES_IN_HEAP | ((at - start) / 16) as u32);
+                }
+            }
+            let units = host.heap_view(at, len)?;
+            let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+            copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
+            if let Some((start, end)) = host.heap_view_range() {
+                self.fed_held_list = list_id;
+                self.fed_heap_key = heap_key;
+                self.fed_range = (start, end);
+            }
+            Some(vivivi_shader::emit::BYTES_IN_HEAP | units)
+        }
+    }
 }
 
 /// A list's entry (its index and class) with what a walk found: what its

@@ -112,9 +112,17 @@ pub(crate) fn unfilled(table: u64) -> Described {
 
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now. None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
+/// [`CLASS_SHIFT`]), read from its layout now (cached per thread for immutable
+/// `rage_desc_table_layout` pointers, validated against the layout's header
+/// word). None for no description or no layout. An entry at or past the
+/// table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    use std::cell::RefCell;
+    const MAX_LAYOUT_CACHE: usize = 2048;
+    type LayoutCache = crate::host::FastMap<(u64, bool), (u64, u32, Vec<u32>)>;
+    thread_local! {
+        static LAYOUT_CACHE: RefCell<LayoutCache> = RefCell::new(LayoutCache::default());
+    }
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
@@ -123,13 +131,29 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
+    // SAFETY: a layout the title's fill or table object names, title data that
+    // lives as long as the program or the object using it; covers count (+8)
+    // and run lengths (+10..+16).
+    let header = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+    let cached = LAYOUT_CACHE.with(|cell| {
+        let map = cell.borrow();
+        if let Some((hdr, count, entries)) = map.get(&(layout, persistent))
+            && *hdr == header
+        {
+            out.extend_from_slice(entries);
+            return Some(*count);
+        }
+        None
+    });
+    if let Some(count) = cached {
+        return Some(count);
+    }
     let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
+        // SAFETY: as above.
         u32::from(unsafe { ((layout + at) as *const u8).read() })
     };
     // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    let count = u32::from(header as u16);
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
         [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
@@ -137,7 +161,8 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
     };
     let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
+    let total: usize = runs.iter().map(|r| r.1 as usize).sum();
+    let mut parsed = Vec::with_capacity(total);
     for (class, n) in runs {
         for _ in 0..n {
             // SAFETY: as above, the layout's words.
@@ -156,9 +181,17 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
                 });
                 continue;
             }
-            out.push(k | class << CLASS_SHIFT);
+            parsed.push(k | class << CLASS_SHIFT);
         }
     }
+    out.extend_from_slice(&parsed);
+    LAYOUT_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= MAX_LAYOUT_CACHE {
+            map.clear();
+        }
+        map.insert((layout, persistent), (header, count, parsed));
+    });
     Some(count)
 }
 

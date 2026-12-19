@@ -892,6 +892,1343 @@ mod cmdbuf_chunks_tests {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave 12B: Pure-math & read-only native game hooks
+//   - Master gate: `VIVIVI_OPT_GAME_HOOKS` (default on; off when 0/off/false)
+//   - Individual disable flags: `VIVIVI_VBAP_AVX2=0`, `VIVIVI_AMBISONICS_AVX2=0`,
+//     `VIVIVI_HASH_FASTMOD=0`
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn opt_game_hook_enabled(specific_env: &str) -> bool {
+    let disabled = |name: &str| {
+        std::env::var(name)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    };
+    !disabled("VIVIVI_OPT_GAME_HOOKS") && !disabled(specific_env)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 12B #1: AVX2 8-wide 3D audio VBAP (`0x04DA_09D0` + `0x04DA_0750`)
+// ---------------------------------------------------------------------------
+
+mod vbap_avx2_hook {
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicUsize;
+
+    /// `9.999999974752427e-07f32` (`0x3586_37bd`), threshold in mode 1.
+    pub(super) const VBAP_EPS: f32 = f32::from_bits(0x3586_37bd);
+    /// `FLT_MIN` (`0x0080_0000`), minimum squared norm for normalization.
+    const MIN_NORM_SQ: f32 = f32::MIN_POSITIVE;
+    const MAX_CACHE_ENTRIES: usize = 8;
+
+    static ORIG_FIND_TRI: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_ACCUM: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    pub(super) struct VbapMesh {
+        pub _pad0: u32,
+        pub count: i32,
+        pub matrices: *const [[f32; 4]; 3],
+    }
+
+    struct SoaEntry {
+        ptr: usize,
+        count: i32,
+        first_bits: [u32; 12],
+        last_bits: [u32; 12],
+        r0x: Vec<f32>,
+        r0y: Vec<f32>,
+        r0z: Vec<f32>,
+        r1x: Vec<f32>,
+        r1y: Vec<f32>,
+        r1z: Vec<f32>,
+        r2x: Vec<f32>,
+        r2y: Vec<f32>,
+        r2z: Vec<f32>,
+        age: u64,
+    }
+
+    struct SoaCache {
+        entries: Vec<SoaEntry>,
+        clock: u64,
+    }
+
+    impl SoaCache {
+        const fn new() -> Self {
+            Self { entries: Vec::new(), clock: 0 }
+        }
+
+        #[inline]
+        unsafe fn get_or_build(&mut self, matrices: *const [[f32; 4]; 3], count: i32) -> &SoaEntry {
+            let ptr = matrices as usize;
+            let count_usize = count as usize;
+            // SAFETY: caller ensures `count > 0` and `matrices[0..count]` is valid.
+            let first_bits = unsafe { mat_bits(&*matrices) };
+            let last_bits = unsafe { mat_bits(&*matrices.add(count_usize - 1)) };
+            self.clock = self.clock.wrapping_add(1);
+            let now = self.clock;
+
+            if let Some(pos) = self.entries.iter().position(|e| {
+                e.ptr == ptr && e.count == count && e.first_bits == first_bits && e.last_bits == last_bits
+            }) {
+                self.entries[pos].age = now;
+                return &self.entries[pos];
+            }
+
+            let padded = count_usize.div_ceil(8) * 8;
+            let slot = if let Some(pos) = self.entries.iter().position(|e| e.ptr == ptr) {
+                pos
+            } else if self.entries.len() < MAX_CACHE_ENTRIES {
+                self.entries.push(SoaEntry {
+                    ptr: 0,
+                    count: 0,
+                    first_bits: [0; 12],
+                    last_bits: [0; 12],
+                    r0x: Vec::new(),
+                    r0y: Vec::new(),
+                    r0z: Vec::new(),
+                    r1x: Vec::new(),
+                    r1y: Vec::new(),
+                    r1z: Vec::new(),
+                    r2x: Vec::new(),
+                    r2y: Vec::new(),
+                    r2z: Vec::new(),
+                    age: 0,
+                });
+                self.entries.len() - 1
+            } else {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.age)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            };
+
+            let e = &mut self.entries[slot];
+            e.ptr = ptr;
+            e.count = count;
+            e.first_bits = first_bits;
+            e.last_bits = last_bits;
+            e.age = now;
+
+            e.r0x.clear();
+            e.r0y.clear();
+            e.r0z.clear();
+            e.r1x.clear();
+            e.r1y.clear();
+            e.r1z.clear();
+            e.r2x.clear();
+            e.r2y.clear();
+            e.r2z.clear();
+            e.r0x.resize(padded, 0.0);
+            e.r0y.resize(padded, 0.0);
+            e.r0z.resize(padded, 0.0);
+            e.r1x.resize(padded, 0.0);
+            e.r1y.resize(padded, 0.0);
+            e.r1z.resize(padded, 0.0);
+            e.r2x.resize(padded, 0.0);
+            e.r2y.resize(padded, 0.0);
+            e.r2z.resize(padded, 0.0);
+
+            for i in 0..count_usize {
+                // SAFETY: `i < count` within valid `matrices`.
+                let m = unsafe { *matrices.add(i) };
+                e.r0x[i] = m[0][0];
+                e.r0y[i] = m[0][1];
+                e.r0z[i] = m[0][2];
+                e.r1x[i] = m[1][0];
+                e.r1y[i] = m[1][1];
+                e.r1z[i] = m[1][2];
+                e.r2x[i] = m[2][0];
+                e.r2y[i] = m[2][1];
+                e.r2z[i] = m[2][2];
+            }
+
+            &self.entries[slot]
+        }
+    }
+
+    thread_local! {
+        static SOA_CACHE: RefCell<SoaCache> = const { RefCell::new(SoaCache::new()) };
+    }
+
+    #[inline(always)]
+    fn mat_bits(m: &[[f32; 4]; 3]) -> [u32; 12] {
+        [
+            m[0][0].to_bits(),
+            m[0][1].to_bits(),
+            m[0][2].to_bits(),
+            m[0][3].to_bits(),
+            m[1][0].to_bits(),
+            m[1][1].to_bits(),
+            m[1][2].to_bits(),
+            m[1][3].to_bits(),
+            m[2][0].to_bits(),
+            m[2][1].to_bits(),
+            m[2][2].to_bits(),
+            m[2][3].to_bits(),
+        ]
+    }
+
+    #[inline]
+    pub(super) unsafe fn vbap_find_tri_scalar(
+        mode: i32,
+        dir: &[f32; 4],
+        mesh: &VbapMesh,
+        out_w: &mut [f32; 4],
+    ) -> i32 {
+        *out_w = [0.0; 4];
+        let count = mesh.count;
+        if count <= 0 || mesh.matrices.is_null() {
+            return -1;
+        }
+        let dx = dir[0];
+        let dy = dir[1];
+        let dz = dir[2];
+        if (mode & !2) == 0 {
+            let mut best_min = -f32::MAX;
+            let mut best_neg = 3.0f32;
+            let mut best_idx = -1i32;
+            for i in 0..count as usize {
+                // SAFETY: caller guarantees `matrices[0..count]` is valid.
+                let m = unsafe { *mesh.matrices.add(i) };
+                let w0 = m[0][2].mul_add(dz, m[0][1].mul_add(dy, dx * m[0][0]));
+                let w1 = m[1][2].mul_add(dz, m[1][1].mul_add(dy, dx * m[1][0]));
+                let w2 = m[2][2].mul_add(dz, m[2][1].mul_add(dy, dx * m[2][0]));
+                let min_w = w0.min(w1).min(w2);
+                if min_w > best_min {
+                    // Strictly `< 0.0` counts as 1; `+0.0` and `-0.0` count as 0.
+                    let neg = ((w0 < 0.0) as u32 + (w1 < 0.0) as u32 + (w2 < 0.0) as u32) as f32;
+                    if neg <= best_neg {
+                        best_idx = (i as i32) * 3;
+                        *out_w = [w0, w1, w2, 0.0];
+                        best_min = min_w;
+                        best_neg = neg;
+                    }
+                }
+            }
+            best_idx
+        } else if mode == 1 {
+            let mut best_idx = -1i32;
+            for i in 0..count as usize {
+                // SAFETY: caller guarantees `matrices[0..count]` is valid.
+                let m = unsafe { *mesh.matrices.add(i) };
+                let w0 = m[0][2].mul_add(dz, m[0][1].mul_add(dy, dx * m[0][0]));
+                let w1 = m[1][2].mul_add(dz, m[1][1].mul_add(dy, dx * m[1][0]));
+                let w2 = m[2][2].mul_add(dz, m[2][1].mul_add(dy, dx * m[2][0]));
+                let dot = w0 * w0 + w1 * w1 + w2 * w2;
+                if dot >= MIN_NORM_SQ {
+                    let inv = 1.0f32 / dot.sqrt();
+                    if inv.is_finite() && inv > 0.0 {
+                        let wn0 = w0 * inv;
+                        let wn1 = w1 * inv;
+                        let wn2 = w2 * inv;
+                        if wn0 > VBAP_EPS && wn1 > VBAP_EPS && wn2 > VBAP_EPS {
+                            *out_w = [wn0, wn1, wn2, 0.0];
+                            best_idx = (i as i32) * 3;
+                        }
+                    }
+                }
+            }
+            best_idx
+        } else {
+            -1
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn vbap_find_tri_avx2(
+        mode: i32,
+        dir: &[f32; 4],
+        soa: &SoaEntry,
+        out_w: &mut [f32; 4],
+    ) -> i32 {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let count = soa.count as usize;
+        let dx = _mm256_set1_ps(dir[0]);
+        let dy = _mm256_set1_ps(dir[1]);
+        let dz = _mm256_set1_ps(dir[2]);
+
+        let r0x = soa.r0x.as_ptr();
+        let r0y = soa.r0y.as_ptr();
+        let r0z = soa.r0z.as_ptr();
+        let r1x = soa.r1x.as_ptr();
+        let r1y = soa.r1y.as_ptr();
+        let r1z = soa.r1z.as_ptr();
+        let r2x = soa.r2x.as_ptr();
+        let r2y = soa.r2y.as_ptr();
+        let r2z = soa.r2z.as_ptr();
+
+        if (mode & !2) == 0 {
+            let mut best_min = -f32::MAX;
+            let mut best_neg = 3.0f32;
+            let mut best_idx = -1i32;
+            let mut best_min_v = _mm256_set1_ps(best_min);
+
+            let mut base = 0usize;
+            while base < count {
+                // SAFETY: all SoA arrays are padded to `count.div_ceil(8) * 8`.
+                unsafe {
+                    let wx = _mm256_fmadd_ps(
+                        dz,
+                        _mm256_loadu_ps(r0z.add(base)),
+                        _mm256_fmadd_ps(
+                            dy,
+                            _mm256_loadu_ps(r0y.add(base)),
+                            _mm256_mul_ps(dx, _mm256_loadu_ps(r0x.add(base))),
+                        ),
+                    );
+                    let wy = _mm256_fmadd_ps(
+                        dz,
+                        _mm256_loadu_ps(r1z.add(base)),
+                        _mm256_fmadd_ps(
+                            dy,
+                            _mm256_loadu_ps(r1y.add(base)),
+                            _mm256_mul_ps(dx, _mm256_loadu_ps(r1x.add(base))),
+                        ),
+                    );
+                    let wz = _mm256_fmadd_ps(
+                        dz,
+                        _mm256_loadu_ps(r2z.add(base)),
+                        _mm256_fmadd_ps(
+                            dy,
+                            _mm256_loadu_ps(r2y.add(base)),
+                            _mm256_mul_ps(dx, _mm256_loadu_ps(r2x.add(base))),
+                        ),
+                    );
+                    let min_w = _mm256_min_ps(_mm256_min_ps(wx, wy), wz);
+                    let mut mask = _mm256_movemask_ps(_mm256_cmp_ps(best_min_v, min_w, _CMP_LT_OQ)) as u32;
+                    if mask != 0 {
+                        let mut wx_arr = [0.0f32; 8];
+                        let mut wy_arr = [0.0f32; 8];
+                        let mut wz_arr = [0.0f32; 8];
+                        _mm256_storeu_ps(wx_arr.as_mut_ptr(), wx);
+                        _mm256_storeu_ps(wy_arr.as_mut_ptr(), wy);
+                        _mm256_storeu_ps(wz_arr.as_mut_ptr(), wz);
+                        while mask != 0 {
+                            let lane = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let i = base + lane;
+                            if i >= count {
+                                break;
+                            }
+                            let w0 = wx_arr[lane];
+                            let w1 = wy_arr[lane];
+                            let w2 = wz_arr[lane];
+                            let min_s = w0.min(w1).min(w2);
+                            if min_s > best_min {
+                                let neg = ((w0 < 0.0) as u32 + (w1 < 0.0) as u32 + (w2 < 0.0) as u32) as f32;
+                                if neg <= best_neg {
+                                    best_idx = (i as i32) * 3;
+                                    *out_w = [w0, w1, w2, 0.0];
+                                    best_min = min_s;
+                                    best_neg = neg;
+                                    best_min_v = _mm256_set1_ps(best_min);
+                                }
+                            }
+                        }
+                    }
+                }
+                base += 8;
+            }
+            best_idx
+        } else {
+            // Mode 1: reverse-scan chunks & lanes so the first match is the last matching triangle.
+            let zero_v = _mm256_setzero_ps();
+            let mut chunk_start = count.div_ceil(8) * 8;
+            while chunk_start > 0 {
+                chunk_start -= 8;
+                // SAFETY: all SoA arrays are padded to `count.div_ceil(8) * 8`.
+                unsafe {
+                    let wx = _mm256_fmadd_ps(
+                        dz,
+                        _mm256_loadu_ps(r0z.add(chunk_start)),
+                        _mm256_fmadd_ps(
+                            dy,
+                            _mm256_loadu_ps(r0y.add(chunk_start)),
+                            _mm256_mul_ps(dx, _mm256_loadu_ps(r0x.add(chunk_start))),
+                        ),
+                    );
+                    let wy = _mm256_fmadd_ps(
+                        dz,
+                        _mm256_loadu_ps(r1z.add(chunk_start)),
+                        _mm256_fmadd_ps(
+                            dy,
+                            _mm256_loadu_ps(r1y.add(chunk_start)),
+                            _mm256_mul_ps(dx, _mm256_loadu_ps(r1x.add(chunk_start))),
+                        ),
+                    );
+                    let wz = _mm256_fmadd_ps(
+                        dz,
+                        _mm256_loadu_ps(r2z.add(chunk_start)),
+                        _mm256_fmadd_ps(
+                            dy,
+                            _mm256_loadu_ps(r2y.add(chunk_start)),
+                            _mm256_mul_ps(dx, _mm256_loadu_ps(r2x.add(chunk_start))),
+                        ),
+                    );
+                    let min_w = _mm256_min_ps(_mm256_min_ps(wx, wy), wz);
+                    let mut mask = _mm256_movemask_ps(_mm256_cmp_ps(zero_v, min_w, _CMP_LT_OQ)) as u8;
+                    if chunk_start + 8 > count {
+                        let valid = count - chunk_start;
+                        mask &= ((1u16 << valid) - 1) as u8;
+                    }
+                    if mask != 0 {
+                        let mut wx_arr = [0.0f32; 8];
+                        let mut wy_arr = [0.0f32; 8];
+                        let mut wz_arr = [0.0f32; 8];
+                        _mm256_storeu_ps(wx_arr.as_mut_ptr(), wx);
+                        _mm256_storeu_ps(wy_arr.as_mut_ptr(), wy);
+                        _mm256_storeu_ps(wz_arr.as_mut_ptr(), wz);
+                        while mask != 0 {
+                            let lane = 7 - (mask.leading_zeros() as usize);
+                            mask &= !(1u8 << lane);
+                            let w0 = wx_arr[lane];
+                            let w1 = wy_arr[lane];
+                            let w2 = wz_arr[lane];
+                            let dot = w0 * w0 + w1 * w1 + w2 * w2;
+                            if dot >= MIN_NORM_SQ {
+                                let inv = 1.0f32 / dot.sqrt();
+                                if inv.is_finite() && inv > 0.0 {
+                                    let wn0 = w0 * inv;
+                                    let wn1 = w1 * inv;
+                                    let wn2 = w2 * inv;
+                                    if wn0 > VBAP_EPS && wn1 > VBAP_EPS && wn2 > VBAP_EPS {
+                                        *out_w = [wn0, wn1, wn2, 0.0];
+                                        return ((chunk_start + lane) as i32) * 3;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            -1
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn vbap_find_tri_inner(
+        mode: i32,
+        dir: *const [f32; 4],
+        mesh: *const VbapMesh,
+        out_w: *mut [f32; 4],
+    ) -> i32 {
+        if out_w.is_null() {
+            return -1;
+        }
+        // SAFETY: caller guarantees `out_w` is writable.
+        unsafe { *out_w = [0.0; 4] };
+        if dir.is_null() || mesh.is_null() {
+            return -1;
+        }
+        if (mode & !2) != 0 && mode != 1 {
+            return -1;
+        }
+        // SAFETY: caller guarantees `mesh` and `dir` are valid.
+        let m = unsafe { &*mesh };
+        if m.count <= 0 || m.matrices.is_null() {
+            return -1;
+        }
+        let d = unsafe { &*dir };
+        let out = unsafe { &mut *out_w };
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return SOA_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                // SAFETY: `m.count > 0` and `m.matrices` is valid.
+                let soa = unsafe { cache.get_or_build(m.matrices, m.count) };
+                // SAFETY: runtime-checked AVX2 + FMA.
+                unsafe { vbap_find_tri_avx2(mode, d, soa, out) }
+            });
+        }
+        // SAFETY: fallback scalar implementation.
+        unsafe { vbap_find_tri_scalar(mode, d, m, out) }
+    }
+
+    pub(super) extern "system" fn vbap_find_tri(
+        mode: i32,
+        dir: *const [f32; 4],
+        mesh: *const VbapMesh,
+        out_w: *mut [f32; 4],
+    ) -> i32 {
+        // SAFETY: exact ABI match for `0x04DA_09D0`.
+        unsafe { vbap_find_tri_inner(mode, dir, mesh, out_w) }
+    }
+
+    pub(super) extern "system" fn vbap_accum(
+        mode: i32,
+        dirs: *const [f32; 4],
+        gains: *const f32,
+        num_points: u32,
+        layout: *const u8,
+        out_gains: *mut f32,
+        cached_idx: *const i32,
+        cached_w: *const [f32; 4],
+    ) {
+        if num_points == 0 || layout.is_null() || out_gains.is_null() {
+            return;
+        }
+        // SAFETY: verified layout offsets from `0x04DA_0750`.
+        let (tri_indices, mesh) = unsafe {
+            let tri_indices = layout.add(8).cast::<*const u16>().read();
+            let mesh = layout.add(0x20).cast::<VbapMesh>();
+            (tri_indices, mesh)
+        };
+        if tri_indices.is_null() {
+            return;
+        }
+        let inv_n = 1.0f32 / (num_points as f32);
+        let use_cache = !cached_idx.is_null() && !cached_w.is_null();
+        if !use_cache && dirs.is_null() {
+            return;
+        }
+        for i in 0..num_points as usize {
+            let mut w = [0.0f32; 4];
+            let idx = if use_cache {
+                // SAFETY: `i < num_points` in caller-provided cache arrays.
+                unsafe {
+                    w = *cached_w.add(i);
+                    *cached_idx.add(i)
+                }
+            } else {
+                // SAFETY: `i < num_points` in caller-provided `dirs`.
+                unsafe { vbap_find_tri_inner(mode, dirs.add(i), mesh, &mut w) }
+            };
+            if idx == -1 {
+                continue;
+            }
+            // SAFETY: `gains` is either null or holds `num_points` floats.
+            let g = if !gains.is_null() {
+                unsafe { *gains.add(i) }
+            } else {
+                1.0
+            };
+            let dot = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+            let scale = if dot >= MIN_NORM_SQ {
+                let inv = 1.0f32 / dot.sqrt();
+                if inv.is_finite() { inv * inv_n * g } else { 0.0 }
+            } else {
+                0.0
+            };
+            let base = idx as usize;
+            // SAFETY: valid triangle index triplet and speaker output array.
+            unsafe {
+                let i0 = *tri_indices.add(base) as usize;
+                let i1 = *tri_indices.add(base + 1) as usize;
+                let i2 = *tri_indices.add(base + 2) as usize;
+                *out_gains.add(i0) += w[0] * scale;
+                *out_gains.add(i1) += w[1] * scale;
+                *out_gains.add(i2) += w[2] * scale;
+            }
+        }
+    }
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        if !super::opt_game_hook_enabled("VIVIVI_VBAP_AVX2") {
+            return;
+        }
+        let Some(v) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.vbap) else {
+            return;
+        };
+        // SAFETY: verified entry bytes for exact build hash; no title threads run yet.
+        match unsafe {
+            vivivi_loader::detour(
+                base + v.find_tri.rva,
+                v.find_tri.entry,
+                v.find_tri.rip_relative,
+                vbap_find_tri as *const () as usize,
+                &ORIG_FIND_TRI,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                "hook: vbap_find_tri at title+{:#x} uses AVX2 8-wide SoA (VIVIVI_VBAP_AVX2)",
+                v.find_tri.rva
+            ),
+            Err(e) => tracing::warn!("hook: vbap_find_tri at title+{:#x} not placed: {e}", v.find_tri.rva),
+        }
+        // SAFETY: verified entry bytes for exact build hash; no title threads run yet.
+        match unsafe {
+            vivivi_loader::detour(
+                base + v.accum.rva,
+                v.accum.entry,
+                v.accum.rip_relative,
+                vbap_accum as *const () as usize,
+                &ORIG_ACCUM,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                "hook: vbap_accum at title+{:#x} uses AVX2 VBAP kernel (VIVIVI_VBAP_AVX2)",
+                v.accum.rva
+            ),
+            Err(e) => tracing::warn!("hook: vbap_accum at title+{:#x} not placed: {e}", v.accum.rva),
+        }
+    }
+}
+
+pub fn vbap_avx2(blake3_hex: &str, base: usize) {
+    vbap_avx2_hook::install(blake3_hex, base);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 12B #2: AVX2 36-channel Ambisonics MatVec (`0x04D9_E570`)
+// ---------------------------------------------------------------------------
+
+mod ambisonics_avx2_hook {
+    use std::sync::atomic::AtomicUsize;
+
+    const ROW_STRIDE_FLOATS: usize = 40; // 160 bytes
+    const DOT_FLOATS: usize = 36;
+
+    static ORIG_MATVEC: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) unsafe fn matvec36_scalar(
+        vec_a: *const f32,
+        rows: *const f32,
+        n_rows: usize,
+        n_valid: usize,
+        out: *mut f32,
+    ) {
+        let valid = n_rows.min(n_valid);
+        for i in 0..valid {
+            // SAFETY: `i < valid <= n_valid` and each row has stride 40 floats.
+            unsafe {
+                let row = rows.add(i * ROW_STRIDE_FLOATS);
+                let mut sum = 0.0f32;
+                for j in 0..DOT_FLOATS {
+                    sum = (*vec_a.add(j)).mul_add(*row.add(j), sum);
+                }
+                *out.add(i) = sum;
+            }
+        }
+        for i in valid..n_rows {
+            // SAFETY: `i < n_rows`.
+            unsafe { *out.add(i) = 0.0 };
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn matvec36_avx2(
+        vec_a: *const f32,
+        rows: *const f32,
+        n_rows: usize,
+        n_valid: usize,
+        out: *mut f32,
+    ) {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        // SAFETY: `vec_a` holds 36 floats (144 bytes).
+        let (a0, a1, a2, a3, a4) = unsafe {
+            (
+                _mm256_loadu_ps(vec_a),
+                _mm256_loadu_ps(vec_a.add(8)),
+                _mm256_loadu_ps(vec_a.add(16)),
+                _mm256_loadu_ps(vec_a.add(24)),
+                _mm_loadu_ps(vec_a.add(32)),
+            )
+        };
+
+        let valid = n_rows.min(n_valid);
+        for i in 0..valid {
+            // SAFETY: `i < valid` and each row has stride 40 floats (>= 36).
+            unsafe {
+                let row = rows.add(i * ROW_STRIDE_FLOATS);
+                let r0 = _mm256_loadu_ps(row);
+                let r1 = _mm256_loadu_ps(row.add(8));
+                let r2 = _mm256_loadu_ps(row.add(16));
+                let r3 = _mm256_loadu_ps(row.add(24));
+                let r4 = _mm_loadu_ps(row.add(32));
+
+                let acc0 = _mm256_fmadd_ps(a1, r1, _mm256_mul_ps(a0, r0));
+                let acc1 = _mm256_fmadd_ps(a3, r3, _mm256_mul_ps(a2, r2));
+                let acc = _mm256_add_ps(acc0, acc1);
+                let lo = _mm256_castps256_ps128(acc);
+                let hi = _mm256_extractf128_ps(acc, 1);
+                let sum4 = _mm_fmadd_ps(a4, r4, _mm_add_ps(lo, hi));
+                let sum2 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+                let sum1 = _mm_add_ss(sum2, _mm_shuffle_ps(sum2, sum2, 1));
+                *out.add(i) = _mm_cvtss_f32(sum1);
+            }
+        }
+        for i in valid..n_rows {
+            // SAFETY: `i < n_rows`.
+            unsafe { *out.add(i) = 0.0 };
+        }
+    }
+
+    pub(super) extern "system" fn ambisonics_matvec36(
+        vec_a: *const f32,
+        mat_obj: *const u8,
+        out_obj: *const u8,
+    ) {
+        if vec_a.is_null() || mat_obj.is_null() || out_obj.is_null() {
+            return;
+        }
+        // SAFETY: verified offsets from `0x04D9_E570`.
+        let (n_rows, n_valid, rows, out) = unsafe {
+            let n_rows = mat_obj.add(0x64).cast::<u32>().read() as usize;
+            if n_rows == 0 {
+                return;
+            }
+            let n_valid = mat_obj.add(0x24).cast::<u32>().read() as usize;
+            let rows = mat_obj.add(0x28).cast::<*const f32>().read();
+            let out = out_obj.add(8).cast::<*mut f32>().read();
+            (n_rows, n_valid, rows, out)
+        };
+        if out.is_null() {
+            return;
+        }
+        if rows.is_null() {
+            for i in 0..n_rows {
+                // SAFETY: `out` has `n_rows` elements.
+                unsafe { *out.add(i) = 0.0 };
+            }
+            return;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: runtime-checked AVX2 + FMA; valid buffers.
+            unsafe { matvec36_avx2(vec_a, rows, n_rows, n_valid, out) };
+            return;
+        }
+        // SAFETY: fallback scalar implementation.
+        unsafe { matvec36_scalar(vec_a, rows, n_rows, n_valid, out) };
+    }
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        if !super::opt_game_hook_enabled("VIVIVI_AMBISONICS_AVX2") {
+            return;
+        }
+        let Some(f) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.ambisonics_matvec) else {
+            return;
+        };
+        // SAFETY: verified entry bytes for exact build hash; no title threads run yet.
+        match unsafe {
+            vivivi_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                ambisonics_matvec36 as *const () as usize,
+                &ORIG_MATVEC,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                "hook: ambisonics_matvec36 at title+{:#x} uses AVX2+FMA (VIVIVI_AMBISONICS_AVX2)",
+                f.rva
+            ),
+            Err(e) => tracing::warn!(
+                "hook: ambisonics_matvec36 at title+{:#x} not placed: {e}",
+                f.rva
+            ),
+        }
+    }
+}
+
+pub fn ambisonics_avx2(blake3_hex: &str, base: usize) {
+    ambisonics_avx2_hook::install(blake3_hex, base);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 12B #3: Fast-mod hash lookups (`0x04F0_EC80`, `0x04F0_ED60`, `0x04F0_EC00`)
+// ---------------------------------------------------------------------------
+
+mod hash_fastmod_hook {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicUsize;
+
+    static ORIG_FIND_64: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_FIND_PTR: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_MURMUR3: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static MAGIC_CACHE: Cell<[(u32, u64); 4]> = const { Cell::new([(0, 0); 4]) };
+    }
+
+    /// Exact `key % (d as u64)` for all `key: u64` and `d >= 1`, avoiding x86 `div r64`.
+    #[inline]
+    pub(super) fn fast_mod_u64(key: u64, d: u32) -> usize {
+        debug_assert!(d != 0);
+        if d.is_power_of_two() {
+            return (key & (d - 1) as u64) as usize;
+        }
+        let inv = MAGIC_CACHE.with(|cell| {
+            let mut cache = cell.get();
+            if cache[0].0 == d {
+                return cache[0].1;
+            }
+            for i in 1..cache.len() {
+                if cache[i].0 == d {
+                    let entry = cache[i];
+                    cache.copy_within(0..i, 1);
+                    cache[0] = entry;
+                    cell.set(cache);
+                    return entry.1;
+                }
+            }
+            let computed = ((1u128 << 64) / (d as u128)) as u64;
+            cache.rotate_right(1);
+            cache[0] = (d, computed);
+            cell.set(cache);
+            computed
+        });
+        let q = (((key as u128) * (inv as u128)) >> 64) as u64;
+        let mut r = key.wrapping_sub(q.wrapping_mul(d as u64));
+        while r >= d as u64 {
+            r -= d as u64;
+        }
+        r as usize
+    }
+
+    pub(super) extern "system" fn hash_find_64(map: *const u8, key: u64) -> *mut u8 {
+        // SAFETY: verified layout from `0x04F0_EC80`.
+        unsafe {
+            let n = map.add(8).cast::<u32>().read();
+            if n == 0 {
+                return std::ptr::null_mut();
+            }
+            let buckets = map.cast::<*const *const u8>().read();
+            let idx = fast_mod_u64(key, n);
+            let mut node = *buckets.add(idx);
+            while !node.is_null() {
+                if node.cast::<u64>().read() == key {
+                    return node.add(8) as *mut u8;
+                }
+                node = node.add(0x20).cast::<*const u8>().read();
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    pub(super) extern "system" fn hash_find_ptr(
+        key_ptr: *const u8,
+        map: *const u8,
+        out0: *mut u32,
+        out1: *mut u32,
+    ) {
+        // SAFETY: verified layout from `0x04F0_ED60`.
+        unsafe {
+            let n = map.add(8).cast::<u32>().read();
+            if n != 0 {
+                let buckets = map.cast::<*const *const u8>().read();
+                let key = key_ptr as u64;
+                let mut node = *buckets.add(fast_mod_u64(key, n));
+                while !node.is_null() {
+                    if node.cast::<u64>().read() == key {
+                        *out0 = node.add(8).cast::<u32>().read();
+                        *out1 = node.add(12).cast::<u32>().read();
+                        return;
+                    }
+                    node = node.add(0x10).cast::<*const u8>().read();
+                }
+            }
+            *out0 = key_ptr.cast::<u32>().read();
+            *out1 = key_ptr.add(4).cast::<u16>().read() as u32;
+        }
+    }
+
+    pub(super) extern "system" fn murmur3_lookup(table: *const u8, key: u32) -> *const u8 {
+        // SAFETY: verified combined layout of `0x04F0_EC00` + `0x04F0_ECC0` + `0x04F0_EC50`.
+        unsafe {
+            let cap = table.add(0x68).cast::<u32>().read();
+            if key == 0 || cap == 0 {
+                return std::ptr::null();
+            }
+            let slots = table.add(0x70).cast::<*const u32>().read();
+            if slots.is_null() {
+                return std::ptr::null();
+            }
+            let mask = cap.wrapping_sub(1);
+            let mut h = key ^ (key >> 16);
+            h = h.wrapping_mul(0x85eb_ca6b);
+            h ^= h >> 13;
+            h = h.wrapping_mul(0xc2b2_ae35);
+            h ^= h >> 16;
+
+            let mut i = h & mask;
+            let val = loop {
+                let k = *slots.add((i as usize) * 2);
+                if k == 0 {
+                    return std::ptr::null();
+                }
+                if k == key {
+                    break *slots.add((i as usize) * 2 + 1);
+                }
+                i = i.wrapping_add(1) & mask;
+            };
+            let idx = val & 0x3f_ffff;
+            let limit = table.add(0x80).cast::<u16>().read() as u32;
+            if idx == 0x3f_ffff || idx >= limit {
+                return std::ptr::null();
+            }
+            let entries = table.add(0x78).cast::<*const u8>().read();
+            if entries.is_null() {
+                return std::ptr::null();
+            }
+            entries.add((idx as usize) << 4)
+        }
+    }
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        if !super::opt_game_hook_enabled("VIVIVI_HASH_FASTMOD") {
+            return;
+        }
+        let Some(h) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.hash_fastmod) else {
+            return;
+        };
+        let detours: [(&str, vivivi_game::hooks::Function, usize, &AtomicUsize); 3] = [
+            ("hash_find_64", h.find_64, hash_find_64 as *const () as usize, &ORIG_FIND_64),
+            ("hash_find_ptr", h.find_ptr, hash_find_ptr as *const () as usize, &ORIG_FIND_PTR),
+            ("murmur3_lookup", h.murmur3_lookup, murmur3_lookup as *const () as usize, &ORIG_MURMUR3),
+        ];
+        for (name, f, target, slot) in detours {
+            // SAFETY: verified entry bytes for exact build hash; no title threads run yet.
+            match unsafe { vivivi_loader::detour(base + f.rva, f.entry, f.rip_relative, target, slot) } {
+                Ok(()) => tracing::info!(
+                    "hook: {name} at title+{:#x} uses fast-mod/inline probe (VIVIVI_HASH_FASTMOD)",
+                    f.rva
+                ),
+                Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva),
+            }
+        }
+    }
+}
+
+pub fn hash_fastmod(blake3_hex: &str, base: usize) {
+    hash_fastmod_hook::install(blake3_hex, base);
+}
+
+#[cfg(test)]
+mod wave12b_tests {
+    use super::ambisonics_avx2_hook::{ambisonics_matvec36, matvec36_scalar};
+    use super::hash_fastmod_hook::{fast_mod_u64, hash_find_64, hash_find_ptr, murmur3_lookup};
+    use super::vbap_avx2_hook::{
+        VBAP_EPS, VbapMesh, vbap_accum, vbap_find_tri, vbap_find_tri_scalar,
+    };
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+    }
+
+    fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
+        (a - b).abs() <= tol * (1.0 + a.abs().max(b.abs()))
+    }
+
+    #[test]
+    fn vbap_find_tri_matches_scalar_reference() {
+        assert_eq!(VBAP_EPS.to_bits(), 0x3586_37bd);
+
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        // Structured edge counts including 0, 1, 7, 8, 9, 16, 23, 64.
+        for &count in &[0usize, 1, 7, 8, 9, 16, 23, 64] {
+            let mut mats = vec![[[0.0f32; 4]; 3]; count];
+            for m in &mut mats {
+                for r in m {
+                    r[0] = rng.next_f32(2.0);
+                    r[1] = rng.next_f32(2.0);
+                    r[2] = rng.next_f32(2.0);
+                    r[3] = 0.0;
+                }
+            }
+            let mesh = VbapMesh {
+                _pad0: 0,
+                count: count as i32,
+                matrices: mats.as_ptr(),
+            };
+            for mode in [0, 1, 2, 3, -1] {
+                for _ in 0..8 {
+                    let dir = [rng.next_f32(1.0), rng.next_f32(1.0), rng.next_f32(1.0), 0.0];
+                    let mut w_ref = [0.0f32; 4];
+                    let mut w_got = [0.0f32; 4];
+                    let idx_ref = unsafe { vbap_find_tri_scalar(mode, &dir, &mesh, &mut w_ref) };
+                    let idx_got = vbap_find_tri(mode, &dir, &mesh, &mut w_got);
+                    assert_eq!(idx_got, idx_ref, "count={count} mode={mode} dir={dir:?}");
+                    for k in 0..4 {
+                        assert!(
+                            approx_eq(w_got[k], w_ref[k], 1e-5),
+                            "count={count} mode={mode} k={k} got={} ref={}",
+                            w_got[k],
+                            w_ref[k]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Negative / zero / -0.0 / tie cases.
+        let mats = [
+            // Exact zeros and negative zero -> neg count must be 0.
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [-0.0, 0.0, 0.0, 0.0],
+            ],
+            // Tied min_w with 1 negative component -> must NOT beat neg=0.
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-0.0001, 0.0, 0.0, 0.0],
+            ],
+            // All strictly positive for mode 1.
+            [
+                [0.5, 0.1, 0.0, 0.0],
+                [0.4, 0.2, 0.0, 0.0],
+                [0.3, 0.3, 0.0, 0.0],
+            ],
+            // Another positive triangle later -> mode 1 must pick the LAST matching one.
+            [
+                [0.2, 0.1, 0.0, 0.0],
+                [0.2, 0.2, 0.0, 0.0],
+                [0.2, 0.3, 0.0, 0.0],
+            ],
+        ];
+        let mut mats_vec = mats.to_vec();
+        let mesh = VbapMesh {
+            _pad0: 0,
+            count: mats_vec.len() as i32,
+            matrices: mats_vec.as_ptr(),
+        };
+        for dir in [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+        ] {
+            for mode in [0, 1, 2] {
+                let mut w_ref = [0.0f32; 4];
+                let mut w_got = [0.0f32; 4];
+                let idx_ref = unsafe { vbap_find_tri_scalar(mode, &dir, &mesh, &mut w_ref) };
+                let idx_got = vbap_find_tri(mode, &dir, &mesh, &mut w_got);
+                assert_eq!(idx_got, idx_ref, "edge dir={dir:?} mode={mode}");
+                for k in 0..4 {
+                    assert!(approx_eq(w_got[k], w_ref[k], 1e-5));
+                }
+            }
+        }
+
+        // Dynamic cache invalidation when first/last matrix changes in place.
+        mats_vec[0][0] = [10.0, 10.0, 10.0, 0.0];
+        mats_vec[0][1] = [10.0, 10.0, 10.0, 0.0];
+        mats_vec[0][2] = [10.0, 10.0, 10.0, 0.0];
+        let dir = [1.0f32, 1.0, 1.0, 0.0];
+        let mut w_ref = [0.0f32; 4];
+        let mut w_got = [0.0f32; 4];
+        assert_eq!(
+            vbap_find_tri(0, &dir, &mesh, &mut w_got),
+            unsafe { vbap_find_tri_scalar(0, &dir, &mesh, &mut w_ref) }
+        );
+        assert_eq!(w_got[0], 30.0);
+
+        // 120 randomized meshes.
+        for _ in 0..120 {
+            let count = ((rng.next_u64() % 40) + 1) as usize;
+            let mut r_mats = vec![[[0.0f32; 4]; 3]; count];
+            for m in &mut r_mats {
+                for r in m {
+                    r[0] = rng.next_f32(3.0);
+                    r[1] = rng.next_f32(3.0);
+                    r[2] = rng.next_f32(3.0);
+                    r[3] = 0.0;
+                }
+            }
+            let r_mesh = VbapMesh {
+                _pad0: 0,
+                count: count as i32,
+                matrices: r_mats.as_ptr(),
+            };
+            let dir = [rng.next_f32(1.0), rng.next_f32(1.0), rng.next_f32(1.0), 0.0];
+            for mode in [0, 1, 2] {
+                let mut w_ref = [0.0f32; 4];
+                let mut w_got = [0.0f32; 4];
+                let idx_ref = unsafe { vbap_find_tri_scalar(mode, &dir, &r_mesh, &mut w_ref) };
+                let idx_got = vbap_find_tri(mode, &dir, &r_mesh, &mut w_got);
+                assert_eq!(idx_got, idx_ref, "rand count={count} mode={mode}");
+                for k in 0..4 {
+                    assert!(
+                        approx_eq(w_got[k], w_ref[k], 1e-5),
+                        "rand count={count} mode={mode} k={k} got={} ref={}",
+                        w_got[k],
+                        w_ref[k]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vbap_accum_cache_and_gains() {
+        let mats = [
+            [
+                [1.0f32, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            [
+                [0.0f32, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ],
+        ];
+        let tri_indices: [u16; 6] = [0, 1, 2, 1, 2, 3];
+        let mut layout = vec![0u8; 0x30];
+        unsafe {
+            layout.as_mut_ptr().add(8).cast::<*const u16>().write(tri_indices.as_ptr());
+            layout.as_mut_ptr().add(0x20).cast::<VbapMesh>().write(VbapMesh {
+                _pad0: 0,
+                count: mats.len() as i32,
+                matrices: mats.as_ptr(),
+            });
+        }
+        let dirs = [[0.6f32, 0.8, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let gains = [2.0f32, 0.5];
+
+        // 0 points -> untouched.
+        let mut out_zero = [1.0f32; 4];
+        vbap_accum(0, dirs.as_ptr(), gains.as_ptr(), 0, layout.as_ptr(), out_zero.as_mut_ptr(), std::ptr::null(), std::ptr::null());
+        assert_eq!(out_zero, [1.0; 4]);
+
+        // Without cache, with gains.
+        let mut out_nocache = [0.0f32; 4];
+        vbap_accum(0, dirs.as_ptr(), gains.as_ptr(), 2, layout.as_ptr(), out_nocache.as_mut_ptr(), std::ptr::null(), std::ptr::null());
+        assert!(out_nocache.iter().any(|&v| v > 0.0));
+
+        // Without cache, null gains (defaults to 1.0).
+        let mut out_nogains = [0.0f32; 4];
+        vbap_accum(0, dirs.as_ptr(), std::ptr::null(), 2, layout.as_ptr(), out_nogains.as_mut_ptr(), std::ptr::null(), std::ptr::null());
+        assert!(out_nogains.iter().any(|&v| v > 0.0));
+
+        // With cache including an `idx == -1` skipped entry.
+        let cached_idx = [0i32, -1, 3];
+        let cached_w = [
+            [3.0f32, 4.0, 0.0, 0.0], // norm = 5 -> [0.6, 0.8, 0.0]
+            [9.0f32, 9.0, 9.0, 0.0], // skipped
+            [0.0f32, 0.0, 2.0, 0.0], // norm = 2 -> [0.0, 0.0, 1.0]
+        ];
+        let g3 = [3.0f32, 100.0, 6.0];
+        let mut out_cached = [0.0f32; 4];
+        vbap_accum(
+            0,
+            std::ptr::null(),
+            g3.as_ptr(),
+            3,
+            layout.as_ptr(),
+            out_cached.as_mut_ptr(),
+            cached_idx.as_ptr(),
+            cached_w.as_ptr(),
+        );
+        // inv_n = 1/3; point 0 adds 1.0 * [0.6, 0.8, 0.0] to [0, 1, 2];
+        // point 1 skipped; point 2 adds 2.0 * [0.0, 0.0, 1.0] to [1, 2, 3].
+        assert!(approx_eq(out_cached[0], 0.6, 1e-6));
+        assert!(approx_eq(out_cached[1], 0.8, 1e-6));
+        assert!(approx_eq(out_cached[2], 0.0, 1e-6));
+        assert!(approx_eq(out_cached[3], 2.0, 1e-6));
+    }
+
+    #[test]
+    fn ambisonics_matvec36_matches_scalar_reference() {
+        let mut rng = Rng(0xfeed_face_cafe_babe);
+        let mut vec_a = [0.0f32; 36];
+        for v in &mut vec_a {
+            *v = rng.next_f32(2.0);
+        }
+
+        for &(n_rows, n_valid) in &[(0usize, 0usize), (1, 1), (5, 3), (5, 0), (36, 36), (36, 17)] {
+            let mut rows = vec![0.0f32; n_valid * 40];
+            for r in &mut rows {
+                *r = rng.next_f32(2.0);
+            }
+            let mut mat_obj = vec![0u8; 0x70];
+            unsafe {
+                mat_obj.as_mut_ptr().add(0x64).cast::<u32>().write(n_rows as u32);
+                mat_obj.as_mut_ptr().add(0x24).cast::<u32>().write(n_valid as u32);
+                mat_obj.as_mut_ptr().add(0x28).cast::<*const f32>().write(rows.as_ptr());
+            }
+            let mut out_got = vec![99.0f32; n_rows];
+            let mut out_ref = vec![99.0f32; n_rows];
+            let mut out_obj = vec![0u8; 0x10];
+            unsafe {
+                out_obj.as_mut_ptr().add(8).cast::<*mut f32>().write(out_got.as_mut_ptr());
+            }
+            ambisonics_matvec36(vec_a.as_ptr(), mat_obj.as_ptr(), out_obj.as_ptr());
+            unsafe {
+                matvec36_scalar(vec_a.as_ptr(), rows.as_ptr(), n_rows, n_valid, out_ref.as_mut_ptr());
+            }
+            for i in 0..n_rows {
+                if i >= n_valid {
+                    assert_eq!(out_got[i], 0.0, "n_rows={n_rows} n_valid={n_valid} i={i}");
+                } else {
+                    assert!(
+                        approx_eq(out_got[i], out_ref[i], 1e-5),
+                        "n_rows={n_rows} n_valid={n_valid} i={i} got={} ref={}",
+                        out_got[i],
+                        out_ref[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_mod_and_hash_lookups() {
+        let keys = [0u64, 1, 2, u32::MAX as u64, (u32::MAX as u64) + 1, u64::MAX - 1, u64::MAX];
+        let divisors = [1u32, 2, 3, 7, 13, 256, 997, u32::MAX - 1, u32::MAX];
+        for &d in &divisors {
+            for &k in &keys {
+                assert_eq!(fast_mod_u64(k, d) as u64, k % (d as u64), "k={k} d={d}");
+            }
+        }
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        for _ in 0..500 {
+            let k = rng.next_u64();
+            let d = (rng.next_u64() as u32).max(1);
+            assert_eq!(fast_mod_u64(k, d) as u64, k % (d as u64), "k={k} d={d}");
+        }
+
+        // hash_find_64: empty map, head hit, chained hit, miss.
+        let mut empty_map = [0u8; 16];
+        assert!(hash_find_64(empty_map.as_ptr(), 42).is_null());
+
+        #[repr(C)]
+        struct Node64 {
+            key: u64,
+            val: u64,
+            pad: [u64; 2],
+            next: *const Node64,
+        }
+        let k1 = 10u64;
+        let k2 = 17u64; // collides with k1 mod 7
+        let n2 = Node64 { key: k2, val: 0xbbbb, pad: [0; 2], next: std::ptr::null() };
+        let n1 = Node64 { key: k1, val: 0xaaaa, pad: [0; 2], next: &n2 };
+        let mut buckets64: [*const u8; 7] = [std::ptr::null(); 7];
+        buckets64[(k1 % 7) as usize] = (&n1 as *const Node64).cast();
+        unsafe {
+            empty_map.as_mut_ptr().cast::<*const *const u8>().write(buckets64.as_ptr());
+            empty_map.as_mut_ptr().add(8).cast::<u32>().write(7);
+        }
+        let hit1 = hash_find_64(empty_map.as_ptr(), k1);
+        let hit2 = hash_find_64(empty_map.as_ptr(), k2);
+        assert_eq!(unsafe { hit1.cast::<u64>().read() }, 0xaaaa);
+        assert_eq!(unsafe { hit2.cast::<u64>().read() }, 0xbbbb);
+        assert!(hash_find_64(empty_map.as_ptr(), 24).is_null());
+
+        // hash_find_ptr: empty fallback, head hit, chained hit, miss fallback.
+        #[repr(C)]
+        struct NodePtr {
+            key: u64,
+            v0: u32,
+            v1: u32,
+            next: *const NodePtr,
+        }
+        let key_buf: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x00];
+        let key_buf2: [u8; 8] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x00];
+        let mut out0 = 0u32;
+        let mut out1 = 0u32;
+        let empty_pmap = [0u8; 16];
+        hash_find_ptr(key_buf.as_ptr(), empty_pmap.as_ptr(), &mut out0, &mut out1);
+        assert_eq!(out0, 0x4433_2211);
+        assert_eq!(out1, 0x0000_6655);
+
+        let pnode2 = NodePtr { key: key_buf2.as_ptr() as u64, v0: 77, v1: 88, next: std::ptr::null() };
+        let pnode1 = NodePtr { key: key_buf.as_ptr() as u64, v0: 55, v1: 66, next: &pnode2 };
+        let mut pbuckets: [*const u8; 5] = [std::ptr::null(); 5];
+        pbuckets[(key_buf.as_ptr() as u64 % 5) as usize] = (&pnode1 as *const NodePtr).cast();
+        let mut pmap = [0u8; 16];
+        unsafe {
+            pmap.as_mut_ptr().cast::<*const *const u8>().write(pbuckets.as_ptr());
+            pmap.as_mut_ptr().add(8).cast::<u32>().write(5);
+        }
+        hash_find_ptr(key_buf.as_ptr(), pmap.as_ptr(), &mut out0, &mut out1);
+        assert_eq!((out0, out1), (55, 66));
+        // Walk from the same bucket regardless of key_buf2's address alignment.
+        pbuckets[(key_buf2.as_ptr() as u64 % 5) as usize] = (&pnode1 as *const NodePtr).cast();
+        hash_find_ptr(key_buf2.as_ptr(), pmap.as_ptr(), &mut out0, &mut out1);
+        assert_eq!((out0, out1), (77, 88));
+
+        let miss_key: [u8; 8] = [1, 2, 3, 4, 5, 6, 0, 0];
+        hash_find_ptr(miss_key.as_ptr(), pmap.as_ptr(), &mut out0, &mut out1);
+        assert_eq!(out0, 0x0403_0201);
+        assert_eq!(out1, 0x0000_0605);
+
+        // murmur3_lookup: direct hit, collision probe, miss, sentinel, out-of-range, key=0, cap=0.
+        let mut slots = [0u32; 16]; // cap = 8 pairs
+        let fmix32 = |key: u32| -> u32 {
+            let mut h = key ^ (key >> 16);
+            h = h.wrapping_mul(0x85eb_ca6b);
+            h ^= h >> 13;
+            h = h.wrapping_mul(0xc2b2_ae35);
+            h ^ (h >> 16)
+        };
+        let target_bucket = (fmix32(101) & 7) as usize;
+        let mut colliding = Vec::new();
+        for cand in 102u32.. {
+            if (fmix32(cand) & 7) as usize == target_bucket {
+                colliding.push(cand);
+                if colliding.len() == 3 {
+                    break;
+                }
+            }
+        }
+        let (k_sent, k_oob, k_chain) = (colliding[0], colliding[1], colliding[2]);
+        let s0 = target_bucket;
+        slots[s0 * 2] = 101;
+        slots[s0 * 2 + 1] = 2 | (0xaa << 22); // high bits masked off
+        let s1 = (s0 + 1) & 7;
+        slots[s1 * 2] = k_sent;
+        slots[s1 * 2 + 1] = 0x3f_ffff; // sentinel -> null
+        let s2 = (s0 + 2) & 7;
+        slots[s2 * 2] = k_oob;
+        slots[s2 * 2 + 1] = 5; // >= limit (4) -> null
+        let s3 = (s0 + 3) & 7;
+        slots[s3 * 2] = k_chain;
+        slots[s3 * 2 + 1] = 1; // valid, reached after 3 collision probes
+
+        let entries = [0u8; 4 * 16];
+        let mut table = vec![0u8; 0x90];
+        unsafe {
+            table.as_mut_ptr().add(0x68).cast::<u32>().write(8);
+            table.as_mut_ptr().add(0x70).cast::<*const u32>().write(slots.as_ptr());
+            table.as_mut_ptr().add(0x78).cast::<*const u8>().write(entries.as_ptr());
+            table.as_mut_ptr().add(0x80).cast::<u16>().write(4);
+        }
+        assert!(murmur3_lookup(table.as_ptr(), 0).is_null());
+        assert_eq!(murmur3_lookup(table.as_ptr(), 101), unsafe { entries.as_ptr().add(2 * 16) });
+        assert!(murmur3_lookup(table.as_ptr(), k_sent).is_null());
+        assert!(murmur3_lookup(table.as_ptr(), k_oob).is_null());
+        assert_eq!(murmur3_lookup(table.as_ptr(), k_chain), unsafe { entries.as_ptr().add(16) });
+        assert!(murmur3_lookup(table.as_ptr(), 999).is_null());
+
+        unsafe {
+            table.as_mut_ptr().add(0x68).cast::<u32>().write(0);
+        }
+        assert!(murmur3_lookup(table.as_ptr(), 101).is_null());
+    }
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`vivivi_game::hooks::Hooks::constant_alignments`): a table's

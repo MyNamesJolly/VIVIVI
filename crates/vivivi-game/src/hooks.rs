@@ -1378,6 +1378,30 @@ pub struct Hooks {
     /// bitset scanner (`1.2%` of all title CPU) with a bit-exact 64-bit `tzcnt`/`blsr`
     /// word scanner + hoisted loop invariants.
     pub sparse_bitset_collect: Option<SparseBitsetCollect>,
+    /// 3D audio VBAP triangle search (`0x04DA_09D0`) and point accumulator
+    /// (`0x04DA_0750`), replaced with an AVX2 8-wide SoA kernel.
+    pub vbap: Option<Vbap>,
+    /// 36-channel Ambisonics matrix-vector multiply (`0x04D9_E570`), replaced
+    /// with an AVX2+FMA kernel that preloads the input vector once.
+    pub ambisonics_matvec: Option<Function>,
+    /// Read-only hash lookups using integer `div` (`0x04F0_EC80`, `0x04F0_ED60`)
+    /// and Murmur3 linear probe (`0x04F0_EC00`).
+    pub hash_fastmod: Option<HashFastMod>,
+}
+
+/// The title's 3D audio VBAP triangle search and accumulator.
+#[derive(Debug, Clone, Copy)]
+pub struct Vbap {
+    pub find_tri: Function,
+    pub accum: Function,
+}
+
+/// The title's hot read-only hash lookup routines.
+#[derive(Debug, Clone, Copy)]
+pub struct HashFastMod {
+    pub find_64: Function,
+    pub find_ptr: Function,
+    pub murmur3_lookup: Function,
 }
 
 /// The title's sparse-bitset pool collector (`fn_03e1f540`) and its output-buffer flush call.
@@ -2215,6 +2239,46 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         flush_call: CallSite { rva: 0x03E1_F648, bytes: [0xE8, 0xE3, 0x6C, 0x26, 0x01] },
+    }),
+    vbap: Some(Vbap {
+        // push rsi; push rdi; sub rsp, 68h
+        find_tri: Function {
+            rva: 0x04DA_09D0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x68],
+            rip_relative: &[],
+        },
+        // push r15; push r14; push r13; push r12
+        accum: Function {
+            rva: 0x04DA_0750,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+    }),
+    // push r15; push r14; push r13; push r12
+    ambisonics_matvec: Some(Function {
+        rva: 0x04D9_E570,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+        rip_relative: &[],
+    }),
+    hash_fastmod: Some(HashFastMod {
+        // mov r9d, [rcx+8]; test r9, r9
+        find_64: Function {
+            rva: 0x04F0_EC80,
+            entry: &[0x44, 0x8B, 0x49, 0x08, 0x4D, 0x85, 0xC9],
+            rip_relative: &[],
+        },
+        // mov r10d, [rdx+8]; test r10, r10
+        find_ptr: Function {
+            rva: 0x04F0_ED60,
+            entry: &[0x44, 0x8B, 0x52, 0x08, 0x4D, 0x85, 0xD2],
+            rip_relative: &[],
+        },
+        // push rsi; sub rsp, 30h
+        murmur3_lookup: Function {
+            rva: 0x04F0_EC00,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x30],
+            rip_relative: &[],
+        },
     }),
 }];
 

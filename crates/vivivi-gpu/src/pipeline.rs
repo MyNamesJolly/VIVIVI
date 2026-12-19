@@ -501,14 +501,18 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether the title's pipeline `this` is the in-place indirect depth-of-field
-/// composite blend (`crate::dof::COMPOSITE_INDIRECT_BLEND_HASH`).
-pub(crate) fn is_dof_composite(this: This) -> bool {
-    !this.is_null() && pipeline(this).dof_composite
+/// Whether the title's pipeline `this` is skipped when `depth_of_field = off`.
+#[inline]
+pub(crate) fn is_dof_skipped(this: This) -> bool {
+    !this.is_null() && crate::dof::is_skipped(pipeline(this).dof)
 }
 
-fn of_dof_composite(shaders: &[Arc<Shader>]) -> bool {
-    shaders.iter().any(|s| crate::dof::is_composite_indirect_blend(&s.hash))
+fn of_dof(shaders: &[Arc<Shader>]) -> crate::dof::Kind {
+    let mut kind = crate::dof::Kind::None;
+    for s in shaders {
+        kind = kind.merge(crate::dof::classify_hash(&s.hash));
+    }
+    kind
 }
 
 /// Whether the title's pipeline `this` is a heat-haze mask generation pass
@@ -597,8 +601,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
-    /// The in-place indirect depth-of-field composite blend ([`of_dof_composite`]).
-    dof_composite: bool,
+    /// Depth-of-field classification ([`of_dof`]).
+    dof: crate::dof::Kind,
     /// Heat haze classification ([`of_heat_haze`]).
     heat_haze: crate::heathaze::Kind,
     /// Precomputed `skipped_shader(&shaders).is_some()` so per-draw `is_skipped` is 1 byte load.
@@ -646,6 +650,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
             FIRST.call_once(|| {
                 tracing::info!("heat haze: off, diffusion/in-scattering compute swapped to clean non-HeatHaze twin (heat_haze)")
             });
+            return make::ready(clean);
+        }
+    }
+    if matches!(p.dof, crate::dof::Kind::AwareResolve(_)) && crate::dof::is_off() {
+        if let Some(clean) = crate::dof::clean_host(p.dof) {
             return make::ready(clean);
         }
     }
@@ -806,11 +815,11 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline: created");
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
-    let dof_composite = of_dof_composite(&shaders);
-    if dof_composite {
+    let dof = of_dof(&shaders);
+    if matches!(dof, crate::dof::Kind::SkipWhenOff) && shaders.iter().any(|s| crate::dof::is_composite_indirect_blend(&s.hash)) {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
-            tracing::info!("depth of field: the title made its composite blend's pipeline (depth_of_field off skips its indirect draws)")
+            tracing::info!("depth of field: the title made its composite blend's pipeline (depth_of_field off skips its DoF passes and swaps resolve twins)")
         });
     }
     let heat_haze = of_heat_haze(&shaders);
@@ -825,6 +834,7 @@ fn hand_out(
         created::note(host.key(), &record, &shaders);
         make::created(host)
     };
+    crate::dof::register_clean(dof, &host);
     crate::heathaze::register_clean(heat_haze, &host);
     let skipped = skipped_shader(&shaders).is_some();
     let quad = OnceLock::new();
@@ -834,7 +844,7 @@ fn hand_out(
         host,
         quad,
         builder,
-        dof_composite,
+        dof,
         heat_haze,
         skipped,
         shaders,

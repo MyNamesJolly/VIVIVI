@@ -63,7 +63,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -416,6 +416,24 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
+    take_fallback(src, dst, len);
+}
+
+/// Like [`take`], skipping `safecopy::install()`'s `Once` check.
+///
+/// # Safety
+/// [`crate::safecopy::install`] must have already completed.
+#[inline]
+unsafe fn take_installed(src: usize, dst: *mut u8, len: usize) {
+    // SAFETY: caller guarantees `safecopy::install()` ran; `dst` is writable upload memory.
+    if unsafe { crate::safecopy::copy_known_installed(dst, src as *const u8, len) } {
+        return;
+    }
+    take_fallback(src, dst, len);
+}
+
+#[cold]
+fn take_fallback(src: usize, dst: *mut u8, len: usize) {
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
     // by this thread under the feed's lock (or, with `VIVIVI_FEED_DIRECT`,
@@ -845,6 +863,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         // an announcement that waited for the lock finds it set ([`written`]).
         let direct = mapped != 0 && direct_asked();
         if direct {
+            // Guarantee the VEH handler is installed before any direct write calls `copy_known_installed`.
+            crate::safecopy::install();
             DIRECT.store(mapped, Ordering::Release);
         }
         drop(feed);
@@ -1092,6 +1112,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    // Early-return if unchanged — eliminates frame-flip write locks after frame 1.
+    if feed().cards_own == joined {
+        return;
+    }
     // `VIVIVI_FEED_DIRECT`: the copy direct writes hold while they write (its
     // write lock let go before the feed's lock is taken).
     if direct_asked() {
@@ -1125,93 +1149,292 @@ fn direct() -> Option<usize> {
     }
 }
 
-/// Cache-line-aligned lock wrapper to prevent false sharing between adjacent
-/// shards/stripes across recording threads.
+/// Cache-line-aligned futex stripe lock (`0` = unlocked, `1` = locked no waiters,
+/// `2` = locked with waiters). On x86-64, releasing via `AtomicU32::swap(0, Release)`
+/// compiles to `XCHG` (implicit `LOCK`), which drains write-combining buffers per
+/// AMD APM Vol. 2 §7.4.2 without a separate `_mm_sfence()`.
 #[repr(align(64))]
-struct PaddedMutex(Mutex<()>);
+struct PaddedStripeLock(AtomicU32);
 
-#[repr(align(64))]
-struct PaddedRwLock(std::sync::RwLock<()>);
+struct StripeGuard<'a>(&'a AtomicU32);
 
-/// Sharded reader-writer lock for `CARDS_OWN`: readers (~10k+/frame across 13
-/// threads) acquire only their thread-local shard with zero cross-core cache
-/// line bouncing; writers (`cards_own` once/frame at `frameheap_flip`) lock
-/// all shards in order before replacing the range vector.
-const OWN_SHARDS: usize = 16;
+impl PaddedStripeLock {
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
 
-struct ShardedCardsOwn {
-    shards: [PaddedRwLock; OWN_SHARDS],
-    data: std::cell::UnsafeCell<Vec<(usize, usize)>>,
+    #[inline]
+    fn try_lock(&self) -> Option<StripeGuard<'_>> {
+        if self.0.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            Some(StripeGuard(&self.0))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> StripeGuard<'_> {
+        if let Some(g) = self.try_lock() {
+            return g;
+        }
+        for _ in 0..32 {
+            std::hint::spin_loop();
+            if self.0.load(Ordering::Relaxed) == 0
+                && self.0.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            {
+                return StripeGuard(&self.0);
+            }
+        }
+        self.lock_slow()
+    }
+
+    #[cold]
+    fn lock_slow(&self) -> StripeGuard<'_> {
+        loop {
+            if self.0.swap(2, Ordering::Acquire) == 0 {
+                return StripeGuard(&self.0);
+            }
+            wait_on_u32(&self.0, 2);
+        }
+    }
 }
 
-// SAFETY: `data` is mutated only while all `shards` are write-locked and read
-// only while at least one shard is read-locked.
+impl Drop for StripeGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.swap(0, Ordering::Release) == 2 {
+            wake_one_u32(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+fn wait_on_u32(addr: &AtomicU32, expected: u32) {
+    // SAFETY: `addr` is valid for 4 bytes and `INFINITE` waits until woken or value changes.
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(
+            std::ptr::from_ref(addr).cast(),
+            std::ptr::from_ref(&expected).cast(),
+            4,
+            windows_sys::Win32::System::Threading::INFINITE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn wait_on_u32(_addr: &AtomicU32, _expected: u32) {
+    std::thread::yield_now();
+}
+
+#[cfg(windows)]
+#[inline]
+fn wake_one_u32(addr: &AtomicU32) {
+    // SAFETY: `addr` is a valid address used with `WaitOnAddress`.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressSingle(std::ptr::from_ref(addr).cast());
+    }
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn wake_one_u32(_addr: &AtomicU32) {}
+
+#[cfg(windows)]
+#[inline]
+fn flush_process_write_buffers() {
+    // SAFETY: kernel32 export with no parameters; waits for every core to drain write buffers.
+    unsafe { windows_sys::Win32::System::Threading::FlushProcessWriteBuffers() };
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn flush_process_write_buffers() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Asymmetric epoch-based reader-writer guard for `CARDS_OWN`:
+/// - Readers (~10k+/frame across 13 threads) perform ZERO atomic RMWs, ZERO `LOCK`
+///   prefixes, and ZERO write-combining drains — just a relaxed store of `epoch | 1`
+///   to their exclusive cache-line-aligned slot, a compiler fence, and a pointer load.
+/// - Writers (rare: only when `cards_own` actually changes) swap the heap-allocated
+///   vector, bump the even `epoch`, call `FlushProcessWriteBuffers()`, and wait for
+///   any active reader holding an older odd epoch to finish before freeing the old vector.
+const MAX_READER_SLOTS: usize = 128;
+
+#[repr(align(64))]
+struct PaddedReaderSlot(AtomicUsize);
+
+static EMPTY_CARDS_OWN: Vec<(usize, usize)> = Vec::new();
+static READER_SLOT_BITS: [AtomicU64; MAX_READER_SLOTS / 64] = [const { AtomicU64::new(0) }; MAX_READER_SLOTS / 64];
+
+struct ReaderSlotGuard(usize);
+
+impl ReaderSlotGuard {
+    fn alloc() -> Self {
+        for (word_idx, word) in READER_SLOT_BITS.iter().enumerate() {
+            loop {
+                let cur = word.load(Ordering::Relaxed);
+                if cur == u64::MAX {
+                    break;
+                }
+                let bit = cur.trailing_ones() as usize;
+                let mask = 1u64 << bit;
+                if word
+                    .compare_exchange_weak(cur, cur | mask, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Self(word_idx * 64 + bit);
+                }
+            }
+        }
+        Self(usize::MAX)
+    }
+}
+
+impl Drop for ReaderSlotGuard {
+    fn drop(&mut self) {
+        if self.0 < MAX_READER_SLOTS {
+            let word = &READER_SLOT_BITS[self.0 / 64];
+            let mask = 1u64 << (self.0 % 64);
+            word.fetch_and(!mask, Ordering::Release);
+        }
+    }
+}
+
+struct ShardedCardsOwn {
+    slots: [PaddedReaderSlot; MAX_READER_SLOTS],
+    /// Always even, starts at 2, incremented by 2 on every write.
+    epoch: AtomicUsize,
+    /// Never null: points either to `EMPTY_CARDS_OWN` or a `Box::into_raw` allocation.
+    active: AtomicPtr<Vec<(usize, usize)>>,
+    writer: Mutex<()>,
+    /// Fallback lock for threads beyond `MAX_READER_SLOTS` or recursive reads.
+    fallback: std::sync::RwLock<()>,
+}
+
+// SAFETY: `active` is only swapped under `writer`; old allocations are freed only after
+// `FlushProcessWriteBuffers()`, draining every reader slot observing an older epoch, and
+// acquiring/dropping `fallback.write()`.
 unsafe impl Sync for ShardedCardsOwn {}
 
 impl ShardedCardsOwn {
     const fn new() -> Self {
         Self {
-            shards: [const { PaddedRwLock(std::sync::RwLock::new(())) }; OWN_SHARDS],
-            data: std::cell::UnsafeCell::new(Vec::new()),
+            slots: [const { PaddedReaderSlot(AtomicUsize::new(0)) }; MAX_READER_SLOTS],
+            epoch: AtomicUsize::new(2),
+            active: AtomicPtr::new(std::ptr::addr_of!(EMPTY_CARDS_OWN) as *mut Vec<(usize, usize)>),
+            writer: Mutex::new(()),
+            fallback: std::sync::RwLock::new(()),
         }
     }
 
-    fn shard_index() -> usize {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
+    #[inline]
+    fn reader_slot() -> usize {
         thread_local! {
-            static IDX: usize = NEXT.fetch_add(1, Ordering::Relaxed) & (OWN_SHARDS - 1);
+            static SLOT: ReaderSlotGuard = ReaderSlotGuard::alloc();
         }
-        IDX.with(|&i| i)
+        SLOT.with(|s| s.0)
     }
 
+    #[inline]
     fn read(&self) -> ShardedOwnGuard<'_> {
-        let guard = self.shards[Self::shard_index()]
-            .0
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        ShardedOwnGuard { _guard: guard, data: self.data.get() }
+        let idx = Self::reader_slot();
+        if idx < MAX_READER_SLOTS {
+            let slot = &self.slots[idx].0;
+            // Guard against re-entrant `read()` on the same thread/slot.
+            if slot.load(Ordering::Relaxed) == 0 {
+                let e = self.epoch.load(Ordering::Relaxed);
+                slot.store(e | 1, Ordering::Relaxed);
+                std::sync::atomic::compiler_fence(Ordering::SeqCst);
+                let data = self.active.load(Ordering::Relaxed);
+                return ShardedOwnGuard {
+                    _kind: OwnGuardKind::Slot(slot),
+                    data,
+                };
+            }
+        }
+        let guard = self.fallback.read().unwrap_or_else(|e| e.into_inner());
+        let data = self.active.load(Ordering::Acquire);
+        ShardedOwnGuard {
+            _kind: OwnGuardKind::Fallback(guard),
+            data,
+        }
     }
 
     fn write_clone(&self, src: &[(usize, usize)]) {
-        let mut guards = Vec::with_capacity(OWN_SHARDS);
-        for shard in &self.shards {
-            guards.push(shard.0.write().unwrap_or_else(|e| e.into_inner()));
+        let _w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let new_box = Box::into_raw(Box::new(src.to_vec()));
+        let old = self.active.swap(new_box, Ordering::Release);
+        let new_epoch = self.epoch.fetch_add(2, Ordering::SeqCst).wrapping_add(2);
+        flush_process_write_buffers();
+        for slot in &self.slots {
+            let mut spins = 0u32;
+            loop {
+                let v = slot.0.load(Ordering::Acquire);
+                if v == 0 || (v & 1) == 0 || (v.wrapping_sub(new_epoch) as isize) >= 0 {
+                    break;
+                }
+                spins += 1;
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
         }
-        // SAFETY: all shards are write-locked, so no reader or other writer holds access.
-        unsafe {
-            let v = &mut *self.data.get();
-            v.clear();
-            v.extend_from_slice(src);
+        // Wait for any fallback readers holding `old`.
+        drop(self.fallback.write().unwrap_or_else(|e| e.into_inner()));
+        if !std::ptr::eq(old, std::ptr::addr_of!(EMPTY_CARDS_OWN)) {
+            // SAFETY: no active slot or fallback reader can still reference `old`.
+            drop(unsafe { Box::from_raw(old) });
         }
-        drop(guards);
     }
 }
 
+enum OwnGuardKind<'a> {
+    Slot(&'a AtomicUsize),
+    Fallback(std::sync::RwLockReadGuard<'a, ()>),
+}
+
 struct ShardedOwnGuard<'a> {
-    _guard: std::sync::RwLockReadGuard<'a, ()>,
+    _kind: OwnGuardKind<'a>,
     data: *const Vec<(usize, usize)>,
+}
+
+impl Drop for ShardedOwnGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let OwnGuardKind::Slot(slot) = self._kind {
+            std::sync::atomic::compiler_fence(Ordering::Release);
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 impl std::ops::Deref for ShardedOwnGuard<'_> {
     type Target = [(usize, usize)];
+    #[inline]
     fn deref(&self) -> &Self::Target {
-        // SAFETY: `_guard` holds a shard read lock preventing any writer from mutating `data`.
+        // SAFETY: `_kind` keeps the pointed-to `Vec` alive until drop.
         unsafe { (*self.data).as_slice() }
     }
 }
 
 /// With `VIVIVI_FEED_DIRECT`: the card's own ranges as [`cards_own`] last set
-/// them. A direct write holds a shard read-lock from its cut to its last byte,
-/// so a flip cannot give a range to the card while a write into it is under way,
-/// as the feed's lock keeps it otherwise.
+/// them. A direct write holds a lock-free reader epoch guard from its cut to
+/// its last byte, so a flip cannot free or replace the range list while a write
+/// into it is under way, as the feed's lock keeps it otherwise.
 static CARDS_OWN: ShardedCardsOwn = ShardedCardsOwn::new();
 
 /// The heap's bytes in stripes of 512 B from its start, stripe `i` locked by
-/// `STRIPES[i % STRIPE_COUNT]`, each padded to a 64-byte cache line. Finer 512 B
-/// stripes avoid false collisions between small 48-92 B concurrent records.
-const STRIPE_COUNT: usize = 4096;
+/// `STRIPES[i % STRIPE_COUNT]`, each padded to a 64-byte cache line (512 KiB
+/// static). Finer 512 B stripes avoid false collisions between small 48-92 B
+/// concurrent records.
+const STRIPE_COUNT: usize = 8192;
 const STRIPE_SHIFT: u32 = 9;
-static STRIPES: [PaddedMutex; STRIPE_COUNT] = [const { PaddedMutex(Mutex::new(())) }; STRIPE_COUNT];
+static STRIPES: [PaddedStripeLock; STRIPE_COUNT] = [const { PaddedStripeLock::new() }; STRIPE_COUNT];
 
 /// The locks of the stripes covering heap offsets `[a, b)` (`a < b`), as a set
 /// of [`STRIPE_COUNT`] bits: all of them for a range of that many stripes.
@@ -1246,32 +1469,59 @@ fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
 /// microseconds they waited for it.
 static DIRECT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// TLS-batched increment for `DIRECT_COUNTS[0]` (flushes every 64 calls and on thread exit),
+/// eliminating cross-core atomic cache-line bouncing on the hot direct-write path.
+#[inline]
+fn direct_count_write() {
+    use std::cell::RefCell;
+    struct TlsDirectCount(u64);
+    impl Drop for TlsDirectCount {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                DIRECT_COUNTS[0].fetch_add(self.0, Ordering::Relaxed);
+                self.0 = 0;
+            }
+        }
+    }
+    thread_local! {
+        static TLS: RefCell<TlsDirectCount> = const { RefCell::new(TlsDirectCount(0)) };
+    }
+    TLS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        tls.0 += 1;
+        if tls.0 >= 64 {
+            DIRECT_COUNTS[0].fetch_add(tls.0, Ordering::Relaxed);
+            tls.0 = 0;
+        }
+    });
+}
+
 /// `write(dst)` writes heap offsets `[a, b)` of the mapping at `base` (`dst`
 /// is `base + a`), under the locks of the stripes that cover them; the
-/// write-combining buffers are drained before they are let go, so the next
-/// writer of those bytes and every submission after the announcement find
-/// them whole.
+/// write-combining buffers are drained before they are let go (implicitly by
+/// `XCHG` unlock on x86-64, explicitly elsewhere), so the next writer of those
+/// bytes and every submission after the announcement find them whole.
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
     // Fast path (~99% of writes): 1 or 2 stripes — avoids zeroing and scanning a
-    // 512-byte `[u64; 64]` bitset and `[Option<MutexGuard>; 16]` on every write.
+    // 1024-byte `[u64; 128]` bitset and `[Option<StripeGuard>; 16]` on every write.
     if first == last {
         let idx = first % STRIPE_COUNT;
         let mut waited: Option<std::time::Instant> = None;
-        let guard = match STRIPES[idx].0.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+        let guard = match STRIPES[idx].try_lock() {
+            Some(g) => g,
+            None => {
                 waited = Some(std::time::Instant::now());
-                STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner())
+                STRIPES[idx].lock()
             }
         };
-        DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        direct_count_write();
         if let Some(began) = waited {
             DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         write((base + a) as *mut u8);
+        #[cfg(not(target_arch = "x86_64"))]
         crate::host::drain_write_combined();
         drop(guard);
         return;
@@ -1281,28 +1531,27 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
         let i1 = last % STRIPE_COUNT;
         let (lo, hi) = if i0 < i1 { (i0, i1) } else { (i1, i0) };
         let mut waited: Option<std::time::Instant> = None;
-        let g0 = match STRIPES[lo].0.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+        let g0 = match STRIPES[lo].try_lock() {
+            Some(g) => g,
+            None => {
                 waited = Some(std::time::Instant::now());
-                STRIPES[lo].0.lock().unwrap_or_else(|e| e.into_inner())
+                STRIPES[lo].lock()
             }
         };
-        let g1 = match STRIPES[hi].0.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+        let g1 = match STRIPES[hi].try_lock() {
+            Some(g) => g,
+            None => {
                 waited.get_or_insert_with(std::time::Instant::now);
-                STRIPES[hi].0.lock().unwrap_or_else(|e| e.into_inner())
+                STRIPES[hi].lock()
             }
         };
-        DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        direct_count_write();
         if let Some(began) = waited {
             DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         write((base + a) as *mut u8);
+        #[cfg(not(target_arch = "x86_64"))]
         crate::host::drain_write_combined();
         drop(g1);
         drop(g0);
@@ -1310,8 +1559,8 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     }
     let set = stripes(a, b);
     let count: usize = set.iter().map(|w| w.count_ones() as usize).sum();
-    let mut inline: [Option<std::sync::MutexGuard<'static, ()>>; 16] = [const { None }; 16];
-    let mut overflow: Vec<std::sync::MutexGuard<'static, ()>> = if count > inline.len() {
+    let mut inline: [Option<StripeGuard<'static>>; 16] = [const { None }; 16];
+    let mut overflow: Vec<StripeGuard<'static>> = if count > inline.len() {
         Vec::with_capacity(count - inline.len())
     } else {
         Vec::new()
@@ -1319,12 +1568,11 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let mut inline_len = 0usize;
     let mut waited: Option<std::time::Instant> = None;
     for i in stripe_order(set) {
-        let guard = match STRIPES[i].0.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+        let guard = match STRIPES[i].try_lock() {
+            Some(guard) => guard,
+            None => {
                 waited.get_or_insert_with(std::time::Instant::now);
-                STRIPES[i].0.lock().unwrap_or_else(|e| e.into_inner())
+                STRIPES[i].lock()
             }
         };
         if inline_len < inline.len() {
@@ -1334,12 +1582,13 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
             overflow.push(guard);
         }
     }
-    DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    direct_count_write();
     if let Some(began) = waited {
         DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     write((base + a) as *mut u8);
+    #[cfg(not(target_arch = "x86_64"))]
     crate::host::drain_write_combined();
     drop(overflow);
     drop(inline);
@@ -1382,41 +1631,55 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
             direct_verified(base, hs, a, b);
             return true;
         }
-        // Chunk large writes (>8 KiB) one stripe at a time so multi-MB uploads never
-        // lock all stripes simultaneously and stall the 8 concurrent render threads.
+        // Batch large writes (>8 KiB) up to 16 consecutive stripes (8 KiB) at a time
+        // so multi-MB uploads never lock all stripes simultaneously and avoid 512 B lock churn.
         const CHUNK_THRESHOLD: usize = 8192;
+        const CHUNK_STRIPES: usize = 16;
         if b - a > CHUNK_THRESHOLD {
             let mut pos = a;
             let mut total_held = 0u64;
             let mut total_wait_us = 0u64;
+            let mut guards: [Option<StripeGuard<'static>>; CHUNK_STRIPES] = [const { None }; CHUNK_STRIPES];
             while pos < b {
                 let off = pos - hs;
-                let next_stripe = ((off >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT;
-                let chunk_end = (hs + next_stripe).min(b);
-                let idx = (off >> STRIPE_SHIFT) % STRIPE_COUNT;
-                let guard = match STRIPES[idx].0.try_lock() {
-                    Ok(g) => g,
-                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        let began = std::time::Instant::now();
-                        let g = STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner());
-                        total_held += 1;
-                        total_wait_us += began.elapsed().as_micros() as u64;
-                        g
-                    }
-                };
-                take(pos, (base + off) as *mut u8, chunk_end - pos);
-                drop(guard);
+                let first_g = off >> STRIPE_SHIFT;
+                let last_g = (b - 1 - hs) >> STRIPE_SHIFT;
+                let idx = first_g % STRIPE_COUNT;
+                // Clamp so locked indices `idx..idx+count` stay within `0..STRIPE_COUNT`
+                // (never wraps -> strictly ascending lock order, deadlock-free).
+                let count = (last_g - first_g + 1).min(CHUNK_STRIPES).min(STRIPE_COUNT - idx);
+                let batch_bytes = (count << STRIPE_SHIFT) - (off & ((1 << STRIPE_SHIFT) - 1));
+                let chunk_end = pos.saturating_add(batch_bytes).min(b);
+                for (k, slot) in guards[..count].iter_mut().enumerate() {
+                    let stripe = &STRIPES[idx + k];
+                    *slot = Some(match stripe.try_lock() {
+                        Some(g) => g,
+                        None => {
+                            let began = std::time::Instant::now();
+                            let g = stripe.lock();
+                            total_held += 1;
+                            total_wait_us += began.elapsed().as_micros() as u64;
+                            g
+                        }
+                    });
+                }
+                // SAFETY: `fill()` installed the VEH handler before storing non-zero `DIRECT`.
+                unsafe { take_installed(pos, (base + off) as *mut u8, chunk_end - pos) };
+                for slot in guards[..count].iter_mut().rev() {
+                    drop(slot.take());
+                }
                 pos = chunk_end;
             }
+            #[cfg(not(target_arch = "x86_64"))]
             crate::host::drain_write_combined();
-            DIRECT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            direct_count_write();
             if total_held > 0 {
                 DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 DIRECT_COUNTS[2].fetch_add(total_wait_us, Ordering::Relaxed);
             }
         } else {
-            direct_write(base, a - hs, b - hs, |dst| take(a, dst, b - a));
+            // SAFETY: `fill()` installed the VEH handler before storing non-zero `DIRECT`.
+            direct_write(base, a - hs, b - hs, |dst| unsafe { take_installed(a, dst, b - a) });
         }
         true
     });
@@ -2741,7 +3004,7 @@ mod tests {
         assert_eq!(set_of(3 * k + 5, 5 * k), vec![3, 4]);
         // Stripe STRIPE_COUNT is lock 0 again: in ascending order of the locks.
         assert_eq!(set_of((STRIPE_COUNT - 1) * k, (STRIPE_COUNT + 1) * k), vec![0, STRIPE_COUNT - 1]);
-        // A range of 256 stripes or more takes every lock.
+        // A range of STRIPE_COUNT stripes or more takes every lock.
         assert_eq!(set_of(7, 7 + STRIPE_COUNT * k), (0..STRIPE_COUNT).collect::<Vec<_>>());
         assert_eq!(set_of(k, (STRIPE_COUNT + 1) * k), (0..STRIPE_COUNT).collect::<Vec<_>>());
     }
@@ -2821,5 +3084,48 @@ mod tests {
         });
         assert_eq!(interleaved.load(Ordering::Relaxed), 0);
         drop(memory);
+    }
+
+    #[test]
+    fn asymmetric_cards_own_stress() {
+        let own = ShardedCardsOwn::new();
+        let done = AtomicBool::new(false);
+        const UPDATES: usize = 2000;
+        std::thread::scope(|scope| {
+            let own = &own;
+            let done = &done;
+            for _ in 0..8 {
+                scope.spawn(move || {
+                    let mut reads = 0u64;
+                    while !done.load(Ordering::Acquire) {
+                        let g = own.read();
+                        if !g.is_empty() {
+                            // Every writer snapshot contains consecutive identical pairs `(v, v + 100)`
+                            // strictly sorted, with length 1..=8.
+                            assert!(g.len() <= 8);
+                            let base = g[0].0;
+                            for (i, &(a, b)) in g.iter().enumerate() {
+                                assert_eq!(a, base + i * 16);
+                                assert_eq!(b, a + 100);
+                            }
+                        }
+                        reads += 1;
+                    }
+                    assert!(reads > 0);
+                });
+            }
+            for step in 1..=UPDATES {
+                let len = (step % 8) + 1;
+                let base = step * 1000;
+                let ranges: Vec<(usize, usize)> = (0..len).map(|i| (base + i * 16, base + i * 16 + 100)).collect();
+                own.write_clone(&ranges);
+                if step % 64 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        let final_view = own.read();
+        assert_eq!(final_view.len(), (UPDATES % 8) + 1);
     }
 }

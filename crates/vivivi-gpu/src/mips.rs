@@ -633,7 +633,11 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 /// What waits for the submission about to start, in order, drained in O(cut)
 /// from the front of `VecDeque<Op>` (avoiding O(N) `Vec::split_off` VirtualAlloc /
 /// memcpy / VirtualFree storms during 40k-op save-load waves).
-pub(crate) fn take_paced(max_shows: usize, max_ops: usize) -> Vec<Op> {
+///
+/// `max_unmade` caps the number of distinct un-created `Hosted` textures
+/// admitted per submission (always allowing at least the first op for forward
+/// progress). Pass `usize::MAX` during loading screens.
+pub(crate) fn take_paced(max_shows: usize, max_ops: usize, max_unmade: usize) -> Vec<Op> {
     if !OPS_NONEMPTY.load(Acquire) {
         return Vec::new();
     }
@@ -644,8 +648,41 @@ pub(crate) fn take_paced(max_shows: usize, max_ops: usize) -> Vec<Op> {
         return Vec::new();
     }
     let mut shows = 0usize;
+    let mut unmade_ptrs = [0usize; 16];
+    let mut unmade_len = 0usize;
     let mut cut = queued.len();
     for (i, op) in queued.iter().enumerate() {
+        if max_unmade != usize::MAX {
+            let check = |h: &Arc<Hosted>, ptrs: &mut [usize; 16], len: &mut usize| -> bool {
+                if h.made().is_some() || h.unmade() {
+                    return true;
+                }
+                let ptr = Arc::as_ptr(h) as usize;
+                if ptrs[..*len].contains(&ptr) {
+                    return true;
+                }
+                if *len >= max_unmade && i > 0 {
+                    return false;
+                }
+                if *len < ptrs.len() {
+                    ptrs[*len] = ptr;
+                }
+                *len += 1;
+                true
+            };
+            let ok = match op {
+                Op::Upload { into, .. } => check(into, &mut unmade_ptrs, &mut unmade_len),
+                Op::Copy { from, into, .. } => {
+                    check(into, &mut unmade_ptrs, &mut unmade_len)
+                        && check(from, &mut unmade_ptrs, &mut unmade_len)
+                }
+                Op::Shows { hosted, .. } => check(hosted, &mut unmade_ptrs, &mut unmade_len),
+            };
+            if !ok {
+                cut = i;
+                break;
+            }
+        }
         if matches!(op, Op::Shows { .. }) {
             shows += 1;
             if shows >= max_shows {
@@ -852,11 +889,15 @@ mod ahead {
                             {
                                 hosted.texture(crate::texevents::Maker::Thread);
                                 burst = burst.wrapping_add(1);
-                                // Lightly yield during large waves without sleeping 1 ms during
-                                // initial save load (`ahead` already runs BELOW_NORMAL with
-                                // `Floor` released before `CreatePlacedResource`).
-                                if backlog > 256 && (burst & 63) == 0 {
-                                    std::thread::yield_now();
+                                // Lightly yield during initial save load; sleep 1 ms during
+                                // steady-state mid-drive bursts so `CreatePlacedResource` doesn't
+                                // starve recording/submit threads.
+                                if crate::host::is_loading_screen() {
+                                    if backlog > 256 && (burst & 63) == 0 {
+                                        std::thread::yield_now();
+                                    }
+                                } else if backlog > 64 && (burst & 31) == 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
                                 }
                             }
                         }

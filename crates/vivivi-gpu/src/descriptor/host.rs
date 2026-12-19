@@ -194,33 +194,29 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// view, since the last frame-rate line.
 pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Bytes per element of a buffer view, as the console's descriptor holds
-/// them for indexed reads (structured: the stride; raw: 1, the index is the
-/// byte; typed: the format's); `None` if `view` is not a buffer view.
-fn view_stride(view: &View) -> Option<u32> {
-    let (stride, raw, format) = view_elements(view)?;
-    Some(if stride > 0 {
+/// Bytes per element and integer/signed kind bits of a buffer view, parsed
+/// once from its descriptor (`view_elements`). Returns `(stride, kind_bits)`;
+/// `stride` is `None` if `view` is not a buffer view.
+fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
+    use vivivi_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    let Some((stride, raw, format)) = view_elements(view) else {
+        return (None, 0);
+    };
+    let elem_stride = if stride > 0 {
         stride
     } else if raw {
         1
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
-    })
-}
-
-/// What else the table of strides says of a typed buffer view of an integer
-/// format (`vivivi_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
-/// 9a6c829d6.)
-fn view_kind(view: &View) -> u32 {
-    use vivivi_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
+    };
+    let kind = match (stride, raw, format) {
         // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
         // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        (0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) => VIEW_INTEGER,
+        (0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
-    }
+    };
+    (Some(elem_stride), kind)
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -1150,6 +1146,16 @@ impl HostHeap {
         within(from, from + len)
     }
 
+    /// Lock-free read of the cached fed-heap view range `(start, end)`, if
+    /// [`HostHeap::heap_view`] has already initialized it.
+    #[inline]
+    pub(crate) fn heap_view_range(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let end = self.heap_view.0[1].load(Acquire);
+        let start = self.heap_view.0[0].load(Acquire);
+        (end != 0 && start != u64::MAX).then_some((start, end))
+    }
+
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
@@ -1442,12 +1448,11 @@ impl HostHeap {
             _ => {}
         }
         let opt = crate::perf_flags::opt_view_mirror();
-        let stride = view.and_then(view_stride);
+        let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off. Written only where
         // the word changed (`VIVIVI_OPT_VIEW_MIRROR`), marks included.
-        let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
             && index < vivivi_shader::emit::SLOT_STRIDES_COUNT
@@ -1781,6 +1786,79 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.make_from(index, handle, by, true);
+    }
+
+    /// Fast path for [`HostHeap::remake`] with [`By::Write`] when the caller
+    /// just created a placed buffer view (`View::Placed(_, resource, _)` with
+    /// `resource[0] == 1`). Skips `read_record`, `view_at`, and
+    /// `texevents::takes`, and parses the buffer descriptor only once in
+    /// `note_buffer`, while preserving `freed_held`, `not_held`/`not_shown`,
+    /// `null_kind`, and `keep(None)` parity.
+    pub(crate) fn note_written_buffer(&self, index: u32, handle: u64, view: &View) {
+        let _zone = vivivi_tracy::zone_fine!("views: mirror a title slot");
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            super::RECORDS[super::REMADE].fetch_add(1, Relaxed);
+            DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
+            if index >= self.count {
+                DEVICE_WRITES[1].fetch_add(1, Relaxed);
+            }
+        }
+        if index >= self.count {
+            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+                tracing::warn!(
+                    index,
+                    count = self.count,
+                    for_draw = false,
+                    "host view heap: a title slot past its end, not made"
+                );
+            }
+            return;
+        }
+        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        if crate::texevents::freed_held(handle, Some(view), false) {
+            return;
+        }
+        if prev_made == 0 {
+            crate::texevents::not_held(handle);
+        } else {
+            crate::texevents::not_shown(handle);
+        }
+        self.note_buffer(index, Some(view));
+        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::nullviews as n;
+            n::clear();
+            n::path(n::PATH_WRITTEN);
+        }
+        let mut skip_keep_none = false;
+        if !self.sampler {
+            let wanted = null_kind_for(view);
+            if crate::perf_flags::opt_view_mirror()
+                && prev_made == 0
+                && wanted != NULL_KIND_OTHER
+                && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+            {
+                skip_keep_none = true;
+            } else {
+                null_for(view, self.cpu(index));
+                self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.set_shift(index, 0);
+        #[cfg(feature = "diagnostics")]
+        self.set_null_why(
+            index,
+            Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0),
+        );
+        if !skip_keep_none {
+            self.keep(index, None);
+        }
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -4164,6 +4242,14 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view_stride(v: &View) -> Option<u32> {
+        view_stride_and_kind(v).0
+    }
+
+    fn view_kind(v: &View) -> u32 {
+        view_stride_and_kind(v).1
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the

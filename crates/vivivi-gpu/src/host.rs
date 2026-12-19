@@ -1091,6 +1091,13 @@ static TEXSEND_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static TEXSEND_USED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TEXSEND_SUBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_FRAME_SUBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Whether the game appears to be on a loading screen or menu (`<= 4`
+/// graphics submissions in the previous frame).
+#[inline]
+pub(crate) fn is_loading_screen() -> bool {
+    LAST_FRAME_SUBS.load(Ordering::Relaxed) <= 4
+}
 const TEXSEND_FRAME_BUDGET_US: u64 = 3_000;
 
 const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
@@ -7678,8 +7685,8 @@ impl Host {
     /// - Post-entry / teleport catch-up (`ops_len > 1024`): clear backlog in <0.3s.
     /// - Steady driving: keep `z_texsend` bounded cleanly under 3 ms/frame.
     fn texsend_budget() -> (u64, bool, bool) {
-        let loading = LAST_FRAME_SUBS.load(Ordering::Relaxed) <= 4;
-        let catchup = !loading && crate::mips::ops_len() > 1_024;
+        let loading = is_loading_screen();
+        let catchup = !loading && crate::mips::ops_len() > 6_000;
         let budget = if loading {
             14_000
         } else if catchup {
@@ -7943,7 +7950,14 @@ impl Host {
         } else {
             (8, 32)
         };
-        let ops = crate::mips::take_paced(max_shows, max_ops);
+        let max_unmade = if loading {
+            usize::MAX
+        } else if catchup {
+            12
+        } else {
+            6
+        };
+        let ops = crate::mips::take_paced(max_shows, max_ops, max_unmade);
         if ops.is_empty() {
             if !pending_remakes.is_empty() {
                 let cap_us = if loading { 6_000 } else if catchup { 2_500 } else { 1_500 };
