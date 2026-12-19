@@ -357,9 +357,13 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+#[inline]
 fn count(at: usize, n: u64) {
-    // Batch per-thread counter increments in TLS and flush every 64 calls to avoid
-    // ~23k/fr cross-core atomic cache-line bounces on `COUNTS`.
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        return;
+    }
+    // Batch per-thread counter increments in TLS and flush every 512 calls to avoid
+    // cross-core atomic cache-line bounces on `COUNTS`.
     use std::cell::RefCell;
     struct TlsCounts {
         vals: [u64; 2 * EVENTS + 6],
@@ -384,7 +388,7 @@ fn count(at: usize, n: u64) {
         let mut tls = cell.borrow_mut();
         tls.vals[at] += n;
         tls.pending += 1;
-        if tls.pending >= 64 {
+        if tls.pending >= 512 {
             tls.pending = 0;
             for (i, v) in tls.vals.iter_mut().enumerate() {
                 if *v != 0 {
@@ -1165,7 +1169,7 @@ impl PaddedStripeLock {
 
     #[inline]
     fn try_lock(&self) -> Option<StripeGuard<'_>> {
-        if self.0.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        if self.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
             Some(StripeGuard(&self.0))
         } else {
             None
@@ -1180,7 +1184,7 @@ impl PaddedStripeLock {
         for _ in 0..32 {
             std::hint::spin_loop();
             if self.0.load(Ordering::Relaxed) == 0
-                && self.0.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+                && self.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok()
             {
                 return StripeGuard(&self.0);
             }
@@ -1191,7 +1195,7 @@ impl PaddedStripeLock {
     #[cold]
     fn lock_slow(&self) -> StripeGuard<'_> {
         loop {
-            if self.0.swap(2, Ordering::Acquire) == 0 {
+            if self.0.swap(2, Ordering::SeqCst) == 0 {
                 return StripeGuard(&self.0);
             }
             wait_on_u32(&self.0, 2);
@@ -1436,6 +1440,42 @@ const STRIPE_COUNT: usize = 8192;
 const STRIPE_SHIFT: u32 = 9;
 static STRIPES: [PaddedStripeLock; STRIPE_COUNT] = [const { PaddedStripeLock::new() }; STRIPE_COUNT];
 
+/// Hierarchical coarse locks covering `2^COARSE_SHIFT = 64` consecutive 512 B
+/// stripes (32 KiB per lock, 128 locks = 8 KiB static in L1D) for large (`> 8 KiB`)
+/// writes in [`written_direct`].
+///
+/// Protocol (Dekker exclusion with `SeqCst` ordering on both sides):
+/// - Small writes (`direct_write`) acquire their 512 B stripe lock(s) (`SeqCst`
+///   RMW) and then check the covering `COARSE_LOCKS[c]` with a plain `SeqCst`
+///   load (just an L1 `mov` on x86-64: zero extra `LOCK`/`XCHG` instructions!).
+///   If non-zero, they release their stripe lock(s), sleep on `COARSE_LOCKS[c]`
+///   via `WaitOnAddress` (exact waiter-bit-`2` wakeup), and retry.
+/// - Large writes (`> 8 KiB`, clamped to one 32 KiB coarse block) acquire a
+///   single `COARSE_LOCKS[c]` (`1 LOCK CMPXCHG`), wait until every covered
+///   `STRIPES[k]` reads `0` (plain L1 `mov` loads, zero `LOCK CMPXCHG`/`XCHG`),
+///   perform the entire chunk copy in one contiguous burst, and release
+///   `COARSE_LOCKS[c]` (`1 XCHG` WC drain + exact wakeup).
+const COARSE_SHIFT: u32 = 6;
+const COARSE_STRIPES: usize = 1 << COARSE_SHIFT;
+const COARSE_COUNT: usize = STRIPE_COUNT >> COARSE_SHIFT;
+static COARSE_LOCKS: [PaddedStripeLock; COARSE_COUNT] = [const { PaddedStripeLock::new() }; COARSE_COUNT];
+
+#[cold]
+fn wait_stripe_zero(addr: &AtomicU32, total_held: &mut u64, total_wait_us: &mut u64) {
+    *total_held += 1;
+    let began = std::time::Instant::now();
+    let mut spins = 0u32;
+    while addr.load(Ordering::SeqCst) != 0 {
+        spins += 1;
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    *total_wait_us += began.elapsed().as_micros() as u64;
+}
+
 /// The locks of the stripes covering heap offsets `[a, b)` (`a < b`), as a set
 /// of [`STRIPE_COUNT`] bits: all of them for a range of that many stripes.
 fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
@@ -1469,10 +1509,13 @@ fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
 /// microseconds they waited for it.
 static DIRECT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// TLS-batched increment for `DIRECT_COUNTS[0]` (flushes every 64 calls and on thread exit),
-/// eliminating cross-core atomic cache-line bouncing on the hot direct-write path.
+/// TLS-batched increment for `DIRECT_COUNTS[0]` (flushes every 512 calls and on thread exit),
+/// gated behind diagnostics / `VIVIVI_CARD_TIMES` so normal gameplay pays zero TLS/atomic cost.
 #[inline]
 fn direct_count_write() {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        return;
+    }
     use std::cell::RefCell;
     struct TlsDirectCount(u64);
     impl Drop for TlsDirectCount {
@@ -1489,7 +1532,7 @@ fn direct_count_write() {
     TLS.with(|cell| {
         let mut tls = cell.borrow_mut();
         tls.0 += 1;
-        if tls.0 >= 64 {
+        if tls.0 >= 512 {
             DIRECT_COUNTS[0].fetch_add(tls.0, Ordering::Relaxed);
             tls.0 = 0;
         }
@@ -1507,13 +1550,22 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     // 1024-byte `[u64; 128]` bitset and `[Option<StripeGuard>; 16]` on every write.
     if first == last {
         let idx = first % STRIPE_COUNT;
+        let c = idx >> COARSE_SHIFT;
         let mut waited: Option<std::time::Instant> = None;
-        let guard = match STRIPES[idx].try_lock() {
-            Some(g) => g,
-            None => {
-                waited = Some(std::time::Instant::now());
-                STRIPES[idx].lock()
+        let guard = loop {
+            let guard = match STRIPES[idx].try_lock() {
+                Some(g) => g,
+                None => {
+                    waited.get_or_insert_with(std::time::Instant::now);
+                    STRIPES[idx].lock()
+                }
+            };
+            if COARSE_LOCKS[c].0.load(Ordering::SeqCst) == 0 {
+                break guard;
             }
+            drop(guard);
+            waited.get_or_insert_with(std::time::Instant::now);
+            drop(COARSE_LOCKS[c].lock());
         };
         direct_count_write();
         if let Some(began) = waited {
@@ -1530,19 +1582,38 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
         let i0 = first % STRIPE_COUNT;
         let i1 = last % STRIPE_COUNT;
         let (lo, hi) = if i0 < i1 { (i0, i1) } else { (i1, i0) };
+        let (c_lo, c_hi) = (lo >> COARSE_SHIFT, hi >> COARSE_SHIFT);
         let mut waited: Option<std::time::Instant> = None;
-        let g0 = match STRIPES[lo].try_lock() {
-            Some(g) => g,
-            None => {
-                waited = Some(std::time::Instant::now());
-                STRIPES[lo].lock()
-            }
-        };
-        let g1 = match STRIPES[hi].try_lock() {
-            Some(g) => g,
-            None => {
-                waited.get_or_insert_with(std::time::Instant::now);
-                STRIPES[hi].lock()
+        let (g0, g1) = loop {
+            let g0 = match STRIPES[lo].try_lock() {
+                Some(g) => g,
+                None => {
+                    waited.get_or_insert_with(std::time::Instant::now);
+                    STRIPES[lo].lock()
+                }
+            };
+            let g1 = match STRIPES[hi].try_lock() {
+                Some(g) => g,
+                None => {
+                    waited.get_or_insert_with(std::time::Instant::now);
+                    STRIPES[hi].lock()
+                }
+            };
+            let blocked = if COARSE_LOCKS[c_lo].0.load(Ordering::SeqCst) != 0 {
+                Some(c_lo)
+            } else if c_hi != c_lo && COARSE_LOCKS[c_hi].0.load(Ordering::SeqCst) != 0 {
+                Some(c_hi)
+            } else {
+                None
+            };
+            match blocked {
+                None => break (g0, g1),
+                Some(c) => {
+                    drop(g1);
+                    drop(g0);
+                    waited.get_or_insert_with(std::time::Instant::now);
+                    drop(COARSE_LOCKS[c].lock());
+                }
             }
         };
         direct_count_write();
@@ -1565,23 +1636,48 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     } else {
         Vec::new()
     };
-    let mut inline_len = 0usize;
     let mut waited: Option<std::time::Instant> = None;
-    for i in stripe_order(set) {
-        let guard = match STRIPES[i].try_lock() {
-            Some(guard) => guard,
-            None => {
-                waited.get_or_insert_with(std::time::Instant::now);
-                STRIPES[i].lock()
+    let (inline, overflow) = loop {
+        let mut inline_len = 0usize;
+        for i in stripe_order(set) {
+            let guard = match STRIPES[i].try_lock() {
+                Some(guard) => guard,
+                None => {
+                    waited.get_or_insert_with(std::time::Instant::now);
+                    STRIPES[i].lock()
+                }
+            };
+            if inline_len < inline.len() {
+                inline[inline_len] = Some(guard);
+                inline_len += 1;
+            } else {
+                overflow.push(guard);
             }
-        };
-        if inline_len < inline.len() {
-            inline[inline_len] = Some(guard);
-            inline_len += 1;
-        } else {
-            overflow.push(guard);
         }
-    }
+        let mut prev_c = usize::MAX;
+        let mut blocked = None;
+        for i in stripe_order(set) {
+            let c = i >> COARSE_SHIFT;
+            if c != prev_c {
+                prev_c = c;
+                if COARSE_LOCKS[c].0.load(Ordering::SeqCst) != 0 {
+                    blocked = Some(c);
+                    break;
+                }
+            }
+        }
+        match blocked {
+            None => break (inline, overflow),
+            Some(c) => {
+                overflow.clear();
+                for slot in inline.iter_mut() {
+                    drop(slot.take());
+                }
+                waited.get_or_insert_with(std::time::Instant::now);
+                drop(COARSE_LOCKS[c].lock());
+            }
+        }
+    };
     direct_count_write();
     if let Some(began) = waited {
         DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1631,47 +1727,48 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
             direct_verified(base, hs, a, b);
             return true;
         }
-        // Batch large writes (>8 KiB) up to 16 consecutive stripes (8 KiB) at a time
-        // so multi-MB uploads never lock all stripes simultaneously and avoid 512 B lock churn.
+        // Batch large writes (>8 KiB) under one hierarchical 32 KiB coarse lock
+        // per chunk: a 128 KiB page write does 4 `LOCK CMPXCHG` + 4 `XCHG` WC drains
+        // (instead of 256 of each) while keeping 512 B stripe granularity for small writes.
         const CHUNK_THRESHOLD: usize = 8192;
-        const CHUNK_STRIPES: usize = 16;
         if b - a > CHUNK_THRESHOLD {
             let mut pos = a;
             let mut total_held = 0u64;
             let mut total_wait_us = 0u64;
-            let mut guards: [Option<StripeGuard<'static>>; CHUNK_STRIPES] = [const { None }; CHUNK_STRIPES];
             while pos < b {
                 let off = pos - hs;
                 let first_g = off >> STRIPE_SHIFT;
                 let last_g = (b - 1 - hs) >> STRIPE_SHIFT;
                 let idx = first_g % STRIPE_COUNT;
-                // Clamp so locked indices `idx..idx+count` stay within `0..STRIPE_COUNT`
-                // (never wraps -> strictly ascending lock order, deadlock-free).
-                let count = (last_g - first_g + 1).min(CHUNK_STRIPES).min(STRIPE_COUNT - idx);
+                let c = idx >> COARSE_SHIFT;
+                let in_coarse = idx & (COARSE_STRIPES - 1);
+                // Clamp so `idx..idx+count` stays strictly within one coarse block
+                // `[c * COARSE_STRIPES, (c + 1) * COARSE_STRIPES)` -> single lock, deadlock-free.
+                let count = (last_g - first_g + 1).min(COARSE_STRIPES - in_coarse);
                 let batch_bytes = (count << STRIPE_SHIFT) - (off & ((1 << STRIPE_SHIFT) - 1));
                 let chunk_end = pos.saturating_add(batch_bytes).min(b);
-                for (k, slot) in guards[..count].iter_mut().enumerate() {
-                    let stripe = &STRIPES[idx + k];
-                    *slot = Some(match stripe.try_lock() {
-                        Some(g) => g,
-                        None => {
-                            let began = std::time::Instant::now();
-                            let g = stripe.lock();
-                            total_held += 1;
-                            total_wait_us += began.elapsed().as_micros() as u64;
-                            g
-                        }
-                    });
+                let coarse_guard = match COARSE_LOCKS[c].try_lock() {
+                    Some(g) => g,
+                    None => {
+                        total_held += 1;
+                        let began = std::time::Instant::now();
+                        let g = COARSE_LOCKS[c].lock();
+                        total_wait_us += began.elapsed().as_micros() as u64;
+                        g
+                    }
+                };
+                for stripe in &STRIPES[idx..idx + count] {
+                    if stripe.0.load(Ordering::SeqCst) != 0 {
+                        wait_stripe_zero(&stripe.0, &mut total_held, &mut total_wait_us);
+                    }
                 }
                 // SAFETY: `fill()` installed the VEH handler before storing non-zero `DIRECT`.
                 unsafe { take_installed(pos, (base + off) as *mut u8, chunk_end - pos) };
-                for slot in guards[..count].iter_mut().rev() {
-                    drop(slot.take());
-                }
+                #[cfg(not(target_arch = "x86_64"))]
+                crate::host::drain_write_combined();
+                drop(coarse_guard);
                 pos = chunk_end;
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            crate::host::drain_write_combined();
             direct_count_write();
             if total_held > 0 {
                 DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
@@ -3090,12 +3187,15 @@ mod tests {
     fn asymmetric_cards_own_stress() {
         let own = ShardedCardsOwn::new();
         let done = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(9);
         const UPDATES: usize = 2000;
         std::thread::scope(|scope| {
             let own = &own;
             let done = &done;
+            let start = &start;
             for _ in 0..8 {
                 scope.spawn(move || {
+                    start.wait();
                     let mut reads = 0u64;
                     while !done.load(Ordering::Acquire) {
                         let g = own.read();
@@ -3114,6 +3214,7 @@ mod tests {
                     assert!(reads > 0);
                 });
             }
+            start.wait();
             for step in 1..=UPDATES {
                 let len = (step % 8) + 1;
                 let base = step * 1000;
@@ -3127,5 +3228,79 @@ mod tests {
         });
         let final_view = own.read();
         assert_eq!(final_view.len(), (UPDATES % 8) + 1);
+    }
+
+    #[test]
+    fn heapfeed_coarse_and_small_writes_do_not_interleave() {
+        // Mix small 1-2 stripe `direct_write`s with large 128 KiB+ coarse-locked chunk writes
+        // across 8 threads over a shared 512 KiB buffer: no chunk may observe another writer's byte.
+        const LEN: usize = 512 << 10;
+        let mut memory = vec![0u8; LEN];
+        let base = memory.as_mut_ptr() as usize;
+        let interleaved = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for t in 0..8u8 {
+                let interleaved = &interleaved;
+                scope.spawn(move || {
+                    let mut x = 0xD1B5_4A32_D192_ED03u64 ^ u64::from(t + 1);
+                    for iter in 0..400u32 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let mark = t + 1;
+                        if iter % 3 == 0 {
+                            // Large coarse-locked chunk write (16 KiB ..= 256 KiB).
+                            let len = (16 << 10) + ((x >> 16) as usize % (240 << 10));
+                            let a = (x as usize) % (LEN - len);
+                            let b = a + len;
+                            let mut pos = a;
+                            while pos < b {
+                                let first_g = pos >> STRIPE_SHIFT;
+                                let last_g = (b - 1) >> STRIPE_SHIFT;
+                                let idx = first_g % STRIPE_COUNT;
+                                let c = idx >> COARSE_SHIFT;
+                                let in_coarse = idx & (COARSE_STRIPES - 1);
+                                let count = (last_g - first_g + 1).min(COARSE_STRIPES - in_coarse);
+                                let batch_bytes = (count << STRIPE_SHIFT) - (pos & ((1 << STRIPE_SHIFT) - 1));
+                                let chunk_end = pos.saturating_add(batch_bytes).min(b);
+                                let coarse_guard = COARSE_LOCKS[c].lock();
+                                let mut held = 0u64;
+                                let mut wait_us = 0u64;
+                                for stripe in &STRIPES[idx..idx + count] {
+                                    if stripe.0.load(Ordering::SeqCst) != 0 {
+                                        wait_stripe_zero(&stripe.0, &mut held, &mut wait_us);
+                                    }
+                                }
+                                let range = unsafe { std::slice::from_raw_parts_mut((base + pos) as *mut u8, chunk_end - pos) };
+                                for byte in range.iter_mut() {
+                                    unsafe { std::ptr::write_volatile(byte, mark) };
+                                }
+                                std::thread::yield_now();
+                                let other = range.iter().filter(|&&v| v != mark).count() as u64;
+                                interleaved.fetch_add(other, Ordering::Relaxed);
+                                drop(coarse_guard);
+                                pos = chunk_end;
+                            }
+                        } else {
+                            // Small 1..=1024 B direct write (1..=3 stripes).
+                            let len = 1 + ((x >> 32) as usize % 1024);
+                            let a = (x as usize) % (LEN - len);
+                            let b = a + len;
+                            direct_write(base, a, b, |dst| {
+                                let range = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+                                for byte in range.iter_mut() {
+                                    unsafe { std::ptr::write_volatile(byte, mark) };
+                                }
+                                std::hint::spin_loop();
+                                let other = range.iter().filter(|&&v| v != mark).count() as u64;
+                                interleaved.fetch_add(other, Ordering::Relaxed);
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(interleaved.load(Ordering::Relaxed), 0);
+        drop(memory);
     }
 }

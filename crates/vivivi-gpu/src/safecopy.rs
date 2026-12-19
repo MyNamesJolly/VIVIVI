@@ -78,98 +78,150 @@ std::arch::global_asm!(
     ".seh_endprologue",
     ".globl vivivi_read_in_place_avx2_start",
     "vivivi_read_in_place_avx2_start:",
-    "cmp r8, 128",
+    // < 32 bytes: overlapping XMM/GPR load-all-then-store-all; never touches upper YMM (no vzeroupper).
+    "cmp r8, 32",
+    "jae 1f",
+    "cmp r8, 16",
     "jb 2f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "vmovdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "xor eax, eax",
+    "ret",
+    "2:",
+    "cmp r8, 8",
+    "jb 3f",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "xor eax, eax",
+    "ret",
+    "3:",
+    "cmp r8, 4",
+    "jb 4f",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "xor eax, eax",
+    "ret",
+    "4:",
+    "cmp r8, 2",
+    "jb 5f",
+    "movzx eax, word ptr [rdx]",
+    "movzx r9d, word ptr [rdx + r8 - 2]",
+    "mov word ptr [rcx], ax",
+    "mov word ptr [rcx + r8 - 2], r9w",
+    "xor eax, eax",
+    "ret",
+    "5:",
+    "test r8, r8",
+    "jz 6f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "6:",
+    "xor eax, eax",
+    "ret",
+    // 32..=64 bytes: branchless 2x overlapping YMM load-all-then-store-all.
     "1:",
+    "cmp r8, 64",
+    "ja 7f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    // 65..=128 bytes: branchless 4x overlapping YMM load-all-then-store-all.
+    "7:",
+    "cmp r8, 128",
+    "ja 8f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + r8 - 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + r8 - 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm3",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    // > 128 bytes: peel 1 unaligned 32B head to 32B-align dst (rcx), then 256B-unrolled aligned stores
+    // with source prefetching, remaining 128B/32B aligned chunks, and a single overlapping 32B tail.
+    "8:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "and eax, 31",
+    "mov r11d, 32",
+    "sub r11, rax",
+    "add rcx, r11",
+    "add rdx, r11",
+    "sub r8, r11",
+    "cmp r8, 256",
+    "jb 10f",
+    "9:",
+    "prefetcht0 [rdx + 384]",
+    "prefetcht0 [rdx + 448]",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
     "vmovdqu ymm3, ymmword ptr [rdx + 96]",
-    "vmovdqu ymmword ptr [rcx], ymm0",
-    "vmovdqu ymmword ptr [rcx + 32], ymm1",
-    "vmovdqu ymmword ptr [rcx + 64], ymm2",
-    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovdqa ymmword ptr [rcx + 128], ymm0",
+    "vmovdqa ymmword ptr [rcx + 160], ymm1",
+    "vmovdqa ymmword ptr [rcx + 192], ymm2",
+    "vmovdqa ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "cmp r8, 256",
+    "jae 9b",
+    "10:",
+    "cmp r8, 128",
+    "jb 11f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
     "add rdx, 128",
     "add rcx, 128",
     "sub r8, 128",
-    "cmp r8, 128",
-    "jae 1b",
-    "3:",
+    "11:",
     "cmp r8, 32",
-    "jb 4f",
+    "jb 12f",
     "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx], ymm0",
     "add rdx, 32",
     "add rcx, 32",
     "sub r8, 32",
-    "jmp 3b",
-    "4:",
-    "cmp r8, 8",
-    "jb 5f",
-    "mov rax, qword ptr [rdx]",
-    "mov qword ptr [rcx], rax",
-    "add rdx, 8",
-    "add rcx, 8",
-    "sub r8, 8",
-    "jmp 4b",
-    "5:",
-    "test r8d, 4",
-    "jz 6f",
-    "mov eax, dword ptr [rdx]",
-    "mov dword ptr [rcx], eax",
-    "add rdx, 4",
-    "add rcx, 4",
-    "6:",
-    "test r8d, 2",
-    "jz 7f",
-    "mov ax, word ptr [rdx]",
-    "mov word ptr [rcx], ax",
-    "add rdx, 2",
-    "add rcx, 2",
-    "7:",
-    "test r8d, 1",
-    "jz 8f",
-    "mov al, byte ptr [rdx]",
-    "mov byte ptr [rcx], al",
-    "8:",
-    "vzeroupper",
-    "xor eax, eax",
-    "ret",
-    "2:",
-    "cmp r8, 32",
-    "jae 3b",
-    // < 32 bytes: never touches ymm, so skip vzeroupper.
-    "9:",
-    "cmp r8, 8",
-    "jb 5f",
-    "mov rax, qword ptr [rdx]",
-    "mov qword ptr [rcx], rax",
-    "add rdx, 8",
-    "add rcx, 8",
-    "sub r8, 8",
-    "jmp 9b",
-    "5:",
-    "test r8d, 4",
-    "jz 6f",
-    "mov eax, dword ptr [rdx]",
-    "mov dword ptr [rcx], eax",
-    "add rdx, 4",
-    "add rcx, 4",
-    "6:",
-    "test r8d, 2",
-    "jz 7f",
-    "mov ax, word ptr [rdx]",
-    "mov word ptr [rcx], ax",
-    "add rdx, 2",
-    "add rcx, 2",
-    "7:",
-    "test r8d, 1",
-    "jz 8f",
-    "mov al, byte ptr [rdx]",
-    "mov byte ptr [rcx], al",
-    "8:",
+    "jmp 11b",
+    "12:",
+    "test r8, r8",
+    "jz 13f",
+    "vmovdqu ymm0, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm0",
+    "13:",
     ".globl vivivi_read_in_place_avx2_end",
     "vivivi_read_in_place_avx2_end:",
+    "vzeroupper",
     "xor eax, eax",
     "ret",
     ".globl vivivi_read_in_place_avx2_fault",
@@ -313,14 +365,17 @@ pub(crate) mod how {
     pub(crate) const HEAPS: u8 = 7;
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) const NONE: u8 = 8;
     #[cfg(feature = "diagnostics")]
     pub(crate) const N: usize = 9;
 }
 
 /// Outside a step.
+#[cfg(feature = "diagnostics")]
 const NOT_STEP: u8 = u8::MAX;
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
@@ -339,6 +394,7 @@ impl Step {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Step {
     fn drop(&mut self) {
         STEP.with(|s| s.set(NOT_STEP));
@@ -347,18 +403,24 @@ impl Drop for Step {
 
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
+#[inline]
 pub(crate) fn step() -> Step {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
+#[inline]
 pub(crate) fn step_read(how: u8) {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| {
         if s.get() == how::NONE {
             s.set(how);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
 }
 
 /// Diagnostics: copy and fill steps since the last line, by producer
@@ -591,25 +653,69 @@ mod tests {
     #[test]
     fn copy_known_installed_matches_lengths_and_alignments() {
         install();
-        let mut src_buf = vec![0u8; 160];
-        for (i, b) in src_buf.iter_mut().enumerate() {
+        #[repr(align(32))]
+        struct AlignedBuf([u8; 16384 + 128]);
+        let mut src_buf = AlignedBuf([0u8; 16384 + 128]);
+        for (i, b) in src_buf.0.iter_mut().enumerate() {
             *b = (i.wrapping_mul(53).wrapping_add(17)) as u8;
         }
-        let mut dst_buf = vec![0xCCu8; 160];
-        for len in 0..=130usize {
-            for off in [0usize, 1, 3, 5, 7] {
-                dst_buf.fill(0xCC);
-                let src = &src_buf[off..off + len];
-                let ok = unsafe { copy_known_installed(dst_buf.as_mut_ptr().add(off), src.as_ptr(), len) };
-                assert!(ok, "copy_known_installed failed for len={len}, off={off}");
-                assert_eq!(&dst_buf[off..off + len], src, "data mismatch for len={len}, off={off}");
-                assert!(dst_buf[..off].iter().all(|&b| b == 0xCC));
-                assert!(dst_buf[off + len..].iter().all(|&b| b == 0xCC));
+        let mut dst_buf = AlignedBuf([0xCCu8; 16384 + 128]);
+        let offsets = [0usize, 1, 7, 15, 16, 17, 31];
+        // Exhaustive length sweep 0..=512 across paired mod-32 alignments + large sizes.
+        for len in (0..=512usize).chain([1024, 4096, 16384]) {
+            for &src_off in &offsets {
+                let dst_off = if len <= 128 { offsets[(src_off + len) % offsets.len()] } else { (src_off * 3 + len) % 32 };
+                let dst_start = 32 + dst_off;
+                dst_buf.0[..dst_start + len + 32].fill(0xCC);
+                let src = &src_buf.0[src_off..src_off + len];
+                let ok = unsafe { copy_known_installed(dst_buf.0.as_mut_ptr().add(dst_start), src.as_ptr(), len) };
+                assert!(ok, "copy_known_installed failed for len={len}, src_off={src_off}, dst_off={dst_off}");
+                assert_eq!(
+                    &dst_buf.0[dst_start..dst_start + len],
+                    src,
+                    "data mismatch for len={len}, src_off={src_off}, dst_off={dst_off}"
+                );
+                assert!(dst_buf.0[..dst_start].iter().all(|&b| b == 0xCC), "underflow for len={len}");
+                assert!(dst_buf.0[dst_start + len..dst_start + len + 32].iter().all(|&b| b == 0xCC), "overflow for len={len}");
             }
         }
-        // Fault recovery check on both <32 (no vzeroupper) and >=32 paths.
-        let mut dst = [0u8; 64];
-        assert!(!unsafe { copy_known_installed(dst.as_mut_ptr(), std::ptr::null(), 17) });
-        assert!(!unsafe { copy_known_installed(dst.as_mut_ptr(), std::ptr::null(), 64) });
+        // Full cross-product of mod-32 src/dst offsets at path-transition boundaries.
+        for len in [0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 255, 256, 257, 384, 511, 512, 1024, 4096, 16384] {
+            for src_off in [0usize, 1, 15, 16, 31] {
+                for dst_off in [0usize, 1, 15, 16, 31] {
+                    let dst_start = 32 + dst_off;
+                    dst_buf.0[..dst_start + len + 32].fill(0xCC);
+                    let src = &src_buf.0[src_off..src_off + len];
+                    let ok = unsafe { copy_known_installed(dst_buf.0.as_mut_ptr().add(dst_start), src.as_ptr(), len) };
+                    assert!(ok, "cross failed for len={len}, src_off={src_off}, dst_off={dst_off}");
+                    assert_eq!(&dst_buf.0[dst_start..dst_start + len], src);
+                    assert!(dst_buf.0[..dst_start].iter().all(|&b| b == 0xCC));
+                    assert!(dst_buf.0[dst_start + len..dst_start + len + 32].iter().all(|&b| b == 0xCC));
+                }
+            }
+        }
+        // Overlap safety for <= 128B (both dst < src and dst > src).
+        for len in [1usize, 3, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 95, 127, 128] {
+            for shift in [1usize, 7, 16, len.saturating_sub(1).max(1)] {
+                let base_data: Vec<u8> = (0..len + shift + 32).map(|i| (i.wrapping_mul(29).wrapping_add(5)) as u8).collect();
+                // dst > src overlap
+                let mut buf = base_data.clone();
+                let expected = buf[0..len].to_vec();
+                let ok = unsafe { copy_known_installed(buf.as_mut_ptr().add(shift), buf.as_ptr(), len) };
+                assert!(ok);
+                assert_eq!(&buf[shift..shift + len], &expected[..], "overlap dst>src failed for len={len}, shift={shift}");
+                // dst < src overlap
+                let mut buf = base_data.clone();
+                let expected = buf[shift..shift + len].to_vec();
+                let ok = unsafe { copy_known_installed(buf.as_mut_ptr(), buf.as_ptr().add(shift), len) };
+                assert!(ok);
+                assert_eq!(&buf[0..len], &expected[..], "overlap dst<src failed for len={len}, shift={shift}");
+            }
+        }
+        // Fault recovery check across all length tiers (<32, 32..=64, 65..=128, >128).
+        let mut dst = [0u8; 512];
+        for fault_len in [1usize, 2, 4, 8, 16, 17, 32, 48, 64, 65, 100, 128, 129, 256, 512] {
+            assert!(!unsafe { copy_known_installed(dst.as_mut_ptr(), std::ptr::null(), fault_len) }, "expected fault for len={fault_len}");
+        }
     }
 }

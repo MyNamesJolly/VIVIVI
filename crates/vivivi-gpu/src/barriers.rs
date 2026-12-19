@@ -318,15 +318,38 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
-/// The two barriers that take the subresources `sub` of `texture` from
-/// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
-pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+fn around_sync_access(layout: u32) -> (u32, u32) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_RENDER_TARGET,
         D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
         D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE, D3D12_BARRIER_SYNC_RENDER_TARGET,
     };
+    match layout {
+        LAYOUT_RENDER_TARGET => {
+            (D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32, D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32)
+        }
+        LAYOUT_UNORDERED_ACCESS => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+        l if l == LAYOUT_SHADER_RESOURCE
+            || l == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32
+            || l == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32 =>
+        {
+            (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE)
+        }
+        LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+        LAYOUT_DEPTH_STENCIL_READ => (
+            SYNC_DEPTH_STENCIL | SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32 | ACCESS_SHADER_RESOURCE,
+        ),
+        LAYOUT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        LAYOUT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
+/// The two barriers that take the subresources `sub` of `texture` from
+/// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
+/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
@@ -338,23 +361,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     let (before_sync, before_access, after_sync, after_access) = if layout == LAYOUT_UNDEFINED {
         (SYNC_NONE, ACCESS_NO_ACCESS, SYNC_NONE, ACCESS_NO_ACCESS)
     } else {
-        let (a_sync, a_access) = match layout {
-            LAYOUT_RENDER_TARGET => {
-                (D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32, D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32)
-            }
-            LAYOUT_UNORDERED_ACCESS => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
-            l if l == LAYOUT_SHADER_RESOURCE
-                || l == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32
-                || l == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32 =>
-            {
-                (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE)
-            }
-            LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
-            LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32),
-            LAYOUT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
-            LAYOUT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
-            _ => (SYNC_ALL, ACCESS_COMMON),
-        };
+        let (a_sync, a_access) = around_sync_access(layout);
         (SYNC_ALL, ACCESS_COMMON, a_sync, a_access)
     };
     [
@@ -1728,5 +1735,13 @@ mod tests {
         ] {
             assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
         }
+    }
+
+    #[test]
+    fn around_depth_stencil_read_includes_shader_resource() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
+        let (sync, access) = around_sync_access(LAYOUT_DEPTH_STENCIL_READ);
+        assert_eq!(sync, SYNC_DEPTH_STENCIL | SYNC_ALL_SHADING);
+        assert_eq!(access, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32 | ACCESS_SHADER_RESOURCE);
     }
 }

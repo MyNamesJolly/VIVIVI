@@ -7726,56 +7726,65 @@ impl Host {
             self.texture_drain(number, drained, pre, synced_gfx);
         }
         let (budget_us, loading, catchup) = Self::texsend_budget();
+        let subs = TEXSEND_SUBS.load(Ordering::Relaxed);
         let under = Self::texsend_frame_used() < budget_us;
         let max_due = if loading {
             512
         } else if under {
             192
+        } else if subs > 1 {
+            0
         } else if catchup {
             64
         } else {
             32
         };
-        let due = crate::texevents::due_paced(max_due);
-        if !due.is_empty() {
-            let _timed = time(Part::TexMirror);
-            let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
+        if max_due > 0 {
+            let due = crate::texevents::due_paced(max_due);
+            if !due.is_empty() {
+                let _timed = time(Part::TexMirror);
+                let began = std::time::Instant::now();
+                for handle in due {
+                    crate::descriptor::mirror_now(handle);
+                    crate::texevents::tried(handle);
+                }
+                let elapsed = began.elapsed().as_micros() as u64;
+                Self::texsend_charge(elapsed);
+                crate::texevents::flips_took(elapsed);
             }
-            let elapsed = began.elapsed().as_micros() as u64;
-            Self::texsend_charge(elapsed);
-            crate::texevents::flips_took(elapsed);
         }
-        let _timed = time(Part::TexLinger);
-        let linger_began = std::time::Instant::now();
         let max_linger = if loading {
             256
         } else if Self::texsend_frame_used() < budget_us {
             64
+        } else if subs > 1 {
+            0
         } else {
             16
         };
-        // Last, so that a slot held on a released texture is flipped
-        // first: the slots whose released texture no list reads any more.
-        let lingered = crate::texevents::lingered_paced(finished(), max_linger);
-        if !lingered.is_empty() {
-            for (handle, hosted) in lingered {
-                // (A slot shows only a texture that was made.)
-                if let Some(texture) = hosted.made()
-                    && crate::descriptor::unmake_shown(handle, texture)
-                {
-                    crate::slotfree::nulled(
-                        handle,
-                        false,
-                        || "a released texture of the registry".to_string(),
-                        || "by the end of a linger".to_string(),
-                    );
-                    crate::texevents::nulled();
+        if max_linger > 0 {
+            let _timed = time(Part::TexLinger);
+            let linger_began = std::time::Instant::now();
+            // Last, so that a slot held on a released texture is flipped
+            // first: the slots whose released texture no list reads any more.
+            let lingered = crate::texevents::lingered_paced(finished(), max_linger);
+            if !lingered.is_empty() {
+                for (handle, hosted) in lingered {
+                    // (A slot shows only a texture that was made.)
+                    if let Some(texture) = hosted.made()
+                        && crate::descriptor::unmake_shown(handle, texture)
+                    {
+                        crate::slotfree::nulled(
+                            handle,
+                            false,
+                            || "a released texture of the registry".to_string(),
+                            || "by the end of a linger".to_string(),
+                        );
+                        crate::texevents::nulled();
+                    }
                 }
+                Self::texsend_charge(linger_began.elapsed().as_micros() as u64);
             }
-            Self::texsend_charge(linger_began.elapsed().as_micros() as u64);
         }
     }
 
@@ -7793,6 +7802,7 @@ impl Host {
             crate::texevents::linger_batch(drained.unbind, number);
         }
         if !drained.uploads.is_empty() {
+            let uploads_began = std::time::Instant::now();
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
             if !already_synced_gfx {
@@ -7883,47 +7893,53 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
+            Self::texsend_charge(uploads_began.elapsed().as_micros() as u64);
         }
         // Until this submission has finished (it is counted started).
         let retired: Vec<crate::texevents::UploadBuf> = drained.uploads.into_iter().filter_map(|u| u.buffer()).collect();
         if !retired.is_empty() {
             retire_release(0, retired);
         }
-        if drained.mirrors.len() <= 1 {
-            for handle in drained.mirrors {
-                crate::descriptor::mirror_now(handle);
-            }
-        } else {
+        if !drained.mirrors.is_empty() {
             let (budget_us, loading, catchup) = Self::texsend_budget();
             let frame_used = Self::texsend_frame_used();
-            let cap_us = if loading { 6_000 } else if catchup { 2_500 } else { 1_500 };
-            let rem_us = u128::from(budget_us.saturating_sub(frame_used).min(cap_us));
-            let min_mirrors: usize = if loading {
-                256
-            } else if rem_us == 0 {
-                if catchup { 32 } else { 16 }
-            } else if catchup {
-                96
+            let hard_stop = !loading && frame_used >= budget_us && TEXSEND_SUBS.load(Ordering::Relaxed) > 1;
+            if hard_stop {
+                crate::texevents::requeue_mirrors(&drained.mirrors);
+            } else if drained.mirrors.len() == 1 {
+                let began = std::time::Instant::now();
+                crate::descriptor::mirror_now(drained.mirrors[0]);
+                Self::texsend_charge(began.elapsed().as_micros() as u64);
             } else {
-                48
-            };
-            let began = std::time::Instant::now();
-            let mut seen = FastSet::default();
-            seen.reserve(drained.mirrors.len());
-            let mut done = 0usize;
-            for (idx, &handle) in drained.mirrors.iter().enumerate() {
-                if seen.insert(handle) {
-                    crate::descriptor::mirror_now(handle);
-                    done += 1;
-                    if done >= min_mirrors && (done & 15) == 0 && began.elapsed().as_micros() >= rem_us {
-                        if idx + 1 < drained.mirrors.len() {
-                            crate::texevents::requeue_mirrors(&drained.mirrors[idx + 1..]);
+                let cap_us = if loading { 6_000 } else if catchup { 2_500 } else { 1_500 };
+                let rem_us = u128::from(budget_us.saturating_sub(frame_used).min(cap_us));
+                let min_mirrors: usize = if loading {
+                    256
+                } else if rem_us == 0 {
+                    if catchup { 32 } else { 16 }
+                } else if catchup {
+                    96
+                } else {
+                    48
+                };
+                let began = std::time::Instant::now();
+                let mut seen = FastSet::default();
+                seen.reserve(drained.mirrors.len());
+                let mut done = 0usize;
+                for (idx, &handle) in drained.mirrors.iter().enumerate() {
+                    if seen.insert(handle) {
+                        crate::descriptor::mirror_now(handle);
+                        done += 1;
+                        if done >= min_mirrors && (done & 15) == 0 && began.elapsed().as_micros() >= rem_us {
+                            if idx + 1 < drained.mirrors.len() {
+                                crate::texevents::requeue_mirrors(&drained.mirrors[idx + 1..]);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
+                Self::texsend_charge(began.elapsed().as_micros() as u64);
             }
-            Self::texsend_charge(began.elapsed().as_micros() as u64);
         }
     }
 
@@ -7939,6 +7955,9 @@ impl Host {
         let mips_began = std::time::Instant::now();
         let (budget_us, loading, catchup) = Self::texsend_budget();
         let frame_used = Self::texsend_frame_used();
+        if !loading && frame_used >= budget_us && TEXSEND_SUBS.load(Ordering::Relaxed) > 1 {
+            return false;
+        }
         let max_pending = if loading { 2_048 } else if catchup { 512 } else { 256 };
         let mut pending_remakes = crate::mips::take_pending_remakes_max(max_pending);
         let (max_shows, max_ops) = if loading {

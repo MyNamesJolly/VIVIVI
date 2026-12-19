@@ -123,6 +123,9 @@ struct FftPlan {
     /// Half-size (1024-pt) complex FFT plan used for real-to-complex /
     /// complex-to-real 2048-pt transforms (2x fewer operations & memory).
     half_bit_rev: [u16; HALF_BINS],
+    /// Precomputed `(i, j)` pairs with `i < j` for bit-reversal permutation
+    /// (eliminates 512 branch mispredicts per FFT).
+    half_swap_pairs: Vec<(u16, u16)>,
     half_fwd_parts: [Vec<f32>; 2],
     half_inv_parts: [Vec<f32>; 2],
     /// Unpack/pack twiddles W_{2048}^k = cos(2pi*k/2048) - i*sin(2pi*k/2048) for k in 0..HALF_BINS.
@@ -165,9 +168,14 @@ fn fft_plan() -> &'static FftPlan {
             }
         }
         let mut half_bit_rev = [0u16; HALF_BINS];
+        let mut half_swap_pairs = Vec::with_capacity(HALF_BINS / 2);
         let half_shift = u16::BITS - HALF_LOG2;
         for i in 0..HALF_BINS {
-            half_bit_rev[i] = (i as u16).reverse_bits() >> half_shift;
+            let j = (i as u16).reverse_bits() >> half_shift;
+            half_bit_rev[i] = j;
+            if (i as u16) < j {
+                half_swap_pairs.push((i as u16, j));
+            }
         }
         let mut h_fwd_re = Vec::with_capacity(HALF_BINS - 1);
         let mut h_fwd_im = Vec::with_capacity(HALF_BINS - 1);
@@ -201,6 +209,7 @@ fn fft_plan() -> &'static FftPlan {
             #[cfg(test)]
             inv_twiddles,
             half_bit_rev,
+            half_swap_pairs,
             half_fwd_parts: [h_fwd_re, h_fwd_im],
             half_inv_parts: [h_inv_re, h_inv_im],
             rfft_cos,
@@ -209,21 +218,28 @@ fn fft_plan() -> &'static FftPlan {
     })
 }
 
-/// Stride in f32s per packed frequency-domain partition: 128 × 64-byte blocks
-/// of `[re0..7, im0..7]` (`2 * HALF_BINS = 2048` floats = 8192 bytes) plus
-/// `+16` floats (+64 bytes) padding so consecutive partitions shift by +1 cache
-/// line, eliminating 4 KiB L1d set-aliasing and halving DTLB/prefetch streams.
-const PART_FLOATS: usize = 2 * HALF_BINS + 16;
+/// Tile-major packed frequency-domain layout: `[NUM_TILES][num_partitions][TILE_FLOATS]`.
+/// Each tile holds 32 complex bins packed as 4 × 64-byte `[re0..7, im0..7]`
+/// blocks (`TILE_FLOATS = 64` f32 = 256 B), so `partition_mac_packed_avx2` walks
+/// strictly contiguous linear slices per tile with zero DTLB thrashing.
+const TILE_BINS: usize = 32;
+const NUM_TILES: usize = HALF_BINS / TILE_BINS;
+const TILE_FLOATS: usize = TILE_BINS * 2;
 
 /// 1024-point in-place radix-2 DIT FFT on split real/imag arrays.
 fn fft_half_parts(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse: bool) {
     let plan = fft_plan();
-    for i in 0..HALF_BINS {
-        let j = plan.half_bit_rev[i] as usize;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
+    for &(i, j) in &plan.half_swap_pairs {
+        let (i, j) = (i as usize, j as usize);
+        re.swap(i, j);
+        im.swap(i, j);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        let [w_re_all, w_im_all] = if inverse { &plan.half_inv_parts } else { &plan.half_fwd_parts };
+        // SAFETY: AVX2 + FMA runtime-checked above.
+        unsafe { fft_half_stages_0_to_9_avx2(re, im, w_re_all, w_im_all, inverse) };
+        return;
     }
     // Stage 0 (half = 1, step = 2): twiddle is (1, 0) — zero multiplies.
     for i in (0..HALF_BINS).step_by(2) {
@@ -234,7 +250,7 @@ fn fft_half_parts(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse:
         re[i + 1] = ur - vr;
         im[i + 1] = ui - vi;
     }
-    fft_half_from_stage1(re, im, inverse);
+    fft_half_from_stage1_scalar(re, im, inverse);
 }
 
 /// Forward 1024-point complex FFT for 1024 real samples zero-padded to 2048
@@ -252,11 +268,18 @@ fn fft_half_zero_padded(input: &[f32], re: &mut [f32; HALF_BINS], im: &mut [f32;
         im[j] = xi;
         im[j + 1] = xi;
     }
-    fft_half_from_stage1(re, im, false);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        let [w_re_all, w_im_all] = &plan.half_fwd_parts;
+        // SAFETY: AVX2 + FMA runtime-checked above.
+        unsafe { fft_half_stages_1_to_9_avx2(re, im, w_re_all, w_im_all, false) };
+        return;
+    }
+    fft_half_from_stage1_scalar(re, im, false);
 }
 
 #[inline(always)]
-fn fft_half_from_stage1(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse: bool) {
+fn fft_half_from_stage1_scalar(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], inverse: bool) {
     let plan = fft_plan();
     // Stage 1 (half = 2, step = 4): twiddles are (1, 0) and (0, +-1) — zero multiplies.
     if inverse {
@@ -295,31 +318,8 @@ fn fft_half_from_stage1(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], in
         }
     }
     let [w_re_all, w_im_all] = if inverse { &plan.half_inv_parts } else { &plan.half_fwd_parts };
-    // Stage 2 (half = 4, step = 8).
-    {
-        let w_re = &w_re_all[3..7];
-        let w_im = &w_im_all[3..7];
-        for (block_re, block_im) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)) {
-            let (lo_re, hi_re) = block_re.split_at_mut(4);
-            let (lo_im, hi_im) = block_im.split_at_mut(4);
-            for k in 0..4 {
-                let t_re = hi_re[k] * w_re[k] - hi_im[k] * w_im[k];
-                let t_im = hi_re[k] * w_im[k] + hi_im[k] * w_re[k];
-                let (u_re, u_im) = (lo_re[k], lo_im[k]);
-                lo_re[k] = u_re + t_re;
-                lo_im[k] = u_im + t_im;
-                hi_re[k] = u_re - t_re;
-                hi_im[k] = u_im - t_im;
-            }
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        // SAFETY: AVX2 + FMA runtime-checked above.
-        unsafe { fft_half_stages_3_to_9_avx2(re, im, w_re_all, w_im_all, inverse) };
-        return;
-    }
-    for stage in 3..HALF_LOG2 {
+    // Stages 2..9.
+    for stage in 2..HALF_LOG2 {
         let half = 1usize << stage;
         let step = half << 1;
         let w_re = &w_re_all[(half - 1)..(half - 1 + half)];
@@ -340,6 +340,143 @@ fn fft_half_from_stage1(re: &mut [f32; HALF_BINS], im: &mut [f32; HALF_BINS], in
     }
 }
 
+/// AVX2+FMA fused FFT Stages 0+1+2 in registers, followed by fused radix-4
+/// stages `(3,4), (5,6), (7,8)` and final radix-2 stage `9`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fft_half_stages_0_to_9_avx2(
+    re: &mut [f32; HALF_BINS],
+    im: &mut [f32; HALF_BINS],
+    w_re_all: &[f32],
+    w_im_all: &[f32],
+    inverse: bool,
+) {
+    use std::arch::x86_64::*;
+    let sign_odd = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
+    let (sign_tr, sign_ti) = if inverse {
+        (
+            _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0),
+            _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0),
+        )
+    } else {
+        (
+            _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0),
+            _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0),
+        )
+    };
+    let sign_hi = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0);
+    let (w2_r, w2_i) = unsafe {
+        let lo_r = _mm_loadu_ps(w_re_all.as_ptr().add(3));
+        let lo_i = _mm_loadu_ps(w_im_all.as_ptr().add(3));
+        (
+            _mm256_xor_ps(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_r), lo_r), sign_hi),
+            _mm256_xor_ps(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_i), lo_i), sign_hi),
+        )
+    };
+    let mut i = 0usize;
+    while i < HALF_BINS {
+        unsafe {
+            let rp = re.as_mut_ptr().add(i);
+            let ip = im.as_mut_ptr().add(i);
+            let mut r = _mm256_loadu_ps(rp);
+            let mut imv = _mm256_loadu_ps(ip);
+
+            // Stage 0 (half = 1)
+            r = _mm256_add_ps(_mm256_moveldup_ps(r), _mm256_xor_ps(_mm256_movehdup_ps(r), sign_odd));
+            imv = _mm256_add_ps(_mm256_moveldup_ps(imv), _mm256_xor_ps(_mm256_movehdup_ps(imv), sign_odd));
+
+            // Stage 1 (half = 2)
+            let ur1 = _mm256_shuffle_ps::<0x44>(r, r);
+            let ui1 = _mm256_shuffle_ps::<0x44>(imv, imv);
+            let vr1 = _mm256_shuffle_ps::<0xEE>(r, r);
+            let vi1 = _mm256_shuffle_ps::<0xEE>(imv, imv);
+            let vr_m = _mm256_blend_ps::<0xAA>(vr1, vi1);
+            let vi_m = _mm256_blend_ps::<0xAA>(vi1, vr1);
+            r = _mm256_add_ps(ur1, _mm256_xor_ps(vr_m, sign_tr));
+            imv = _mm256_add_ps(ui1, _mm256_xor_ps(vi_m, sign_ti));
+
+            // Stage 2 (half = 4)
+            let ur2 = _mm256_permute2f128_ps::<0x00>(r, r);
+            let ui2 = _mm256_permute2f128_ps::<0x00>(imv, imv);
+            let hr2 = _mm256_permute2f128_ps::<0x11>(r, r);
+            let hi2 = _mm256_permute2f128_ps::<0x11>(imv, imv);
+            let tr2 = _mm256_fmsub_ps(hr2, w2_r, _mm256_mul_ps(hi2, w2_i));
+            let ti2 = _mm256_fmadd_ps(hr2, w2_i, _mm256_mul_ps(hi2, w2_r));
+            _mm256_storeu_ps(rp, _mm256_add_ps(ur2, tr2));
+            _mm256_storeu_ps(ip, _mm256_add_ps(ui2, ti2));
+        }
+        i += 8;
+    }
+    unsafe { fft_half_stages_3_to_9_avx2(re, im, w_re_all, w_im_all, inverse) };
+}
+
+/// AVX2+FMA fused FFT Stages 1+2 in registers (for zero-padded forward FFT),
+/// followed by fused radix-4 stages `(3,4), (5,6), (7,8)` and final stage `9`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fft_half_stages_1_to_9_avx2(
+    re: &mut [f32; HALF_BINS],
+    im: &mut [f32; HALF_BINS],
+    w_re_all: &[f32],
+    w_im_all: &[f32],
+    inverse: bool,
+) {
+    use std::arch::x86_64::*;
+    let (sign_tr, sign_ti) = if inverse {
+        (
+            _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0),
+            _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0),
+        )
+    } else {
+        (
+            _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0),
+            _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0),
+        )
+    };
+    let sign_hi = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0);
+    let (w2_r, w2_i) = unsafe {
+        let lo_r = _mm_loadu_ps(w_re_all.as_ptr().add(3));
+        let lo_i = _mm_loadu_ps(w_im_all.as_ptr().add(3));
+        (
+            _mm256_xor_ps(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_r), lo_r), sign_hi),
+            _mm256_xor_ps(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_i), lo_i), sign_hi),
+        )
+    };
+    let mut i = 0usize;
+    while i < HALF_BINS {
+        unsafe {
+            let rp = re.as_mut_ptr().add(i);
+            let ip = im.as_mut_ptr().add(i);
+            let mut r = _mm256_loadu_ps(rp);
+            let mut imv = _mm256_loadu_ps(ip);
+
+            // Stage 1 (half = 2)
+            let ur1 = _mm256_shuffle_ps::<0x44>(r, r);
+            let ui1 = _mm256_shuffle_ps::<0x44>(imv, imv);
+            let vr1 = _mm256_shuffle_ps::<0xEE>(r, r);
+            let vi1 = _mm256_shuffle_ps::<0xEE>(imv, imv);
+            let vr_m = _mm256_blend_ps::<0xAA>(vr1, vi1);
+            let vi_m = _mm256_blend_ps::<0xAA>(vi1, vr1);
+            r = _mm256_add_ps(ur1, _mm256_xor_ps(vr_m, sign_tr));
+            imv = _mm256_add_ps(ui1, _mm256_xor_ps(vi_m, sign_ti));
+
+            // Stage 2 (half = 4)
+            let ur2 = _mm256_permute2f128_ps::<0x00>(r, r);
+            let ui2 = _mm256_permute2f128_ps::<0x00>(imv, imv);
+            let hr2 = _mm256_permute2f128_ps::<0x11>(r, r);
+            let hi2 = _mm256_permute2f128_ps::<0x11>(imv, imv);
+            let tr2 = _mm256_fmsub_ps(hr2, w2_r, _mm256_mul_ps(hi2, w2_i));
+            let ti2 = _mm256_fmadd_ps(hr2, w2_i, _mm256_mul_ps(hi2, w2_r));
+            _mm256_storeu_ps(rp, _mm256_add_ps(ur2, tr2));
+            _mm256_storeu_ps(ip, _mm256_add_ps(ui2, ti2));
+        }
+        i += 8;
+    }
+    unsafe { fft_half_stages_3_to_9_avx2(re, im, w_re_all, w_im_all, inverse) };
+}
+
+/// Fused radix-4 pairs `(3,4), (5,6), (7,8)` plus final radix-2 stage `9` in AVX2+FMA,
+/// halving intermediate memory traffic across stages 3..8.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fft_half_stages_3_to_9_avx2(
@@ -350,46 +487,108 @@ unsafe fn fft_half_stages_3_to_9_avx2(
     inverse: bool,
 ) {
     use std::arch::x86_64::*;
-    let last_stage = HALF_LOG2 - 1;
-    for stage in 3..HALF_LOG2 {
-        let half = 1usize << stage;
-        let step = half << 1;
-        let w_re_ptr = unsafe { w_re_all.as_ptr().add(half - 1) };
-        let w_im_ptr = unsafe { w_im_all.as_ptr().add(half - 1) };
-        // On inverse FFT, the caller (`output_ramp_interleave_avx2`) only reads
-        // the upper half (`512..1024`), so skip computing/storing `lo` on the final stage.
-        let skip_lo = inverse && stage == last_stage;
+    for stage in [3u32, 5, 7] {
+        let q = 1usize << stage;
+        let q2 = q << 1;
+        let q3 = q2 + q;
+        let step = q << 2;
+        let w0_re = unsafe { w_re_all.as_ptr().add(q - 1) };
+        let w0_im = unsafe { w_im_all.as_ptr().add(q - 1) };
+        let w1_re = unsafe { w_re_all.as_ptr().add(q2 - 1) };
+        let w1_im = unsafe { w_im_all.as_ptr().add(q2 - 1) };
         let mut base = 0usize;
         while base < HALF_BINS {
             let mut k = 0usize;
-            while k < half {
+            while k < q {
                 unsafe {
-                    let lo_r_p = re.as_mut_ptr().add(base + k);
-                    let lo_i_p = im.as_mut_ptr().add(base + k);
-                    let hi_r_p = re.as_mut_ptr().add(base + k + half);
-                    let hi_i_p = im.as_mut_ptr().add(base + k + half);
+                    let ar_p = re.as_mut_ptr().add(base + k);
+                    let ai_p = im.as_mut_ptr().add(base + k);
+                    let br_p = ar_p.add(q);
+                    let bi_p = ai_p.add(q);
+                    let cr_p = ar_p.add(q2);
+                    let ci_p = ai_p.add(q2);
+                    let dr_p = ar_p.add(q3);
+                    let di_p = ai_p.add(q3);
 
-                    let wr = _mm256_loadu_ps(w_re_ptr.add(k));
-                    let wi = _mm256_loadu_ps(w_im_ptr.add(k));
-                    let hr = _mm256_loadu_ps(hi_r_p);
-                    let hi = _mm256_loadu_ps(hi_i_p);
-                    let ur = _mm256_loadu_ps(lo_r_p);
-                    let ui = _mm256_loadu_ps(lo_i_p);
+                    let w0r = _mm256_loadu_ps(w0_re.add(k));
+                    let w0i = _mm256_loadu_ps(w0_im.add(k));
 
-                    let tr = _mm256_fmsub_ps(hr, wr, _mm256_mul_ps(hi, wi));
-                    let ti = _mm256_fmadd_ps(hr, wi, _mm256_mul_ps(hi, wr));
+                    let ar = _mm256_loadu_ps(ar_p);
+                    let ai = _mm256_loadu_ps(ai_p);
+                    let br = _mm256_loadu_ps(br_p);
+                    let bi = _mm256_loadu_ps(bi_p);
+                    let t0r = _mm256_fmsub_ps(br, w0r, _mm256_mul_ps(bi, w0i));
+                    let t0i = _mm256_fmadd_ps(br, w0i, _mm256_mul_ps(bi, w0r));
+                    let a1r = _mm256_add_ps(ar, t0r);
+                    let a1i = _mm256_add_ps(ai, t0i);
+                    let b1r = _mm256_sub_ps(ar, t0r);
+                    let b1i = _mm256_sub_ps(ai, t0i);
 
-                    if !skip_lo {
-                        _mm256_storeu_ps(lo_r_p, _mm256_add_ps(ur, tr));
-                        _mm256_storeu_ps(lo_i_p, _mm256_add_ps(ui, ti));
-                    }
-                    _mm256_storeu_ps(hi_r_p, _mm256_sub_ps(ur, tr));
-                    _mm256_storeu_ps(hi_i_p, _mm256_sub_ps(ui, ti));
+                    let cr = _mm256_loadu_ps(cr_p);
+                    let ci = _mm256_loadu_ps(ci_p);
+                    let dr = _mm256_loadu_ps(dr_p);
+                    let di = _mm256_loadu_ps(di_p);
+                    let t1r = _mm256_fmsub_ps(dr, w0r, _mm256_mul_ps(di, w0i));
+                    let t1i = _mm256_fmadd_ps(dr, w0i, _mm256_mul_ps(di, w0r));
+                    let c1r = _mm256_add_ps(cr, t1r);
+                    let c1i = _mm256_add_ps(ci, t1i);
+                    let d1r = _mm256_sub_ps(cr, t1r);
+                    let d1i = _mm256_sub_ps(ci, t1i);
+
+                    let w1ar = _mm256_loadu_ps(w1_re.add(k));
+                    let w1ai = _mm256_loadu_ps(w1_im.add(k));
+                    let t2r = _mm256_fmsub_ps(c1r, w1ar, _mm256_mul_ps(c1i, w1ai));
+                    let t2i = _mm256_fmadd_ps(c1r, w1ai, _mm256_mul_ps(c1i, w1ar));
+                    _mm256_storeu_ps(ar_p, _mm256_add_ps(a1r, t2r));
+                    _mm256_storeu_ps(ai_p, _mm256_add_ps(a1i, t2i));
+                    _mm256_storeu_ps(cr_p, _mm256_sub_ps(a1r, t2r));
+                    _mm256_storeu_ps(ci_p, _mm256_sub_ps(a1i, t2i));
+
+                    let w1br = _mm256_loadu_ps(w1_re.add(k + q));
+                    let w1bi = _mm256_loadu_ps(w1_im.add(k + q));
+                    let t3r = _mm256_fmsub_ps(d1r, w1br, _mm256_mul_ps(d1i, w1bi));
+                    let t3i = _mm256_fmadd_ps(d1r, w1bi, _mm256_mul_ps(d1i, w1br));
+                    _mm256_storeu_ps(br_p, _mm256_add_ps(b1r, t3r));
+                    _mm256_storeu_ps(bi_p, _mm256_add_ps(b1i, t3i));
+                    _mm256_storeu_ps(dr_p, _mm256_sub_ps(b1r, t3r));
+                    _mm256_storeu_ps(di_p, _mm256_sub_ps(b1i, t3i));
                 }
                 k += 8;
             }
             base += step;
         }
+    }
+    // Final stage 9 (half = 512, step = 1024). On inverse FFT, the caller
+    // (`output_ramp_interleave_avx2`) only reads `512..1024`, so skip storing `lo`.
+    let half = HALF_BINS / 2;
+    let w_re_ptr = unsafe { w_re_all.as_ptr().add(half - 1) };
+    let w_im_ptr = unsafe { w_im_all.as_ptr().add(half - 1) };
+    let mut k = 0usize;
+    while k < half {
+        unsafe {
+            let lo_r_p = re.as_mut_ptr().add(k);
+            let lo_i_p = im.as_mut_ptr().add(k);
+            let hi_r_p = lo_r_p.add(half);
+            let hi_i_p = lo_i_p.add(half);
+
+            let wr = _mm256_loadu_ps(w_re_ptr.add(k));
+            let wi = _mm256_loadu_ps(w_im_ptr.add(k));
+            let hr = _mm256_loadu_ps(hi_r_p);
+            let hi = _mm256_loadu_ps(hi_i_p);
+            let ur = _mm256_loadu_ps(lo_r_p);
+            let ui = _mm256_loadu_ps(lo_i_p);
+
+            let tr = _mm256_fmsub_ps(hr, wr, _mm256_mul_ps(hi, wi));
+            let ti = _mm256_fmadd_ps(hr, wi, _mm256_mul_ps(hi, wr));
+
+            if !inverse {
+                _mm256_storeu_ps(lo_r_p, _mm256_add_ps(ur, tr));
+                _mm256_storeu_ps(lo_i_p, _mm256_add_ps(ui, ti));
+            }
+            _mm256_storeu_ps(hi_r_p, _mm256_sub_ps(ur, tr));
+            _mm256_storeu_ps(hi_i_p, _mm256_sub_ps(ui, ti));
+        }
+        k += 8;
     }
 }
 
@@ -415,24 +614,28 @@ unsafe fn input_nonzero_avx2(input: &[f32]) -> bool {
     _mm256_testz_si256(any, any) == 0
 }
 
-/// Register-tiled AVX2+FMA partitioned frequency-domain MAC on 64-byte
-/// interleaved `[re0..7, im0..7]` blocks with +64 B partition stride padding:
-/// processes 32 bins (4 cache lines) at a time across only 2 pointer streams
-/// (`ring_packed`, `ir_packed`), eliminating 4 KiB L1d set-aliasing and
-/// halving DTLB pressure.
+/// Tile-major AVX2+FMA partitioned frequency-domain MAC on
+/// `[NUM_TILES][num_partitions][TILE_FLOATS]` arrays: each tile walks at most
+/// 2 strictly contiguous linear slices (splitting the circular ring around
+/// `head`), with zero `active_pairs` gather and zero software prefetches.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn partition_mac_packed_avx2(
-    active: &[(usize, usize)],
+    num_partitions: usize,
+    head: usize,
     ring_packed: &[f32],
     ir_packed: &[f32],
     sum_re: &mut [f32; HALF_BINS],
     sum_im: &mut [f32; HALF_BINS],
 ) {
     use std::arch::x86_64::*;
-    let mut b = 0usize;
-    while b < HALF_BINS {
-        let off = b * 2;
+    let len1 = head + 1;
+    let len2 = num_partitions - len1;
+    let tile_stride = num_partitions * TILE_FLOATS;
+    for tile in 0..NUM_TILES {
+        let tile_base = tile * tile_stride;
+        let ring_tile = unsafe { ring_packed.as_ptr().add(tile_base) };
+        let ir_tile = unsafe { ir_packed.as_ptr().add(tile_base) };
         let mut ar0 = _mm256_setzero_ps();
         let mut ar1 = _mm256_setzero_ps();
         let mut ar2 = _mm256_setzero_ps();
@@ -442,22 +645,55 @@ unsafe fn partition_mac_packed_avx2(
         let mut ai2 = _mm256_setzero_ps();
         let mut ai3 = _mm256_setzero_ps();
 
-        for (idx, &(x_off, h_off)) in active.iter().enumerate() {
+        // Slice 1: k = 0..=head -> ir[tile][0..len1] forward, ring[tile][head..=0] backward.
+        for i in 0..len1 {
             unsafe {
-                if let Some(&(nx_off, nh_off)) = active.get(idx + 2) {
-                    let nxp = ring_packed.as_ptr().add(nx_off + off).cast::<i8>();
-                    let nhp = ir_packed.as_ptr().add(nh_off + off).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T0>(nxp);
-                    _mm_prefetch::<_MM_HINT_T0>(nxp.add(64));
-                    _mm_prefetch::<_MM_HINT_T0>(nxp.add(128));
-                    _mm_prefetch::<_MM_HINT_T0>(nxp.add(192));
-                    _mm_prefetch::<_MM_HINT_T0>(nhp);
-                    _mm_prefetch::<_MM_HINT_T0>(nhp.add(64));
-                    _mm_prefetch::<_MM_HINT_T0>(nhp.add(128));
-                    _mm_prefetch::<_MM_HINT_T0>(nhp.add(192));
-                }
-                let xp = ring_packed.as_ptr().add(x_off + off);
-                let hp = ir_packed.as_ptr().add(h_off + off);
+                let xp = ring_tile.add((head - i) * TILE_FLOATS);
+                let hp = ir_tile.add(i * TILE_FLOATS);
+
+                let xr0 = _mm256_loadu_ps(xp);
+                let xi0 = _mm256_loadu_ps(xp.add(8));
+                let hr0 = _mm256_loadu_ps(hp);
+                let hi0 = _mm256_loadu_ps(hp.add(8));
+                ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+                let xr1 = _mm256_loadu_ps(xp.add(16));
+                let xi1 = _mm256_loadu_ps(xp.add(24));
+                let hr1 = _mm256_loadu_ps(hp.add(16));
+                let hi1 = _mm256_loadu_ps(hp.add(24));
+                ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+                ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+                ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+                ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+                let xr2 = _mm256_loadu_ps(xp.add(32));
+                let xi2 = _mm256_loadu_ps(xp.add(40));
+                let hr2 = _mm256_loadu_ps(hp.add(32));
+                let hi2 = _mm256_loadu_ps(hp.add(40));
+                ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
+                ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
+                ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
+                ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
+
+                let xr3 = _mm256_loadu_ps(xp.add(48));
+                let xi3 = _mm256_loadu_ps(xp.add(56));
+                let hr3 = _mm256_loadu_ps(hp.add(48));
+                let hi3 = _mm256_loadu_ps(hp.add(56));
+                ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
+                ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
+                ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
+                ai3 = _mm256_fmadd_ps(xi3, hr3, ai3);
+            }
+        }
+
+        // Slice 2: k = head+1..num_partitions -> ir[tile][len1..P] forward, ring[tile][P-1..=len1] backward.
+        for i in 0..len2 {
+            unsafe {
+                let xp = ring_tile.add((num_partitions - 1 - i) * TILE_FLOATS);
+                let hp = ir_tile.add((len1 + i) * TILE_FLOATS);
 
                 let xr0 = _mm256_loadu_ps(xp);
                 let xi0 = _mm256_loadu_ps(xp.add(8));
@@ -498,6 +734,7 @@ unsafe fn partition_mac_packed_avx2(
         }
 
         unsafe {
+            let b = tile * TILE_BINS;
             let sr_p = sum_re.as_mut_ptr().add(b);
             let si_p = sum_im.as_mut_ptr().add(b);
             _mm256_storeu_ps(sr_p, ar0);
@@ -509,11 +746,11 @@ unsafe fn partition_mac_packed_avx2(
             _mm256_storeu_ps(si_p.add(16), ai2);
             _mm256_storeu_ps(si_p.add(24), ai3);
         }
-        b += 32;
     }
 }
 
-/// AVX2+FMA 2048-pt RFFT unpack writing directly into 64-byte `[re0..7, im0..7]` blocks.
+/// AVX2+FMA 2048-pt RFFT unpack writing directly into tile-major
+/// `[NUM_TILES][num_partitions][TILE_FLOATS]` slot `slot`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn rfft_unpack_packed_avx2(
@@ -521,11 +758,14 @@ unsafe fn rfft_unpack_packed_avx2(
     im: &[f32; HALF_BINS],
     cos: &[f32; HALF_BINS],
     sin: &[f32; HALF_BINS],
-    dst: &mut [f32],
+    ring_packed: &mut [f32],
+    slot: usize,
+    num_partitions: usize,
 ) {
     use std::arch::x86_64::*;
-    dst[0] = re[0] + im[0];
-    dst[8] = 0.0;
+    let dst0 = &mut ring_packed[slot * TILE_FLOATS..slot * TILE_FLOATS + 16];
+    dst0[0] = re[0] + im[0];
+    dst0[8] = 0.0;
     for k in 1..8 {
         let rk = re[k];
         let ik = im[k];
@@ -537,14 +777,17 @@ unsafe fn rfft_unpack_packed_avx2(
         let o_im = 0.5 * (rnk - rk);
         let c = cos[k];
         let s = sin[k];
-        dst[k] = e_re + (o_re * c + o_im * s);
-        dst[8 + k] = e_im + (o_im * c - o_re * s);
+        dst0[k] = e_re + (o_re * c + o_im * s);
+        dst0[8 + k] = e_im + (o_im * c - o_re * s);
     }
     let half = _mm256_set1_ps(0.5);
     let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let tile_stride = num_partitions * TILE_FLOATS;
     let mut k = 8usize;
     while k < HALF_BINS {
         let rev_base = HALF_BINS - k - 7;
+        let tile = k >> 5;
+        let sub_off = (k & 31) * 2;
         unsafe {
             let rk = _mm256_loadu_ps(re.as_ptr().add(k));
             let ik = _mm256_loadu_ps(im.as_ptr().add(k));
@@ -558,7 +801,7 @@ unsafe fn rfft_unpack_packed_avx2(
             let s = _mm256_loadu_ps(sin.as_ptr().add(k));
             let out_re = _mm256_add_ps(e_re, _mm256_fmadd_ps(o_re, c, _mm256_mul_ps(o_im, s)));
             let out_im = _mm256_add_ps(e_im, _mm256_fmsub_ps(o_im, c, _mm256_mul_ps(o_re, s)));
-            let dp = dst.as_mut_ptr().add(k * 2);
+            let dp = ring_packed.as_mut_ptr().add(tile * tile_stride + slot * TILE_FLOATS + sub_off);
             _mm256_storeu_ps(dp, out_re);
             _mm256_storeu_ps(dp.add(8), out_im);
         }
@@ -704,18 +947,17 @@ fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
 }
 
 /// The impulse response's partitions and the ring of the input's spectra, packed
-/// as 128 × 64-byte `[re0..7, im0..7]` cache-line blocks with `+64 B` stride
-/// padding per partition (`PART_FLOATS = 2064`) to eliminate 4 KiB L1d
-/// set-aliasing and halve DTLB/prefetch streams.
+/// in tile-major `[NUM_TILES][num_partitions][TILE_FLOATS]` layout (each tile is
+/// 32 complex bins stored as 4 × 64-byte `[re0..7, im0..7]` blocks) so the MAC
+/// loop streams strictly contiguous slices per tile with zero DTLB thrashing.
 struct ConvolutionState {
     ir_packed: Vec<f32>,
-    ir_nonzero: Vec<bool>,
+    ir_any_nonzero: bool,
     num_partitions: usize,
     ring_packed: Vec<f32>,
     ring_nonzero: Vec<bool>,
     nonzero_count: usize,
     ring_head: usize,
-    active_pairs: Vec<(usize, usize)>,
     sum_re: Box<[f32; HALF_BINS]>,
     sum_im: Box<[f32; HALF_BINS]>,
     half_re: Box<[f32; HALF_BINS]>,
@@ -742,37 +984,46 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
-        let mut ir_packed = vec![0.0f32; num_partitions * PART_FLOATS];
-        let mut ir_nonzero = Vec::with_capacity(num_partitions);
+        let tile_stride = num_partitions * TILE_FLOATS;
+        let mut ir_packed = vec![0.0f32; NUM_TILES * tile_stride];
+        let mut ir_any_nonzero = false;
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
-            let dst = &mut ir_packed[p * PART_FLOATS..p * PART_FLOATS + 2 * HALF_BINS];
-            let mut any = false;
             for b in 0..HALF_BINS {
                 let re_v = part[2 * b];
                 let im_v = part[2 * b + 1];
-                any |= re_v != 0.0 || im_v != 0.0;
-                let block = b & !7;
-                let lane = b & 7;
-                dst[block * 2 + lane] = re_v;
-                dst[block * 2 + 8 + lane] = im_v;
+                ir_any_nonzero |= re_v != 0.0 || im_v != 0.0;
+                let tile = b >> 5;
+                let in_tile = b & 31;
+                let sub_off = (in_tile & !7) * 2;
+                let lane = in_tile & 7;
+                let idx = tile * tile_stride + p * TILE_FLOATS + sub_off;
+                ir_packed[idx + lane] = re_v;
+                ir_packed[idx + 8 + lane] = im_v;
             }
-            ir_nonzero.push(any);
         }
         Some(Self {
             ir_packed,
-            ir_nonzero,
+            ir_any_nonzero,
             num_partitions,
-            ring_packed: vec![0.0; num_partitions * PART_FLOATS],
+            ring_packed: vec![0.0; NUM_TILES * tile_stride],
             ring_nonzero: vec![false; num_partitions],
             nonzero_count: 0,
             ring_head: 0,
-            active_pairs: Vec::with_capacity(num_partitions),
             sum_re: Box::new([0.0; HALF_BINS]),
             sum_im: Box::new([0.0; HALF_BINS]),
             half_re: Box::new([0.0; HALF_BINS]),
             half_im: Box::new([0.0; HALF_BINS]),
         })
+    }
+
+    #[inline]
+    fn zero_ring_slot(&mut self, slot: usize) {
+        let tile_stride = self.num_partitions * TILE_FLOATS;
+        for tile in 0..NUM_TILES {
+            let base = tile * tile_stride + slot * TILE_FLOATS;
+            self.ring_packed[base..base + TILE_FLOATS].fill(0.0);
+        }
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
@@ -786,7 +1037,6 @@ impl ConvolutionState {
         #[cfg(not(target_arch = "x86_64"))]
         let input_nonzero = input[..BLOCK_SIZE].iter().any(|&x| x != 0.0);
         let head = self.ring_head;
-        let head_offset = head * PART_FLOATS;
         let was_nonzero = self.ring_nonzero[head];
         if input_nonzero != was_nonzero {
             self.ring_nonzero[head] = input_nonzero;
@@ -797,10 +1047,10 @@ impl ConvolutionState {
             }
         }
 
-        if self.nonzero_count == 0 {
-            // All input partitions in the ring are silent: output is exact zero.
-            if was_nonzero {
-                self.ring_packed[head_offset..head_offset + 2 * HALF_BINS].fill(0.0);
+        if self.nonzero_count == 0 || !self.ir_any_nonzero {
+            // All input partitions in the ring (or the entire IR) are silent: output is exact zero.
+            if was_nonzero && !input_nonzero {
+                self.zero_ring_slot(head);
             }
             self.ring_head = (head + 1) % self.num_partitions;
             output[..BLOCK_SIZE].fill(0.0);
@@ -818,17 +1068,25 @@ impl ConvolutionState {
             // 2048-pt real FFT via 1024-pt complex FFT skipping zero-padded Stage 0.
             fft_half_zero_padded(input, re, im);
 
-            // Unpack bins 0..HALF_BINS directly into the packed 64B-block ring slot.
-            let dst = &mut self.ring_packed[head_offset..head_offset + 2 * HALF_BINS];
+            // Unpack bins 0..HALF_BINS directly into the tile-major ring slot.
             #[cfg(target_arch = "x86_64")]
             if has_avx2_fma {
                 // SAFETY: AVX2 + FMA runtime-checked above.
                 unsafe {
-                    rfft_unpack_packed_avx2(re, im, &plan.rfft_cos, &plan.rfft_sin, dst);
+                    rfft_unpack_packed_avx2(
+                        re,
+                        im,
+                        &plan.rfft_cos,
+                        &plan.rfft_sin,
+                        &mut self.ring_packed,
+                        head,
+                        self.num_partitions,
+                    );
                 }
             } else {
-                dst[0] = re[0] + im[0];
-                dst[8] = 0.0;
+                let tile_stride = self.num_partitions * TILE_FLOATS;
+                self.ring_packed[head * TILE_FLOATS] = re[0] + im[0];
+                self.ring_packed[head * TILE_FLOATS + 8] = 0.0;
                 for k in 1..HALF_BINS {
                     let rk = re[k];
                     let ik = im[k];
@@ -840,16 +1098,20 @@ impl ConvolutionState {
                     let o_im = 0.5 * (rnk - rk);
                     let c = plan.rfft_cos[k];
                     let s = plan.rfft_sin[k];
-                    let block = k & !7;
-                    let lane = k & 7;
-                    dst[block * 2 + lane] = e_re + (o_re * c + o_im * s);
-                    dst[block * 2 + 8 + lane] = e_im + (o_im * c - o_re * s);
+                    let tile = k >> 5;
+                    let in_tile = k & 31;
+                    let sub_off = (in_tile & !7) * 2;
+                    let lane = in_tile & 7;
+                    let base = tile * tile_stride + head * TILE_FLOATS + sub_off;
+                    self.ring_packed[base + lane] = e_re + (o_re * c + o_im * s);
+                    self.ring_packed[base + 8 + lane] = e_im + (o_im * c - o_re * s);
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
             {
-                dst[0] = re[0] + im[0];
-                dst[8] = 0.0;
+                let tile_stride = self.num_partitions * TILE_FLOATS;
+                self.ring_packed[head * TILE_FLOATS] = re[0] + im[0];
+                self.ring_packed[head * TILE_FLOATS + 8] = 0.0;
                 for k in 1..HALF_BINS {
                     let rk = re[k];
                     let ik = im[k];
@@ -861,14 +1123,21 @@ impl ConvolutionState {
                     let o_im = 0.5 * (rnk - rk);
                     let c = plan.rfft_cos[k];
                     let s = plan.rfft_sin[k];
-                    let block = k & !7;
-                    let lane = k & 7;
-                    dst[block * 2 + lane] = e_re + (o_re * c + o_im * s);
-                    dst[block * 2 + 8 + lane] = e_im + (o_im * c - o_re * s);
+                    let tile = k >> 5;
+                    let in_tile = k & 31;
+                    let sub_off = (in_tile & !7) * 2;
+                    let lane = in_tile & 7;
+                    let base = tile * tile_stride + head * TILE_FLOATS + sub_off;
+                    self.ring_packed[base + lane] = e_re + (o_re * c + o_im * s);
+                    self.ring_packed[base + 8 + lane] = e_im + (o_im * c - o_re * s);
                 }
             }
         } else if was_nonzero {
-            self.ring_packed[head_offset..head_offset + 2 * HALF_BINS].fill(0.0);
+            let tile_stride = self.num_partitions * TILE_FLOATS;
+            for tile in 0..NUM_TILES {
+                let base = tile * tile_stride + head * TILE_FLOATS;
+                self.ring_packed[base..base + TILE_FLOATS].fill(0.0);
+            }
         }
 
         // Silent output gain: ring history is updated above so future non-zero
@@ -879,29 +1148,14 @@ impl ConvolutionState {
             return;
         }
 
-        // Per bin, over non-silent input & IR partitions in their order: sum += x * h.
-        self.active_pairs.clear();
-        for k in 0..self.num_partitions {
-            if !self.ir_nonzero[k] {
-                continue;
-            }
-            let slot = (head + self.num_partitions - k) % self.num_partitions;
-            if self.ring_nonzero[slot] {
-                self.active_pairs.push((slot * PART_FLOATS, k * PART_FLOATS));
-            }
-        }
         let (sum_re, sum_im) = (&mut *self.sum_re, &mut *self.sum_im);
-        if self.active_pairs.is_empty() {
-            self.ring_head = (head + 1) % self.num_partitions;
-            output[..BLOCK_SIZE].fill(0.0);
-            return;
-        }
         #[cfg(target_arch = "x86_64")]
         let used_avx2 = if has_avx2_fma {
             // SAFETY: AVX2 + FMA runtime-checked above.
             unsafe {
                 partition_mac_packed_avx2(
-                    &self.active_pairs,
+                    self.num_partitions,
+                    head,
                     &self.ring_packed,
                     &self.ir_packed,
                     sum_re,
@@ -917,18 +1171,28 @@ impl ConvolutionState {
         if !used_avx2 {
             sum_re.fill(0.0);
             sum_im.fill(0.0);
-            for &(x_off, h_off) in &self.active_pairs {
-                let x = &self.ring_packed[x_off..x_off + 2 * HALF_BINS];
-                let h = &self.ir_packed[h_off..h_off + 2 * HALF_BINS];
-                for b in 0..HALF_BINS {
-                    let block = b & !7;
-                    let lane = b & 7;
-                    let xr = x[block * 2 + lane];
-                    let xi = x[block * 2 + 8 + lane];
-                    let hr = h[block * 2 + lane];
-                    let hi = h[block * 2 + 8 + lane];
-                    sum_re[b] += xr * hr - xi * hi;
-                    sum_im[b] += xr * hi + xi * hr;
+            let tile_stride = self.num_partitions * TILE_FLOATS;
+            for k in 0..self.num_partitions {
+                let slot = (head + self.num_partitions - k) % self.num_partitions;
+                if !self.ring_nonzero[slot] {
+                    continue;
+                }
+                for tile in 0..NUM_TILES {
+                    let x_base = tile * tile_stride + slot * TILE_FLOATS;
+                    let h_base = tile * tile_stride + k * TILE_FLOATS;
+                    let x = &self.ring_packed[x_base..x_base + TILE_FLOATS];
+                    let h = &self.ir_packed[h_base..h_base + TILE_FLOATS];
+                    for in_tile in 0..TILE_BINS {
+                        let sub_off = (in_tile & !7) * 2;
+                        let lane = in_tile & 7;
+                        let xr = x[sub_off + lane];
+                        let xi = x[sub_off + 8 + lane];
+                        let hr = h[sub_off + lane];
+                        let hi = h[sub_off + 8 + lane];
+                        let b = tile * TILE_BINS + in_tile;
+                        sum_re[b] += xr * hr - xi * hi;
+                        sum_im[b] += xr * hi + xi * hr;
+                    }
                 }
             }
         }
@@ -1646,5 +1910,118 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn fft_half_matches_scalar_forward_and_inverse() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+        };
+        let mut orig_re = [0.0f32; HALF_BINS];
+        let mut orig_im = [0.0f32; HALF_BINS];
+        for i in 0..HALF_BINS {
+            orig_re[i] = noise();
+            orig_im[i] = noise();
+        }
+        // Forward: compare AVX2 fused Stages 0+1+2+radix-4 against scalar reference.
+        let (mut avx_re, mut avx_im) = (orig_re, orig_im);
+        let (mut ref_re, mut ref_im) = (orig_re, orig_im);
+        fft_half_parts(&mut avx_re, &mut avx_im, false);
+        let plan = fft_plan();
+        for &(i, j) in &plan.half_swap_pairs {
+            ref_re.swap(i as usize, j as usize);
+            ref_im.swap(i as usize, j as usize);
+        }
+        for i in (0..HALF_BINS).step_by(2) {
+            let (ur, ui, vr, vi) = (ref_re[i], ref_im[i], ref_re[i + 1], ref_im[i + 1]);
+            ref_re[i] = ur + vr;
+            ref_im[i] = ui + vi;
+            ref_re[i + 1] = ur - vr;
+            ref_im[i + 1] = ui - vi;
+        }
+        fft_half_from_stage1_scalar(&mut ref_re, &mut ref_im, false);
+        let max_fwd = avx_re
+            .iter()
+            .zip(&ref_re)
+            .chain(avx_im.iter().zip(&ref_im))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_fwd <= 1e-4, "forward FFT max_diff {max_fwd}");
+
+        // Inverse: compare upper half (512..1024, which `output_ramp_interleave_avx2` consumes).
+        let (mut inv_avx_re, mut inv_avx_im) = (ref_re, ref_im);
+        let (mut inv_ref_re, mut inv_ref_im) = (ref_re, ref_im);
+        fft_half_parts(&mut inv_avx_re, &mut inv_avx_im, true);
+        for &(i, j) in &plan.half_swap_pairs {
+            inv_ref_re.swap(i as usize, j as usize);
+            inv_ref_im.swap(i as usize, j as usize);
+        }
+        for i in (0..HALF_BINS).step_by(2) {
+            let (ur, ui, vr, vi) = (inv_ref_re[i], inv_ref_im[i], inv_ref_re[i + 1], inv_ref_im[i + 1]);
+            inv_ref_re[i] = ur + vr;
+            inv_ref_im[i] = ui + vi;
+            inv_ref_re[i + 1] = ur - vr;
+            inv_ref_im[i + 1] = ui - vi;
+        }
+        fft_half_from_stage1_scalar(&mut inv_ref_re, &mut inv_ref_im, true);
+        let max_inv = inv_avx_re[HALF_BINS / 2..]
+            .iter()
+            .zip(&inv_ref_re[HALF_BINS / 2..])
+            .chain(inv_avx_im[HALF_BINS / 2..].iter().zip(&inv_ref_im[HALF_BINS / 2..]))
+            .map(|(a, b)| (a - b).abs() / HALF_BINS as f32)
+            .fold(0.0f32, f32::max);
+        assert!(max_inv <= 1e-4, "normalized inverse FFT max_diff {max_inv}");
+        // Round-trip sanity check against orig * HALF_BINS.
+        let max_rt = inv_avx_re[HALF_BINS / 2..]
+            .iter()
+            .zip(&orig_re[HALF_BINS / 2..])
+            .chain(inv_avx_im[HALF_BINS / 2..].iter().zip(&orig_im[HALF_BINS / 2..]))
+            .map(|(a, b)| (a / HALF_BINS as f32 - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_rt <= 1e-4, "FFT round-trip max_diff {max_rt}");
+    }
+
+    #[test]
+    fn convolution_wrap_around_and_multi_partition_matches_reference() {
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+        };
+        for num_parts in [1usize, 2, 17, 64] {
+            let mut ir: Vec<f32> = (0..num_parts * FFT_SIZE).map(|_| noise() * 0.1).collect();
+            // Zero out a couple of middle IR partitions when multi-partition to verify sparse handling.
+            if num_parts >= 17 {
+                ir[3 * FFT_SIZE..4 * FFT_SIZE].fill(0.0);
+                ir[9 * FFT_SIZE..10 * FFT_SIZE].fill(0.0);
+            }
+            let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut now = ConvolutionState::from_desc(&desc).unwrap();
+            let mut before = Before::new(&ir);
+            let total_blocks = num_parts * 2 + 5;
+            for block in 0..total_blocks {
+                // Include silent blocks to exercise zero_ring_slot and nonzero_count transitions.
+                let input: Vec<f32> = if block % 11 == 5 {
+                    vec![0.0; BLOCK_SIZE]
+                } else {
+                    (0..BLOCK_SIZE).map(|_| noise()).collect()
+                };
+                let gains = [0.4 + (block % 7) as f32 * 0.08, 0.9 - (block % 5) as f32 * 0.1];
+                let (mut a, mut b) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
+                now.process(&input, &mut a, gains);
+                before.process(&input, &mut b, gains);
+                let max_diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                assert!(
+                    max_diff <= 1e-4,
+                    "num_parts={num_parts} block={block}: max_diff {max_diff}"
+                );
+            }
+        }
     }
 }

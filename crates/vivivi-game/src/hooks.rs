@@ -1387,6 +1387,46 @@ pub struct Hooks {
     /// Read-only hash lookups using integer `div` (`0x04F0_EC80`, `0x04F0_ED60`)
     /// and Murmur3 linear probe (`0x04F0_EC00`).
     pub hash_fastmod: Option<HashFastMod>,
+    /// Wave 13A: 14 game detours and 5 in-place patches (audio DSP, job/core,
+    /// and draw-prep helpers).
+    pub w13: Option<Wave13>,
+}
+
+/// An in-place byte patch verified against `old` before applying `new`.
+#[derive(Debug, Clone, Copy)]
+pub struct Patch {
+    pub rva: usize,
+    pub old: &'static [u8],
+    pub new: &'static [u8],
+}
+
+/// Wave 13A game hooks and byte patches for the exact title build.
+#[derive(Debug, Clone, Copy)]
+pub struct Wave13 {
+    // Batch A — Audio/DSP (7 detours + 2 patches = 9 functions)
+    pub mix_zero_vmovntps_rvas: &'static [usize],
+    pub mix_zero_sfence: Patch,
+    pub resampler_vmovntps: Patch,
+    pub biquad_df1: Function,
+    pub biquad_tdf2_2x: Function,
+    pub env_follower: Function,
+    pub bezier_curve: Function,
+    pub u32_table_bsearch: Function,
+    pub delay_tap_quantize: Function,
+    pub onepole_iir: Function,
+    // Batch B — Job/Core (3 detours + 2 patches = 5 functions)
+    pub job_scheduler_pick: Function,
+    pub tracker_insert: Function,
+    pub spinlock_ttas: Patch,
+    pub swisstable_lookup: Function,
+    pub prefetch_guard_skip: Patch,
+    pub prefetch_nta_to_t0: Patch,
+    // Batch C — Draw-prep & small helpers (4 detours + 1 patch = 5 functions)
+    pub f32_exp_patch: Patch,
+    pub pool_alloc_aligned: Function,
+    pub page_sweep_release: Function,
+    pub sparse_hash_clear: Function,
+    pub tagged_ptr_filter: Function,
 }
 
 /// The title's 3D audio VBAP triangle search and accumulator.
@@ -2277,6 +2317,137 @@ const HOOKS: &[Hooks] = &[Hooks {
         murmur3_lookup: Function {
             rva: 0x04F0_EC00,
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x30],
+            rip_relative: &[],
+        },
+    }),
+    w13: Some(Wave13 {
+        // Batch A — 9 Audio/DSP functions
+        mix_zero_vmovntps_rvas: &[
+            0x04d9_f6c6, 0x04d9_f6ca, 0x04d9_f6cf, 0x04d9_f6d4,
+            0x04d9_f6d9, 0x04d9_f6e1, 0x04d9_f6e9, 0x04d9_f6f1,
+            0x04d9_f6f9, 0x04d9_f701, 0x04d9_f709, 0x04d9_f711,
+            0x04d9_f719, 0x04d9_f721, 0x04d9_f729, 0x04d9_f731,
+            0x04d9_f739, 0x04d9_f741, 0x04d9_f749, 0x04d9_f751,
+            0x04d9_f759, 0x04d9_f761, 0x04d9_f769, 0x04d9_f771,
+            0x04d9_f779, 0x04d9_f781, 0x04d9_f789, 0x04d9_f791,
+            0x04d9_f799, 0x04d9_f7a1, 0x04d9_f7a9, 0x04d9_f7b1,
+        ],
+        mix_zero_sfence: Patch {
+            rva: 0x04d9_f7b7,
+            old: &[0x0F, 0xAE, 0xF8],
+            new: &[0x0F, 0x1F, 0x00],
+        },
+        resampler_vmovntps: Patch {
+            rva: 0x04fc_7bc5,
+            old: &[0xC5, 0x7C, 0x2B, 0x04, 0x90],
+            new: &[0xC5, 0x7C, 0x29, 0x04, 0x90],
+        },
+        biquad_df1: Function {
+            rva: 0x04dc_d7d0,
+            entry: &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8, 0x05, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        biquad_tdf2_2x: Function {
+            rva: 0x04dc_cdd0,
+            entry: &[0x48, 0x83, 0xEC, 0x68, 0xC5, 0x78, 0x29, 0x5C, 0x24, 0x50],
+            rip_relative: &[],
+        },
+        env_follower: Function {
+            rva: 0x055d_6820,
+            entry: &[0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        bezier_curve: Function {
+            rva: 0x04da_0190,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        u32_table_bsearch: Function {
+            rva: 0x04db_5c90,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+            rip_relative: &[],
+        },
+        delay_tap_quantize: Function {
+            rva: 0x04dc_d260,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55],
+            rip_relative: &[],
+        },
+        onepole_iir: Function {
+            rva: 0x04dc_d580,
+            entry: &[0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        // Batch B — 5 Job/Core functions
+        job_scheduler_pick: Function {
+            rva: 0x04e5_3ef0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        tracker_insert: Function {
+            rva: 0x04f8_7700,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        spinlock_ttas: Patch {
+            rva: 0x0000_4b8a,
+            old: &[
+                0x85, 0xED, 0x74, 0x1D, 0x49, 0xBE, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+                0x4C, 0x89, 0xF0, 0xF0, 0x4C, 0x0F, 0xB1, 0x3E, 0x74, 0x3D, 0xE8, 0x79, 0x6A, 0xF4,
+                0x04, 0xFF, 0xCD, 0x75, 0xED, 0x49, 0xBE, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+                0xFF,
+            ],
+            new: &[
+                0x49, 0xBE, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x85, 0xED, 0x74, 0x1D,
+                0x4C, 0x39, 0x36, 0x75, 0x0A, 0x4C, 0x89, 0xF0, 0xF0, 0x4C, 0x0F, 0xB1, 0x3E, 0x74,
+                0x38, 0xF3, 0x90, 0xFF, 0xCD, 0x75, 0xEB, 0x48, 0x8B, 0x1E, 0x0F, 0x1F, 0x44, 0x00,
+                0x00,
+            ],
+        },
+        swisstable_lookup: Function {
+            rva: 0x0404_d400,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        prefetch_guard_skip: Patch {
+            rva: 0x0262_817e,
+            old: &[0x74, 0x05],
+            new: &[0x74, 0x0D],
+        },
+        prefetch_nta_to_t0: Patch {
+            rva: 0x0262_8180,
+            old: &[0x41, 0x0F, 0x18, 0x41, 0x20],
+            new: &[0x41, 0x0F, 0x18, 0x49, 0x20],
+        },
+        // Batch C — 5 Draw-prep & small helper functions
+        f32_exp_patch: Patch {
+            rva: 0x04f6_a8d7,
+            old: &[
+                0xC4, 0xE3, 0x79, 0x0A, 0xC0, 0x09, 0xE8, 0xDE,
+                0x5F, 0xFD, 0x00, 0xC5, 0xFA, 0x2C, 0xC0,
+            ],
+            new: &[
+                0xC5, 0xF9, 0x7E, 0xC0, 0x2D, 0x00, 0x00, 0x80,
+                0x3F, 0xC1, 0xE8, 0x17, 0x0F, 0x1F, 0x00,
+            ],
+        },
+        pool_alloc_aligned: Function {
+            rva: 0x0003_1e30,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        page_sweep_release: Function {
+            rva: 0x04da_9ec0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE],
+            rip_relative: &[],
+        },
+        sparse_hash_clear: Function {
+            rva: 0x055a_e100,
+            entry: &[0x56, 0x48, 0x8B, 0x81, 0x10, 0x00, 0x0F, 0x00],
+            rip_relative: &[],
+        },
+        tagged_ptr_filter: Function {
+            rva: 0x04f5_0610,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53],
             rip_relative: &[],
         },
     }),

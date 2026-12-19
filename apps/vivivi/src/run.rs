@@ -203,6 +203,9 @@ pub fn run(
     crate::hooks::vbap_avx2(&hash, image.base());
     crate::hooks::ambisonics_avx2(&hash, image.base());
     crate::hooks::hash_fastmod(&hash, image.base());
+    crate::hooks::wave13_audio(&hash, image.base());
+    crate::hooks::wave13_jobs(&hash, image.base());
+    crate::hooks::wave13_helpers(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());

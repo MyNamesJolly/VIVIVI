@@ -1341,7 +1341,7 @@ fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
 /// The place a record carries for an entry of [`PLACED_TABLE`] in place of
 /// a slot: the words before it are the entry's number and its generation.
 /// Above a set's places.
-const ENTRY: u32 = 0xFFFF_FE00;
+pub(crate) const ENTRY: u32 = 0xFFFF_FE00;
 
 /// The words a record carries for entry `i` of [`PLACED_TABLE`] at
 /// `generation`, in the form of [`carried_words`].
@@ -1361,7 +1361,7 @@ fn carried_entry(r: &Record) -> Option<(u32, u32)> {
 
 /// The place a record carries for bytes of the fed heap in place of a
 /// slot: the words before it are their length and their address.
-const BYTES: u32 = 0xFFFF_FD00;
+pub(crate) const BYTES: u32 = 0xFFFF_FD00;
 
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
@@ -1381,10 +1381,10 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     (bytes_words(r, at, len)[4] == check).then_some((at, len))
 }
 
-/// The slot record `r` carries, if it carries one whose set has it still.
-fn carried(r: &Record) -> Option<Carried> {
+/// The slot record `r` carries, assuming `r.carried[3]` is neither `ENTRY` nor `BYTES`.
+fn carried_framed(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
-    if check == 0 || position == ENTRY || position == BYTES {
+    if check == 0 {
         return None;
     }
     let heap = heap()?;
@@ -1398,6 +1398,15 @@ fn carried(r: &Record) -> Option<Carried> {
         return None;
     }
     (heap.owner.get(slot as usize)?.load(Acquire) == c.serial).then_some(c)
+}
+
+/// The slot record `r` carries, if it carries one whose set has it still.
+fn carried(r: &Record) -> Option<Carried> {
+    let position = r.carried[3];
+    if position == ENTRY || position == BYTES {
+        return None;
+    }
+    carried_framed(r)
 }
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
@@ -1640,7 +1649,10 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
-    let now = now();
+    take_kept_at(i, generation, now())
+}
+
+fn take_kept_at(i: u32, generation: u32, now: u64) -> Got {
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
@@ -1728,8 +1740,15 @@ pub(crate) enum QuickOrGot {
 
 /// Combined single-pass `quick` + `take`: hashes `carried`/`carried_entry` and
 /// looks up the `Table::made` entry ONCE instead of twice on every first-seen
-/// view in a command list.
-pub(crate) fn take_or_quick(r: &Record, live: &Live, is_named: impl Fn(usize) -> bool) -> QuickOrGot {
+/// view in a command list. Dispatches on `r.carried[3]` once and uses the
+/// caller-supplied `frame_now` (`crate::frame::current() + 1`) to avoid
+/// per-entry global atomic loads in `touch()`.
+pub(crate) fn take_or_quick(
+    r: &Record,
+    live: &Live,
+    frame_now: u64,
+    is_named: impl Fn(usize) -> bool,
+) -> QuickOrGot {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => {
@@ -1747,7 +1766,7 @@ pub(crate) fn take_or_quick(r: &Record, live: &Live, is_named: impl Fn(usize) ->
                         );
                     }
                     if let Some(kept) = kept_answering(e, key, r.generation, None) {
-                        touch(&e.used, now());
+                        touch(&e.used, frame_now);
                         return QuickOrGot::Got(Got::Staged(Taken {
                             shows: Shows::Kept(kept),
                             found: Found::Table,
@@ -1756,80 +1775,63 @@ pub(crate) fn take_or_quick(r: &Record, live: &Live, is_named: impl Fn(usize) ->
                     }
                 }
             }
-            QuickOrGot::Got(take_kept(r.i, r.generation))
+            QuickOrGot::Got(take_kept_at(r.i, r.generation, frame_now))
         }
-        PLACED => {
-            if let Some(c) = carried(r) {
-                if let Some(n) = numbered(c.index)
-                    && is_named(n)
-                {
-                    return QuickOrGot::Quick(Quick { index: c.index, texture: false, carried: true }, n);
-                }
-                if let Some(taken) = take_carried(&c) {
-                    return QuickOrGot::Got(Got::Staged(taken));
-                }
-            }
-            if let Some((i, generation)) = carried_entry(r) {
-                if let Some(e) = PLACED_TABLE.made(i) {
-                    let key = e.key.load(Acquire);
-                    if answers(key, generation) {
-                        let index = key as u32;
-                        if let Some(n) = numbered(index)
-                            && is_named(n)
-                        {
-                            let flags = (key >> 32) as u32;
-                            return QuickOrGot::Quick(
-                                Quick { index, texture: flags & TEXTURE != 0, carried: false },
-                                n,
-                            );
-                        }
-                        let words = u64::from(r.generation) << 32 | u64::from(r.i);
-                        if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-                            touch(&e.used, now());
-                            return QuickOrGot::Got(Got::Staged(Taken {
-                                shows: Shows::Kept(kept),
-                                found: Found::Table,
-                                made: false,
-                            }));
-                        }
+        PLACED => match r.carried[3] {
+            BYTES => QuickOrGot::Got(take_placed_at(r.i, r.generation, true, frame_now)),
+            ENTRY => take_or_quick_entry(r, frame_now, is_named),
+            _ => {
+                if let Some(c) = carried_framed(r) {
+                    if let Some(n) = numbered(c.index)
+                        && is_named(n)
+                    {
+                        return QuickOrGot::Quick(Quick { index: c.index, texture: false, carried: true }, n);
                     }
-                    return QuickOrGot::Got(take_entry_resolved(r, e, i, generation, true));
-                }
-            }
-            QuickOrGot::Got(take_placed(r.i, r.generation, true))
-        }
-        MIP => {
-            if let Some((i, generation)) = carried_entry(r) {
-                if let Some(e) = PLACED_TABLE.made(i) {
-                    let key = e.key.load(Acquire);
-                    if answers(key, generation) {
-                        let index = key as u32;
-                        if let Some(n) = numbered(index)
-                            && is_named(n)
-                        {
-                            let flags = (key >> 32) as u32;
-                            return QuickOrGot::Quick(
-                                Quick { index, texture: flags & TEXTURE != 0, carried: false },
-                                n,
-                            );
-                        }
-                        let words = u64::from(r.generation) << 32 | u64::from(r.i);
-                        if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-                            touch(&e.used, now());
-                            return QuickOrGot::Got(Got::Staged(Taken {
-                                shows: Shows::Kept(kept),
-                                found: Found::Table,
-                                made: false,
-                            }));
-                        }
+                    if let Some(taken) = take_carried(&c) {
+                        return QuickOrGot::Got(Got::Staged(taken));
                     }
-                    return QuickOrGot::Got(take_entry_resolved(r, e, i, generation, true));
                 }
+                QuickOrGot::Got(take_placed_at(r.i, r.generation, true, frame_now))
             }
-            QuickOrGot::Got(take_placed(r.i, r.generation, true))
-        }
+        },
+        MIP => match r.carried[3] {
+            ENTRY => take_or_quick_entry(r, frame_now, is_named),
+            _ => QuickOrGot::Got(take_placed_at(r.i, r.generation, true, frame_now)),
+        },
         _ => QuickOrGot::Got(Got::Gone),
     }
+}
+
+fn take_or_quick_entry(r: &Record, frame_now: u64, is_named: impl Fn(usize) -> bool) -> QuickOrGot {
+    let [i, generation, hi, _, check] = r.carried;
+    if check != 0 && hi == 0 && entry_words(r, i, generation)[4] == check
+        && let Some(e) = PLACED_TABLE.made(i)
+    {
+        let key = e.key.load(Acquire);
+        if answers(key, generation) {
+            let index = key as u32;
+            if let Some(n) = numbered(index)
+                && is_named(n)
+            {
+                let flags = (key >> 32) as u32;
+                return QuickOrGot::Quick(
+                    Quick { index, texture: flags & TEXTURE != 0, carried: false },
+                    n,
+                );
+            }
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+                touch(&e.used, frame_now);
+                return QuickOrGot::Got(Got::Staged(Taken {
+                    shows: Shows::Kept(kept),
+                    found: Found::Table,
+                    made: false,
+                }));
+            }
+        }
+        return QuickOrGot::Got(take_entry_resolved_at(r, e, i, generation, true, frame_now));
+    }
+    QuickOrGot::Got(take_placed_at(r.i, r.generation, true, frame_now))
 }
 
 /// The staged view of placed record `r`, which carries no slot of a view of
@@ -1848,8 +1850,11 @@ fn take_entry(r: &Record, make: bool) -> Got {
 }
 
 fn take_entry_resolved(r: &Record, e: &Entry, i: u32, generation: u32, make: bool) -> Got {
+    take_entry_resolved_at(r, e, i, generation, make, now())
+}
+
+fn take_entry_resolved_at(r: &Record, e: &Entry, i: u32, generation: u32, make: bool, now: u64) -> Got {
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
@@ -1866,7 +1871,7 @@ fn take_entry_resolved(r: &Record, e: &Entry, i: u32, generation: u32, make: boo
     if e.generation.load(Acquire) != generation {
         drop(held);
         count(N::NamedGone);
-        return take_placed(r.i, r.generation, make);
+        return take_placed_at(r.i, r.generation, make, now);
     }
     if !make {
         return Got::Gone;
@@ -1933,6 +1938,10 @@ fn is_other(view: &View) -> bool {
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
+    take_placed_at(i, generation, make, now())
+}
+
+fn take_placed_at(i: u32, generation: u32, make: bool, now: u64) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
     let framed = with_mine(|m| {
         m.begin();
@@ -1972,7 +1981,6 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
-    let now = now();
     let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
