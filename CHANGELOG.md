@@ -3,6 +3,57 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 14A] – 2026-12-19
+
+Added 11 optimized native SM 6.6 HLSL compute shader rebuilds (`usable=97 refused=0`, zero shader-cache invalidation, zero visual compromise).
+
+### Added / Changed
+- Rebuilt 15 of the heaviest unreplaced compute shaders via `dxil-spirv` + `spirv-cross` SM 6.6 + DXC `-O3` (`ResourceDescriptorHeap` & raw `t252`/`t253` restoration, `Load2/Load3/Load4` coalescing, promoted narrowed RMW `RWTexture<float>` → `<float4>`, `[WaveSize(64)]` on `f0c91b4d`, stripped `precise` & legacy muls).
+- Kept **11 winning shaders** after GPU `v2diff` verification on the RX 6800 XT and live Porch screenshot audit; pruned 4 slower candidates (`39f0e9ae`, `44dfb4c9`, `57724872`, `34fb51b8`):
+  - `776d835da5ffa646` (#1 compute): `0.883 -> 0.788 ms` (`-0.095 ms`, `-10.8%`) + city twin `87df99711607dd60`
+  - `8cb27ccf2d50c606`: `0.205 -> 0.161 ms` (`-0.044 ms`, `-21.5%`)
+  - `940c2635dc1312f4`: `0.229 -> 0.191 ms` (`-0.038 ms`, `-16.6%`)
+  - `2dc364df5d3278b8`: `0.309 -> 0.281 ms` (`-0.028 ms`, `-9.1%`)
+  - `f0c91b4d2578f5bf` (`WaveSize(64)`): `0.148 -> 0.121 ms` (`-0.027 ms`, `-18.2%`)
+  - `230256e20bfd61ab`: `0.171 -> 0.160 ms` (`-0.011 ms`, `-6.7%`)
+  - `46539424133f9b74`: `0.117 -> 0.110 ms` (`-0.007 ms`, `-6.0%`)
+  - `a53a7977fe762268`: `0.132 -> 0.127 ms` (`-0.005 ms`, `-3.4%`)
+  - `982f3cccd5c04294`: `0.126 -> 0.125 ms` (`-0.001 ms`, `-0.8%`)
+  - `3d547602bdedb4eb`: `0.114 -> <0.110 ms` (dropped off top list)
+
+### Verified Numbers (Porch, `1920x1080`, FSR `3.1.6` Native AA, DoF/heat haze off, `6,464` draws)
+- `w14a-porch-cardtimes-v2` vs `w13-porch-cardtimes`: graphics queue `21.62 -> 21.52 ms`, 9 visible rebuilt shaders `-0.256 ms/frame`, `0` errors.
+- `w14a-porch-bench` vs `w13-porch-bench`: `22.73 ms` (`44.00 FPS`) → `22.53 ms` (`44.39 FPS`), `0` errors.
+- Porch visual capture (`frame-3504.png`, `frame-3824.png`): clean reflections, water, sky, palms, shadows, and HUD; zero NaN/flash artifacts.
+
+## [Wave 13] – 2026-12-19
+
+`psl-v14` PGO (`fat-LTO`, `x86-64-v3`), zero shader-cache invalidation, `usable=86 refused=0`.
+
+### Added / Changed
+- **Track 13A (`apps/vivivi`, `crates/vivivi-game`):** VBAP v2 (32-slot aligned cache, MRU slot-0, 2× unroll + hoisted AVX2 accum) plus **14 `GO` detours and 5 in-place byte patches** across audio (9), jobs (5), and small helpers (5) for `b99f876b74d4a77f`.
+- **Track 13B-1 (`safecopy`, `heapfeed`, `dsp`):** rewritten AVX2 in-place reader, diagnostics-gated `heapfeed` counters (512 batch) + 32 KiB hierarchical coarse locks (`COARSE_SHIFT=6`, 128 locks in L1D), tile-major `[32][P][64]` DSP convolution + fused AVX2 FFT stages.
+- **Track 13B-2 (`draw`, `stage`, `host`, `barriers`):** 32 B `CompactRecords`, read-only AVX2 carry fast path, hoisted scratch/`frame_now`, cached `staged_heap`, dirty clear guard, COM reaper offload, hard 3 ms `z_texsend` budget clamp, and `LAYOUT_DEPTH_STENCIL_READ` barrier sync/access fix.
+- **Track 13C (`shaders/replace`):** optimized 19 existing compute HLSL shaders (dead `groupshared` & multi-`RayQuery` cleanup, `6d7fe774` handle/`uvScale`/`spvTextureSize` hoisting, `2561af95` native RDNA 2 `[WaveSize(64)]` removing 7 barriers; `-8,772 B` DXIL, all validated).
+
+### Verified Numbers (Porch, `1920x1080`, FSR `3.1.6` Native AA, DoF/heat haze off, `6,464` draws)
+- `w13-porch-cardtimes` vs `w12-cardtimes`: `37.72 FPS` (`26.51 ms`) → **`43.04 FPS` (`23.23 ms`)**, p99 `30.34 -> 26.73 ms`, p99.9 `32.02 -> 27.57 ms`, gfx queue `22.29 -> 21.62 ms`, blocking waits `4.24 -> 1.13 ms`, `FEED_DIRECT` lock wait `82 us` med (tuned from `249 us` at `COARSE_SHIFT=8`), `0` errors.
+- `w13-porch-bench`: `22.73 ms` (`44.00 FPS`, `6,464` draws), p95 `24.84 ms`, p99 `25.97 ms`, p99.9 `26.81 ms`, `0` errors.
+- `w13-hdr10`: HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) active, promoted `R10G10B10A2` game plane, `0` errors.
+
+## [Wave 12] – 2026-12-19
+
+CPU, streaming, native audio/hash hooks, full DoF & heat-haze toggles, barrier narrowing, and HDR10 plane-order fix (zero shader-cache invalidation, `~36–37 s` warm load).
+
+### Added / Changed
+- **CPU & streaming:** `8,192 × 512 B` cache-line-aligned futex `PaddedStripeLock`, `8 KiB` stripe batching, asymmetric epoch `CARDS_OWN` via `FlushProcessWriteBuffers()`, adjacent `.dat` read coalescing (`<=16` reqs / `<=512 KiB` span / `<=64 KiB` gap), 2-hit `ChunkCache` admission filter, `take_paced` `max_unmade` cap eliminating mid-drive `texmake` bursts, and zero-Arc/TLS descriptor fast paths.
+- **Native game hooks:** AVX2 8-wide SoA VBAP (`title+0x04da09d0`, `0x04da0750`), AVX2+FMA 36-ch Ambisonics matvec (`title+0x04d9e570`), and fast-mod/inline Murmur3 hash lookups (`title+0x04f0ec80`, `0x04f0ed60`, `0x04f0ec00`).
+- **GPU & settings:** full DoF skip (`depth_of_field = off`) + clean `AwareResolve` twin swaps, live `heat_haze = off` toggle in `settings.ini` (skip mask passes & swap diffusion compute to clean twin), and narrowed `barriers::around` post-copy sync/access.
+- **HDR10:** `queue.rs` promotes the `R10G10B10A2` game plane ahead of the SDR UI plane under HDR output; `planes.rs` fixes premultiplied-alpha PQ UI blending.
+
+### Verified Live Numbers
+- **Live city drive:** `29.87 FPS`, `33.34 ms` med, `p99 = 38.41 ms`, `p99.9 = 43.36 ms`, `99.5% <= 40 ms`, `texmake 0.00 ms`, `card_busy 25.45 ms` med, `0` errors.
+
 ## [Wave 11.1] – 2026-12-17
 
 `psl-v14` PGO (`fat-LTO`, `x86-64-v3`), zero shader-cache invalidation (`~39 s` warm load), `usable=86 refused=0`.
