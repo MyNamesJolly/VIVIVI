@@ -134,19 +134,17 @@ set "VIVIVI_TRANSLATE_EXTRA_THREADS=4"
 
 ---
 
-## Quick Start
+## Quick Start (Ready-to-Launch Release Folder)
 
-> **Important:** Do **not** run `vivivi.exe` in an empty folder. Place `vivivi.exe` inside **`VIVIVI\bin\`** alongside `dlss\`, `fsr\`, and **`shader-replace\`** (all 86 `.dxil` files).
+Download the pre-built release archive from **[GitHub Releases (`VIVIVI-Wave11.1-win64.zip`)](https://github.com/MyNamesJolly/VIVIVI/releases/latest)** — it already includes `vivivi.exe`, all 86 compiled `shader-replace\` DXILs, FSR 3.1/4 DLLs, SDL3, D3D12 Agility SDK, and pre-tuned launchers.
 
-1. Extract the base VIVIVI runtime folder and replace `VIVIVI\bin\vivivi.exe` and `VIVIVI\bin\shader-replace\*` with your build.
-2. Run `configure.cmd` and select your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files).
-3. **NVIDIA GPUs:** Set Shader Heap once from **Admin PowerShell**:
-   ```powershell
-   & "C:\path\to\VIVIVI\bin\vivivi.exe" nv-profile --mb 2048
-   ```
-   *(Use `--mb 1024` for 8 GB cards.)*
-4. **Laptops / iGPUs:** Set `VIVIVI\bin\vivivi.exe` to **High Performance** in Windows Graphics Settings.
-5. Launch via `series-s.cmd` (8–12 GB VRAM) or `series-x.cmd` (16 GB+ VRAM). Wait for shader/pipeline compilation to hit 100% before input unlocks.
+> **Important:** Do **not** run `bin\vivivi.exe` by itself. Extract the entire folder and launch through the `.cmd` scripts.
+
+1. **Extract** `VIVIVI-Wave11.1-win64.zip` anywhere (e.g. `C:\VIVIVI\`).
+2. Double-click **`configure.cmd`** and select your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files).
+3. **NVIDIA GPUs (first time):** Right-click **`nv-profile.cmd`** → **Run as administrator** to raise the D3D12 shader heap (`2048 MB` for 12 GB+ VRAM, `1024 MB` for 8–10 GB).
+4. **Laptops / iGPUs:** Set `bin\vivivi.exe` to **High Performance** in Windows Graphics Settings.
+5. Double-click **`series-x.cmd`** (16 GB+ VRAM) or **`series-s.cmd`** (8–12 GB VRAM). Wait for shader/pipeline compilation to hit 100% on first launch before input unlocks. Edit **`options.ini`** in Notepad to change resolution, window mode, upscaler, FSR version, controls, or frame-rate cap.
 
 ### Bug Reports
 Generate a sanitized log zip (Windows username automatically stripped):
