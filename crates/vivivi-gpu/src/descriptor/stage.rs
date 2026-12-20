@@ -2493,7 +2493,6 @@ pub(crate) fn sweep() {
     let now = frame + 1;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         let mut gone: Vec<Ended> = Vec::new();
-        let mut unrange: Vec<u32> = Vec::new();
         for (p, page) in table.0.iter().enumerate() {
             if p % SWEEP_SLICES != slice {
                 continue;
@@ -2524,24 +2523,9 @@ pub(crate) fn sweep() {
                     count(let_go);
                     gone.push(Ended::Kept(kept));
                 }
-                unrange.push((p * PAGE + n) as u32);
-            }
-        }
-        if !unrange.is_empty()
-            && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            for id in unrange {
-                let p = id as usize / PAGE;
-                let n = id as usize % PAGE;
-                if let Some(page) = table.0[p].get() {
-                    let e = &page[n];
-                    // Only remove if not reclaimed and re-inserted since dropping `e.kept`
-                    // (a new making calls `ranged.insert`, which replaces any old range).
-                    if let Ok(_held) = e.kept.try_lock()
-                        && e.key.load(Acquire) == 0
-                    {
-                        ranged.remove(id);
-                    }
+                // Under the entry's lock: a making of it inserts its range so.
+                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    ranged.remove((p * PAGE + n) as u32);
                 }
             }
         }

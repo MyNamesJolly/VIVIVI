@@ -1400,8 +1400,6 @@ struct Built {
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
     bytes: Vec<TableSlot>,
-    /// Bit `i` is set iff `entries[i]` (`i < 64`) is a `stage::BYTES` fed-heap byte view.
-    bytes_mask: u64,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -1617,8 +1615,6 @@ struct CachedList {
     words: Vec<u32>,
     at: Vec<u16>,
     bytes: Vec<TableSlot>,
-    /// Bit `i` is set iff `entries[i]` (`i < 64`) is a `stage::BYTES` fed-heap byte view.
-    bytes_mask: u64,
     chunk: usize,
     offset: u64,
     counts: Counts,
@@ -1768,7 +1764,6 @@ impl TableCache {
         c.at.extend_from_slice(&built.at);
         c.bytes.clear();
         c.bytes.extend_from_slice(&built.bytes);
-        c.bytes_mask = built.bytes_mask;
         (c.chunk, c.offset, c.counts) = (built.chunk, built.offset, now);
         c.has_staged = has_staged;
         c.base_owed = base_owed;
@@ -1798,7 +1793,6 @@ impl Built {
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
         reuse_built_vec(&mut self.bytes);
-        self.bytes_mask = 0;
         self.records.reuse();
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
@@ -6906,6 +6900,7 @@ impl State {
             let same_layout = from_before
                 && built.records.len() == built.entries.len()
                 && sized_for(built.count, built.words.len(), built.at.len());
+            let mut carried_with_owed = false;
             #[cfg(not(feature = "diagnostics"))]
             if same_layout
                 && moved_same
@@ -6923,121 +6918,113 @@ impl State {
                     tablefill::add(N::CarriesInPlace, 1);
                     return Some(());
                 }
-                // Incremental carry: update only the changed entries in place,
-                // including in tables that contain static fed-heap `BYTES` views.
-                // When `(diff_mask & built.bytes_mask) == 0` and no changed slot
-                // becomes a `BYTES` view, `built.bytes` stays untouched; otherwise
-                // it is rebuilt in `entries` order from `new_bytes_mask`
-                // (`records_diff_mask` guarantees `entries.len() <= 64`).
-                let mut diff = diff_mask;
-                let mut bytes_dirty = (diff_mask & built.bytes_mask) != 0;
-                let mut new_bytes_mask = built.bytes_mask & !diff_mask;
-                let mut changed = false;
-                let mut all_carryable = true;
-                let mut new_owed = 0u32;
-                let mut owed_words_ready = false;
-                while diff != 0 {
-                    let i = diff.trailing_zeros() as usize;
-                    diff &= diff - 1;
-                    let e = built.entries[i];
-                    let k = e & tablefill::INDEX;
-                    let ku = k as usize;
-                    // SAFETY: `records_diff_mask` verified `k < in_heap`.
-                    let raw = unsafe { (handle(k) as *const [u64; 4]).read_unaligned() };
-                    let record = Some(raw);
-                    anew += 1;
-                    anew_read += u64::from(counted && reads.has(k));
-                    let staged = crate::descriptor::staged_record_from_raw(raw);
-                    let mut is_bytes_entry = false;
-                    let entry = match staged.as_ref() {
-                        Some(r) if r.carried[3] == crate::descriptor::stage::BYTES => {
-                            match self.bytes_word_of_cached(list, host, heap_key, r) {
-                                Some(word) => {
-                                    is_bytes_entry = true;
-                                    new_bytes_mask |= 1u64 << i;
-                                    bytes_dirty = true;
-                                    Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                // Incremental carry: update only the changed entries in place
+                // when `built.bytes` is empty (so `built.bytes` stays strictly
+                // in `entries` order without scanning/rebuilding). Any entry
+                // that becomes a bytes entry is pushed in ascending `i` order
+                // because `trailing_zeros()` visits set bits in order.
+                if built.bytes.is_empty() {
+                    let mut diff = diff_mask;
+                    let mut changed = false;
+                    let mut all_carryable = true;
+                    let mut new_owed = 0u32;
+                    let mut owed_words_ready = false;
+                    while diff != 0 {
+                        let i = diff.trailing_zeros() as usize;
+                        diff &= diff - 1;
+                        let e = built.entries[i];
+                        let k = e & tablefill::INDEX;
+                        let ku = k as usize;
+                        let slot = k as TableSlot;
+                        // SAFETY: `records_diff_mask` verified `k < in_heap`.
+                        let raw = unsafe { (handle(k) as *const [u64; 4]).read_unaligned() };
+                        let record = Some(raw);
+                        anew += 1;
+                        anew_read += u64::from(counted && reads.has(k));
+                        let staged = crate::descriptor::staged_record_from_raw(raw);
+                        let mut is_bytes_entry = false;
+                        let entry = match staged.as_ref() {
+                            Some(r) if r.carried[3] == crate::descriptor::stage::BYTES => {
+                                match self.bytes_word_of_cached(list, host, heap_key, r) {
+                                    Some(word) => {
+                                        is_bytes_entry = true;
+                                        built.bytes.push(slot);
+                                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                                    }
+                                    None => self.list_entry_of(
+                                        list,
+                                        Some(first + k),
+                                        staged,
+                                        host,
+                                        heap_key,
+                                        staged_here,
+                                        frame_now,
+                                        handle(k),
+                                        entry_kind(e),
+                                        reads.has(k),
+                                        None,
+                                    )?,
                                 }
-                                None => self.list_entry_of(
-                                    list,
-                                    Some(first + k),
-                                    staged,
-                                    host,
-                                    heap_key,
-                                    staged_here,
-                                    frame_now,
-                                    handle(k),
-                                    entry_kind(e),
-                                    reads.has(k),
-                                    None,
-                                )?,
                             }
+                            _ => self.list_entry_of(
+                                list,
+                                Some(first + k),
+                                staged,
+                                host,
+                                heap_key,
+                                staged_here,
+                                frame_now,
+                                handle(k),
+                                entry_kind(e),
+                                reads.has(k),
+                                None,
+                            )?,
+                        };
+                        let entry_carryable = match entry.own {
+                            Own::None => true,
+                            Own::Place => is_bytes_entry || entry.word & vivivi_shader::emit::CONSTANTS_IN_HEAP != 0,
+                            Own::View | Own::Refused => false,
+                        };
+                        all_carryable &= entry_carryable;
+                        changed |= entry.word != built.words[ku];
+                        built.words[ku] = entry.word;
+                        built.at[ku] = i as u16 + 1;
+                        built.records.set(i, record);
+                        let new_e = walked(e, &entry);
+                        built.entries[i] = new_e;
+                        if new_e & OWED != 0 {
+                            if !owed_words_ready {
+                                built.owing.clear();
+                                built.owing.resize(built.words.len().div_ceil(64), 0);
+                                owed_words_ready = true;
+                            }
+                            built.owing[ku / 64] |= 1 << (ku % 64);
+                            new_owed += 1;
                         }
-                        _ => self.list_entry_of(
-                            list,
-                            Some(first + k),
-                            staged,
-                            host,
-                            heap_key,
-                            staged_here,
-                            frame_now,
-                            handle(k),
-                            entry_kind(e),
-                            reads.has(k),
-                            None,
-                        )?,
-                    };
-                    let entry_carryable = match entry.own {
-                        Own::None => true,
-                        Own::Place => is_bytes_entry || entry.word & vivivi_shader::emit::CONSTANTS_IN_HEAP != 0,
-                        Own::View | Own::Refused => false,
-                    };
-                    all_carryable &= entry_carryable;
-                    changed |= entry.word != built.words[ku];
-                    built.words[ku] = entry.word;
-                    built.at[ku] = i as u16 + 1;
-                    built.records.set(i, record);
-                    let new_e = walked(e, &entry);
-                    built.entries[i] = new_e;
-                    if new_e & OWED != 0 {
-                        if !owed_words_ready {
-                            built.owing.clear();
-                            built.owing.resize(built.words.len().div_ceil(64), 0);
-                            owed_words_ready = true;
-                        }
-                        built.owing[ku / 64] |= 1 << (ku % 64);
-                        new_owed += 1;
                     }
-                }
-                if bytes_dirty {
-                    built.bytes_mask = new_bytes_mask;
-                    built.bytes.clear();
-                    let mut bm = new_bytes_mask;
-                    while bm != 0 {
-                        let i = bm.trailing_zeros() as usize;
-                        bm &= bm - 1;
-                        built.bytes.push((built.entries[i] & tablefill::INDEX) as TableSlot);
+                    built.all_carryable = all_carryable;
+                    built.owed = new_owed;
+                    if changed {
+                        (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
                     }
+                    built.made = true;
+                    built.found.clear();
+                    tablefill::add(N::Carries, 1);
+                    tablefill::add(N::Carried, (built.entries.len() as u64).saturating_sub(anew));
+                    tablefill::add(N::Anew, anew);
+                    tablefill::add(N::AnewRead, anew_read);
+                    tablefill::add(N::CarriesInPlace, u64::from(!changed));
+                    tablefill::add(N::Entries, built.entries.len() as u64);
+                    tablefill::add(N::Bytes, built.bytes.len() as u64);
+                    if new_owed == 0 {
+                        return Some(());
+                    }
+                    carried_with_owed = true;
                 }
-                built.all_carryable = all_carryable;
-                built.owed = new_owed;
-                if changed {
-                    (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
-                }
-                built.made = true;
-                built.found.clear();
-                tablefill::add(N::Carries, 1);
-                tablefill::add(N::Carried, (built.entries.len() as u64).saturating_sub(anew));
-                tablefill::add(N::Anew, anew);
-                tablefill::add(N::AnewRead, anew_read);
-                tablefill::add(N::CarriesInPlace, u64::from(!changed));
-                tablefill::add(N::Entries, built.entries.len() as u64);
-                tablefill::add(N::Bytes, built.bytes.len() as u64);
-                return Some(());
             }
+            if !carried_with_owed {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.bytes.clear();
-            built.bytes_mask = 0;
             let count = if same_layout {
                 built.count
             } else {
@@ -7081,7 +7068,6 @@ impl State {
                         built.at.extend_from_slice(&c.at);
                         built.bytes.clear();
                         built.bytes.extend_from_slice(&c.bytes);
-                        built.bytes_mask = c.bytes_mask;
                         built.records.copy_from(&c.records);
                         built.all_carryable = built.records.all_present();
                         (built.chunk, built.offset) = (c.chunk, c.offset);
@@ -7197,9 +7183,6 @@ impl State {
                         }
                         if was_bytes {
                             built.bytes.push(slot);
-                            if i < 64 {
-                                built.bytes_mask |= 1u64 << i;
-                            }
                         }
                         carried += 1;
                         continue;
@@ -7225,9 +7208,6 @@ impl State {
                             Some(word) => {
                                 is_bytes_entry = true;
                                 built.bytes.push(slot);
-                                if i < 64 {
-                                    built.bytes_mask |= 1u64 << i;
-                                }
                                 Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                             }
                             None => self.list_entry_of(
@@ -7310,6 +7290,7 @@ impl State {
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
+            }
             }
         }
         if built.counts.moved != now.moved {

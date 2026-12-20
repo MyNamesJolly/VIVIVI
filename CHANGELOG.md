@@ -3,6 +3,15 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 17.1] – 2026-12-20
+
+Correctness hotfix for Wave 17 lighting/shadow glitches and corrupted indirect buffers caught during live driving (`0` errors, `58/58` heapcheck `0` diffs, `0` indirect-execution drops, `0` dynamic slot warnings, `12/12` Wave 17D hooks active).
+
+### Fixed
+- **`crates/vivivi-gpu/src/host.rs` (`HostList::run_deferred`):** restored unconditional `batch.flush_one(shadow)` (when `batch.has(shadow)`) + `shadow.writing(addr, length)` on `Step::GpuWrite` while keeping `declared_writes`/`declared_list` dedup for `card_before`; restored `batch.title_written()` on `Step::Copy` before `copy_mapped` + `watch::wrote` (fixes stale CPU refreshes / unaligned overlap skips before page-closing writes).
+- **`crates/vivivi-gpu/src/draw.rs` (`State::stand`):** removed `bytes_mask` and restored the `&& built.bytes.is_empty()` guard on the incremental carry fast path (preventing `kept: None` corruption on tables with fed-heap `BYTES` views), and fixed `State::stand` to fall through to the owed-work loop when `new_owed > 0` instead of returning early.
+- **`crates/vivivi-gpu/src/descriptor/stage.rs` (`stage::sweep`):** restored `ranged.remove(...)` while holding `e.kept` so contended sweeps cannot leave stale entries in `RANGED` (keeping `gone` + `retire_all`).
+
 ## [Wave 17] – 2026-12-19
 
 12 native game CPU detours/patches, passive `heapfeed` coarse-lock waiting, adaptive SDL `gameinput`, inlined/AVX2 Opus+CELT, specialized APU resampler, direct uncompressed DirectStorage reads, `Built::bytes_mask`, `pipeline_flags`, host submission deduplication & descriptor batching (zero shader-cache invalidation, `usable=97 refused=0`, FSR `4.1.2` Native AA, HDR10 active, `0` errors).

@@ -13251,11 +13251,7 @@ impl HostList {
                             crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
                             continue;
                         }
-                        if len > 0 {
-                            let p_from = dst & !4095usize;
-                            let p_to = dst.saturating_add(len).saturating_add(4095) & !4095usize;
-                            batch.flush_overlapping(p_from, p_to);
-                        }
+                        batch.title_written();
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                         let read = crate::safecopy::step();
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -13387,9 +13383,6 @@ impl HostList {
                         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
                         let addr = *address;
                         let length = *len;
-                        // Skip duplicate `GpuWrite` declarations on the same
-                        // `(shadow, addr, len)` in one submission: `Shadow::writing`
-                        // is idempotent for non-closed ranges.
                         if batch.declared_writes.insert((ptr, addr, length)) {
                             batch
                                 .declared_list
@@ -13397,21 +13390,19 @@ impl HostList {
                                 .or_insert_with(|| (shadow.clone(), Vec::new()))
                                 .1
                                 .push((addr, addr + length));
-                            // Flush this copy's pending refresh only when it
-                            // overlaps `[addr, addr + length)`.
-                            if batch.overlaps(shadow, addr, addr + length) {
-                                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
-                                batch.flush_one(shadow);
-                            }
-                            #[cfg(feature = "diagnostics")]
-                            let snapshot = std::time::Instant::now();
-                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                            shadow.writing(addr, length);
-                            #[cfg(feature = "diagnostics")]
-                            {
-                                add(C::GpuWrites, 1);
-                                add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
-                            }
+                        }
+                        if batch.has(shadow) {
+                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
+                            batch.flush_one(shadow);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        let snapshot = std::time::Instant::now();
+                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                        shadow.writing(addr, length);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            add(C::GpuWrites, 1);
+                            add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
                         }
                         continue;
                     }
@@ -13544,66 +13535,10 @@ impl Batch {
         let _ = ask;
     }
 
-    /// Whether a refresh of `shadow`'s copy overlaps `[from, to)`.
-    fn overlaps(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) -> bool {
-        if from >= to {
-            return false;
-        }
+    /// Whether a refresh of `shadow`'s copy is gathered.
+    fn has(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = if self.last.0 == key {
-            Some(self.last.1)
-        } else {
-            self.index.get(&key).copied()
-        };
-        let Some(at) = at else {
-            return false;
-        };
-        let g = &self.refreshes[at];
-        if g.from <= g.to && g.from < to && g.to > from {
-            return true;
-        }
-        g.exact.iter().any(|&(a, b)| a < to && b > from)
-    }
-
-    /// Before a `Step::Copy` writes title memory `[from, to)` (page-aligned):
-    /// flushes only pending refreshes whose plain or exact range overlaps `[from, to)`.
-    fn flush_overlapping(&mut self, from: usize, to: usize) {
-        if from >= to || self.refreshes.is_empty() {
-            return;
-        }
-        let mut to_flush: Vec<Gathered> = Vec::new();
-        let mut i = 0;
-        while i < self.refreshes.len() {
-            let g = &self.refreshes[i];
-            let hits = (g.from <= g.to && g.from < to && g.to > from)
-                || g.exact.iter().any(|&(a, b)| a < to && b > from);
-            if hits {
-                let removed = self.refreshes.swap_remove(i);
-                let removed_key = std::sync::Arc::as_ptr(&removed.shadow) as usize;
-                self.index.remove(&removed_key);
-                if let Some(moved) = self.refreshes.get(i) {
-                    self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, i);
-                }
-                to_flush.push(removed);
-            } else {
-                i += 1;
-            }
-        }
-        if to_flush.is_empty() {
-            return;
-        }
-        self.last = (0, 0);
-        if to_flush.len() >= WIDE_FROM {
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = to_flush
-                .into_iter()
-                .map(|g| Box::new(move || Self::update(g)) as Box<dyn FnOnce() + Send>)
-                .collect();
-            crate::shadow::wide_run(jobs);
-        } else {
-            for g in to_flush {
-                Self::update(g);
-            }
-        }
+        self.last.0 == key || self.index.contains_key(&key)
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
