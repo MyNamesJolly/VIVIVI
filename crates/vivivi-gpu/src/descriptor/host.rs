@@ -91,14 +91,19 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Lock-free 1-bit-per-slot membership matching `kept[index].is_some()`.
+    /// (~125 KiB for 1M slots.) Lets `keep(index, None)` skip locking the cold
+    /// `kept[index]` mutex when the slot already holds no resource.
+    /// Every set/clear happens while holding `kept[index]` with Release; reads
+    /// use Acquire.
+    has_kept: Box<[std::sync::atomic::AtomicU64]>,
     /// True once any dynamic slot (`index >= dynamic_base`) has ever stored a
     /// resource in `kept`. Dynamic slots held by lists keep their resources on
     /// the list instead, so when false `HostHeap::release` skips locking
     /// `kept[index]` for every freed slot.
     dynamic_kept: std::sync::atomic::AtomicBool,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Dynamic slot bitset allocator (16 KiB for 131,072 slots vs 128 KiB `Vec<bool>`).
+    next: Mutex<DynamicSlots>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -138,6 +143,180 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// Compact bitset allocator for dynamic descriptor slots (`HostHeap::next`).
+/// Bit = 1 means taken; bit = 0 means free. Trailing padding bits past `len`
+/// in the last word are kept set to 1 so scans never allocate out of bounds.
+struct DynamicSlots {
+    next_word: usize,
+    bits: Box<[u64]>,
+    /// Word indices hinted to contain at least one free bit (for O(1) `n == 1` alloc).
+    free_blocks: Vec<u32>,
+    len: usize,
+}
+
+impl DynamicSlots {
+    fn new(dynamic: u32, fixed: u32) -> Self {
+        let len = dynamic as usize;
+        let words = len.div_ceil(64);
+        let mut bits = vec![0u64; words].into_boxed_slice();
+        for at in 0..(fixed as usize).min(len) {
+            bits[at >> 6] |= 1u64 << (at & 63);
+        }
+        if let Some(last) = bits.last_mut() {
+            let rem = len & 63;
+            if rem != 0 {
+                *last |= !((1u64 << rem) - 1);
+            }
+        }
+        let mut free_blocks = Vec::with_capacity(words);
+        for w in (0..words).rev() {
+            if bits[w] != u64::MAX {
+                free_blocks.push(w as u32);
+            }
+        }
+        Self { next_word: 0, bits, free_blocks, len }
+    }
+
+    #[inline]
+    fn set_range(&mut self, first: usize, n: usize) {
+        let mut idx = first;
+        let mut rem = n;
+        while rem > 0 {
+            let w = idx >> 6;
+            let b = idx & 63;
+            let take = (64 - b).min(rem);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << b };
+            self.bits[w] |= mask;
+            idx += take;
+            rem -= take;
+        }
+    }
+
+    /// Scans `range` of words for `n` contiguous free (0) bits.
+    fn scan_words(&self, range: std::ops::Range<usize>, n: usize) -> Option<usize> {
+        let mut run = 0usize;
+        let mut run_start = 0usize;
+        for w in range {
+            let word = self.bits[w];
+            if word == u64::MAX {
+                run = 0;
+                continue;
+            }
+            if word == 0 {
+                if run == 0 {
+                    run_start = w * 64;
+                }
+                run += 64;
+                if run >= n && run_start + n <= self.len {
+                    return Some(run_start);
+                }
+                continue;
+            }
+            let mut bit = 0usize;
+            while bit < 64 {
+                let shifted = word >> bit;
+                if shifted == 0 {
+                    if run == 0 {
+                        run_start = w * 64 + bit;
+                    }
+                    run += 64 - bit;
+                    if run >= n && run_start + n <= self.len {
+                        return Some(run_start);
+                    }
+                    break;
+                }
+                let ones = shifted.trailing_ones() as usize;
+                if ones > 0 {
+                    run = 0;
+                    bit += ones;
+                    if bit >= 64 {
+                        break;
+                    }
+                }
+                let zeros = (word >> bit).trailing_zeros() as usize;
+                if run == 0 {
+                    run_start = w * 64 + bit;
+                }
+                run += zeros;
+                if run >= n && run_start + n <= self.len {
+                    return Some(run_start);
+                }
+                bit += zeros;
+            }
+        }
+        None
+    }
+
+    fn alloc(&mut self, n: usize) -> Option<usize> {
+        let words = self.bits.len();
+        if words == 0 || n == 0 || n > self.len {
+            return None;
+        }
+        if n == 1 {
+            while let Some(w_idx) = self.free_blocks.pop() {
+                let w = w_idx as usize;
+                if let Some(word) = self.bits.get_mut(w)
+                    && *word != u64::MAX
+                {
+                    let b = word.trailing_ones() as usize;
+                    let first = w * 64 + b;
+                    if first < self.len {
+                        *word |= 1u64 << b;
+                        if *word != u64::MAX {
+                            self.free_blocks.push(w_idx);
+                        }
+                        self.next_word = ((first + 1) % self.len) >> 6;
+                        return Some(first);
+                    }
+                }
+            }
+            // Fallback word scan if freelist was drained.
+            let start = self.next_word.min(words - 1);
+            for w in (start..words).chain(0..start) {
+                if self.bits[w] != u64::MAX {
+                    let b = self.bits[w].trailing_ones() as usize;
+                    let first = w * 64 + b;
+                    if first < self.len {
+                        self.bits[w] |= 1u64 << b;
+                        if self.bits[w] != u64::MAX && self.free_blocks.len() < words {
+                            self.free_blocks.push(w as u32);
+                        }
+                        self.next_word = ((first + 1) % self.len) >> 6;
+                        return Some(first);
+                    }
+                }
+            }
+            return None;
+        }
+        let start = self.next_word.min(words - 1);
+        let found = self
+            .scan_words(start..words, n)
+            .or_else(|| (start > 0).then(|| self.scan_words(0..start, n)).flatten())
+            .or_else(|| (start > 0).then(|| self.scan_words(0..words, n)).flatten())?;
+        self.set_range(found, n);
+        self.next_word = ((found + n) % self.len) >> 6;
+        Some(found)
+    }
+
+    #[inline]
+    fn free_slot(&mut self, slot: usize) -> bool {
+        let w = slot >> 6;
+        let bit = 1u64 << (slot & 63);
+        let Some(word) = self.bits.get_mut(w) else {
+            return false;
+        };
+        if (*word & bit) == 0 {
+            return false;
+        }
+        let was_full = *word == u64::MAX;
+        *word &= !bit;
+        if was_full && self.free_blocks.len() < self.bits.len() {
+            self.free_blocks.push(w as u32);
+        }
+        true
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -217,6 +396,61 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         _ => 0,
     };
     (Some(elem_stride), kind)
+}
+
+/// Fused single-decode version of `view_stride_and_kind` + `null_kind_for` for
+/// `note_written_buffer`.
+fn view_stride_kind_and_null(view: &View) -> (Option<u32>, u32, u8) {
+    use vivivi_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match view {
+        View::Placed(unordered, resource, d) if resource[0] == 1 => {
+            let Some(words): Option<&[u32; 10]> = d[..10].try_into().ok() else {
+                return (None, 0, NULL_KIND_OTHER);
+            };
+            let (stride, raw, format, null_kind) = if *unordered {
+                let desc = uav_desc(words);
+                // SAFETY: buffer view's union member.
+                let b = unsafe { desc.Anonymous.Buffer };
+                let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+                let format = desc.Format.0 as u32;
+                let is_raw_null = !(b.StructureByteStride == 0 && !raw && format != 0);
+                let nk = if is_raw_null {
+                    NULL_KIND_BUF_UAV_RAW
+                } else {
+                    let uf = if d[0] == 0 { resource[8] } else { d[0] };
+                    if null_uav_format((uf != 0).then_some(uf)) == DXGI_FORMAT_R32_FLOAT {
+                        NULL_KIND_BUF_UAV_FLOAT
+                    } else {
+                        NULL_KIND_BUF_UAV
+                    }
+                };
+                (b.StructureByteStride, raw, format, nk)
+            } else {
+                let desc = srv_desc(words);
+                // SAFETY: buffer view's union member.
+                let b = unsafe { desc.Anonymous.Buffer };
+                let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+                (b.StructureByteStride, raw, desc.Format.0 as u32, NULL_KIND_BUF_SRV)
+            };
+            let elem_stride = if stride > 0 {
+                stride
+            } else if raw {
+                1
+            } else {
+                crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+            };
+            let kind = match (stride, raw, format) {
+                (0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) => VIEW_INTEGER,
+                (0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) => VIEW_INTEGER | VIEW_SIGNED,
+                _ => 0,
+            };
+            (Some(elem_stride), kind, null_kind)
+        }
+        _ => {
+            let (stride, kind) = view_stride_and_kind(view);
+            (stride, kind, null_kind_for(view))
+        }
+    }
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -550,11 +784,14 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            has_kept: (0..(slots_end as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1029,27 +1266,10 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { guard.alloc(n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1066,11 +1286,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
 
@@ -1218,9 +1436,10 @@ impl HostHeap {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
-        });
+        let shows = self.has_kept_bit(index)
+            && self.kept.get(index as usize).is_some_and(|k| {
+                k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
+            });
         if !shows {
             return false;
         }
@@ -1247,11 +1466,12 @@ impl HostHeap {
             return [0, 0];
         }
         let shows = |index: usize| {
-            self.kept[index]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(|r| gone.contains(&(r.as_raw() as usize)))
+            self.has_kept_bit(index as u32)
+                && self.kept[index]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|r| gone.contains(&(r.as_raw() as usize)))
         };
         let mut n = [0, 0];
         for index in 0..(self.count as usize).min(self.kept.len()) {
@@ -1277,7 +1497,35 @@ impl HostHeap {
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        self.has_kept_bit(index)
+            && self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    #[inline]
+    fn has_kept_bit(&self, index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        self.has_kept
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    #[inline]
+    fn set_kept_bit(&self, index: u32) {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if let Some(w) = self.has_kept.get(word) {
+            w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_kept_bit(&self, index: u32) {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if let Some(w) = self.has_kept.get(word) {
+            w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1303,7 +1551,7 @@ impl HostHeap {
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
-        let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let key = slot.swap(0, std::sync::atomic::Ordering::AcqRel);
         if key == 0 {
             return;
         }
@@ -1447,8 +1695,12 @@ impl HostHeap {
             }
             _ => {}
         }
-        let opt = crate::perf_flags::opt_view_mirror();
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
+        self.note_buffer_parsed(index, stride, kind);
+    }
+
+    fn note_buffer_parsed(&self, index: u32, stride: Option<u32>, kind: u32) {
+        let opt = crate::perf_flags::opt_view_mirror();
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off. Written only where
@@ -1518,19 +1770,21 @@ impl HostHeap {
                     continue;
                 };
                 let end = at.saturating_add(n).min(self.dynamic) as usize;
-                if let Some(slots) = guard.1.get_mut(at as usize..end) {
-                    for (i, taken) in slots.iter_mut().enumerate() {
-                        if !*taken {
-                            continue;
-                        }
-                        total_given += 1;
-                        let index = (self.dynamic_base as usize).saturating_add(at as usize + i);
-                        if let Some(slot) = kept.get(index)
-                            && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        {
+                for slot in at as usize..end {
+                    if !guard.free_slot(slot) {
+                        continue;
+                    }
+                    total_given += 1;
+                    let index = (self.dynamic_base as usize).saturating_add(slot);
+                    if !kept.is_empty()
+                        && self.has_kept_bit(index as u32)
+                        && let Some(kept_slot) = kept.get(index)
+                    {
+                        let mut k = kept_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(resource) = k.take() {
                             old.push(resource);
                         }
-                        *taken = false;
+                        self.clear_kept_bit(index as u32);
                     }
                 }
             }
@@ -1618,15 +1872,35 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if resource.is_none() {
+            // Fast path: skip locking the cold `kept[index]` mutex when the slot
+            // already holds no resource.
+            if !self.has_kept_bit(index) {
+                return;
+            }
+            if let Some(slot) = self.kept.get(index as usize) {
+                let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let old = kept.take();
+                self.clear_kept_bit(index);
+                drop(kept);
+                if let Some(old) = old {
+                    crate::host::retire_release(0, old);
+                }
+            }
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if resource.is_some() && index >= self.dynamic_base {
+        if index >= self.dynamic_base {
             self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.set_kept_bit(index);
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot; COM Release runs on the background reaper once done.
             if let Some(old) = old {
@@ -1652,6 +1926,7 @@ impl HostHeap {
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
             }
+            self.set_kept_bit(index);
             let old = kept.replace(resource.clone());
             drop(kept);
             // As in `keep`.
@@ -1828,8 +2103,11 @@ impl HostHeap {
         } else {
             crate::texevents::not_shown(handle);
         }
-        self.note_buffer(index, Some(view));
-        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+        let (stride, kind, wanted) = view_stride_kind_and_null(view);
+        if !self.sampler {
+            self.note_buffer_parsed(index, stride, kind);
+        }
+        self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "diagnostics")]
         {
             use crate::nullviews as n;
@@ -1838,7 +2116,6 @@ impl HostHeap {
         }
         let mut skip_keep_none = false;
         if !self.sampler {
-            let wanted = null_kind_for(view);
             if crate::perf_flags::opt_view_mirror()
                 && prev_made == 0
                 && wanted != NULL_KIND_OTHER
@@ -1916,6 +2193,27 @@ impl HostHeap {
                 );
             }
             return None;
+        }
+        // Optimistic lock-free pre-check before acquiring `stripe.lock()` and
+        // `view_at()` (`VIEWS.lock()`). Uses Acquire/Release paired with all
+        // stores to `self.made` and `self.is_buffer`.
+        if !again {
+            let prev = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+            if prev == 0 {
+                let [tag, _, _] = super::read_record::<3>(handle);
+                if tag != VIEW_TAG {
+                    let is_buf = !self.sampler && {
+                        let word = (index as usize) >> 6;
+                        let bit = 1u64 << (index & 63);
+                        self.is_buffer
+                            .get(word)
+                            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+                    };
+                    if !is_buf && (for_draw || !crate::texevents::any_held()) {
+                        return None;
+                    }
+                }
+            }
         }
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
         #[cfg(not(feature = "diagnostics"))]
@@ -2032,7 +2330,7 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -2074,7 +2372,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
-                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
+                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Release);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -2134,7 +2432,7 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Release);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -2169,7 +2467,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
-                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -2866,12 +3164,21 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
+    buffer_srv_found(address, len, desc, at).map(|(kept, shift, _)| (kept, shift))
+}
+
+fn buffer_srv_found(
+    address: u64,
+    len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, u32, crate::shadow::Found)> {
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
     let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift, shadow))
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -2905,31 +3212,47 @@ pub(super) enum NotFed {
 /// handle. The views the title makes at every draw are the raw ones of a
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
+#[inline]
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
-    let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
-    let desc_host = srv_desc(words);
-    // SAFETY: a buffer view's union member.
-    let b = unsafe { desc_host.Anonymous.Buffer };
+    // Direct word decoding matching `srv_desc` / `D3D12_SHADER_RESOURCE_VIEW_DESC`:
+    //   desc[0] = Format (`pc_format` is identity for UNKNOWN=0 and R32_TYPELESS=41)
+    //   desc[4..6] = Buffer.FirstElement (u64 LE)
+    //   desc[6] = Buffer.NumElements (u32)
+    //   desc[7] = Buffer.StructureByteStride (u32)
+    //   desc[8] = Buffer.Flags (u32)
     // As `buffer_srv_on` tells the untyped views it makes raw (`raw_window`).
-    let raw = desc_host.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    let structured = desc_host.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
-    if !raw && !structured {
+    let format = desc[0];
+    let stride = desc[7];
+    let flags = desc[8];
+    let element = if format == DXGI_FORMAT_R32_TYPELESS.0 as u32
+        && flags & D3D12_BUFFER_SRV_FLAG_RAW.0 as u32 != 0
+    {
+        if stride > 0 { u64::from(stride) } else { 4 }
+    } else if format == DXGI_FORMAT_UNKNOWN.0 as u32 && stride > 0 {
+        u64::from(stride)
+    } else {
         return Err(NotFed::Typed);
-    }
+    };
+    let first_element = u64::from(desc[4]) | u64::from(desc[5]) << 32;
+    let num_elements = u64::from(desc[6]);
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-    let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
-    let bytes = u64::from(b.NumElements) * element;
-    match u32::try_from(bytes) {
-        Ok(len)
-            if len > 0
-                && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
-                && crate::heapfeed::holds(read, bytes) =>
-        {
-            Ok((read, len))
-        }
-        _ => Err(NotFed::Outside),
+    let read = base.checked_add(first_element.saturating_mul(element)).unwrap_or(u64::MAX);
+    let bytes = num_elements * element;
+    let Ok(len) = u32::try_from(bytes) else {
+        return Err(NotFed::Outside);
+    };
+    if len == 0 {
+        return Err(NotFed::Outside);
+    }
+    // Single combined RANGE[0..2] check covering both `[base, base+width.max(1))`
+    // and `[read, read+bytes)`.
+    let start = base.min(read);
+    let end = base.saturating_add(width.max(1)).max(read.saturating_add(bytes));
+    if crate::heapfeed::copy_holding(start, end.saturating_sub(start)).is_some() {
+        Ok((read, len))
+    } else {
+        Err(NotFed::Outside)
     }
 }
 
@@ -3073,9 +3396,18 @@ fn buffer_srv_on(
 fn buffer_uav(
     address: u64,
     len: u64,
-    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
+    buffer_uav_found(address, len, desc, at).map(|(kept, shift, _)| (kept, shift))
+}
+
+fn buffer_uav_found(
+    address: u64,
+    len: u64,
+    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, u32, crate::shadow::Found)> {
     use buffer_null as w;
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(w::NO_COPY);
@@ -3169,7 +3501,7 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    Some((Some(shadow.buffer.clone()), shift, shadow))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -3455,6 +3787,41 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 }
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_resolved(view, at, None).map(|(kept, shift, _)| (kept, shift))
+}
+
+/// As [`make`], and when `range` is `Some((start, end))` for a buffer view,
+/// also returns the resolved host copy using the `shadow::Found` already
+/// looked up during view creation (so `shadow::found()` runs once instead of
+/// twice on staged buffer views).
+pub(super) fn make_resolved(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    range: Option<(u64, u64)>,
+) -> Option<(Kept, u32, Option<super::stage::Resolved>)> {
+    let finish_buffer = |kept: Kept,
+                         shift: u32,
+                         shadow: crate::shadow::Found,
+                         address: u64,
+                         len: u64,
+                         read: Option<(u64, u64)>|
+     -> (Kept, u32, Option<super::stage::Resolved>) {
+        let resolved = match (range, read) {
+            (Some((start, end)), Some((read_addr, read_len))) if read_len > 0 => {
+                if read_addr >= address && read_addr - address < len.max(1) {
+                    (address >= start && address.saturating_add(len.max(1)) <= end)
+                        .then(|| (shadow.shared(), read_addr, read_len))
+                } else {
+                    drop(shadow);
+                    (read_addr >= start && read_addr.saturating_add(read_len) <= end)
+                        .then(|| crate::shadow::found(read_addr, read_len).map(|s| (s.shared(), read_addr, read_len)))
+                        .flatten()
+                }
+            }
+            _ => None,
+        };
+        (kept, shift, resolved)
+    };
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3475,7 +3842,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
-            Some((Some(shadow.buffer.clone()), 0))
+            Some((Some(shadow.buffer.clone()), 0, None))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -3523,11 +3890,19 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
-                Some((Some(texture.clone()), 0))
+                Some((Some(texture.clone()), 0, None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                let d = srv_desc(desc);
+                let read = range.map(|_| {
+                    let element = element_size(&d);
+                    // SAFETY: a buffer view's union member.
+                    let b = unsafe { d.Anonymous.Buffer };
+                    (data as u64 + b.FirstElement * element, u64::from(b.NumElements) * element)
+                });
+                let (kept, shift, shadow) = buffer_srv_found(data as u64, len, d, at)?;
+                Some(finish_buffer(kept, shift, shadow, data as u64, len, read))
             } else {
                 None
             }
@@ -3537,7 +3912,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        let read = range.and_then(|_| unordered_range(data as u64, desc));
+                        let (kept, shift, shadow) = buffer_uav_found(data as u64, len, uav_desc(desc), at)?;
+                        Some(finish_buffer(kept, shift, shadow, data as u64, len, read))
                     }
                     _ => None,
                 };
@@ -3591,7 +3968,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            Some((Some(texture.clone()), 0))
+            Some((Some(texture.clone()), 0, None))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -3602,17 +3979,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                return make_event(view, at).map(|(kept, _)| (kept, 0));
+                return make_event(view, at).map(|(kept, _)| (kept, 0, None));
             }
             if let Some(view) = placed_texture_with(view, true) {
                 let made = make(&view, at);
@@ -3626,7 +4003,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                         crate::nullviews::OLD_REFUSED
                     });
                 }
-                return made;
+                return made.map(|(kept, shift)| (kept, shift, None));
             }
             const BUFFER: u32 = 1;
             #[cfg(feature = "diagnostics")]
@@ -3642,13 +4019,18 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             }
             // The resource description's width, after the alignment, cut
             // to the buffer it pads ([`buffer_extent`]).
-            let (address, len) = buffer_extent(view)?;
+            let read = buffer_range(view);
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let read_end = read.map_or(base.saturating_add(width), |(at, rlen)| at.saturating_add(rlen));
+            let len = crate::shadow::view_extent(base, width, read_end);
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
-            if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+            let (kept, shift, shadow) = if *unordered {
+                buffer_uav_found(base, len, uav_desc(words), at)?
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
-            }
+                buffer_srv_found(base, len, srv_desc(words), at)?
+            };
+            Some(finish_buffer(kept, shift, shadow, base, len, read))
         }
     }
 }
@@ -4699,5 +5081,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fed_bytes_word_offsets_match_srv_desc() {
+        // Verify raw SRV word layout matches `srv_desc`.
+        let raw_words: [u32; 10] = [
+            DXGI_FORMAT_R32_TYPELESS.0 as u32, // desc[0] = Format
+            D3D12_SRV_DIMENSION_BUFFER.0 as u32,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0, // padding
+            0x0000_0010, // desc[4] = FirstElement lo
+            0x0000_0002, // desc[5] = FirstElement hi
+            0x0000_0400, // desc[6] = NumElements
+            0,           // desc[7] = StructureByteStride
+            D3D12_BUFFER_SRV_FLAG_RAW.0 as u32, // desc[8] = Flags
+            0,
+        ];
+        let raw_srv = srv_desc(&raw_words);
+        // SAFETY: buffer view union member.
+        let b = unsafe { raw_srv.Anonymous.Buffer };
+        assert_eq!(raw_srv.Format.0 as u32, raw_words[0]);
+        assert_eq!(b.FirstElement, u64::from(raw_words[4]) | (u64::from(raw_words[5]) << 32));
+        assert_eq!(b.NumElements, raw_words[6]);
+        assert_eq!(b.StructureByteStride, raw_words[7]);
+        assert_eq!(b.Flags.0 as u32, raw_words[8]);
+
+        // Verify structured SRV word layout matches `srv_desc`.
+        let struct_words: [u32; 10] = [
+            DXGI_FORMAT_UNKNOWN.0 as u32,
+            D3D12_SRV_DIMENSION_BUFFER.0 as u32,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0,
+            0x0000_0007,
+            0x0000_0001,
+            0x0000_0080,
+            48, // stride
+            0,  // flags
+            0,
+        ];
+        let struct_srv = srv_desc(&struct_words);
+        // SAFETY: buffer view union member.
+        let sb = unsafe { struct_srv.Anonymous.Buffer };
+        assert_eq!(struct_srv.Format.0 as u32, struct_words[0]);
+        assert_eq!(sb.FirstElement, u64::from(struct_words[4]) | (u64::from(struct_words[5]) << 32));
+        assert_eq!(sb.NumElements, struct_words[6]);
+        assert_eq!(sb.StructureByteStride, struct_words[7]);
+        assert_eq!(sb.Flags.0 as u32, struct_words[8]);
+    }
+
+    #[test]
+    fn dynamic_slots_bitset_alloc_and_free() {
+        // Non-multiple-of-64 length to exercise trailing padding bits.
+        let len = 130u32;
+        let fixed = 2u32;
+        let mut ds = DynamicSlots::new(len, fixed);
+
+        // Fixed slots 0..2 are never handed out.
+        assert_eq!(ds.alloc(1), Some(2));
+        assert_eq!(ds.alloc(1), Some(3));
+
+        // Multi-slot allocation spanning a 64-bit word boundary (60..125).
+        let span = ds.alloc(65).expect("65 contiguous slots");
+        assert!(span >= 4 && span + 65 <= len as usize);
+
+        // Free and reallocate single slot (O(1) freelist path).
+        assert!(ds.free_slot(2));
+        assert!(!ds.free_slot(2)); // idempotent on already-free slot
+        assert_eq!(ds.alloc(1), Some(2));
+
+        // Exhaust all remaining single slots and verify none goes out of bounds.
+        let mut taken = vec![2usize, 3usize];
+        taken.extend(span..span + 65);
+        while let Some(s) = ds.alloc(1) {
+            assert!(s >= fixed as usize && s < len as usize);
+            assert!(!taken.contains(&s));
+            taken.push(s);
+        }
+        assert_eq!(taken.len(), (len - fixed) as usize);
+
+        // Freeing a contiguous run across word boundary allows reallocating it.
+        for s in 60..72 {
+            assert!(ds.free_slot(s));
+        }
+        assert_eq!(ds.alloc(12), Some(60));
+        assert_eq!(ds.alloc(1), None);
     }
 }

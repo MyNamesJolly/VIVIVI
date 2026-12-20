@@ -114,6 +114,11 @@ static OPUS_INLINE opus_val32 celt_maxabs32(const opus_val32 *x, int len)
 #ifndef FIXED_POINT
 
 #include <math.h>
+#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && (defined(__AVX__) || defined(__SSE4_1__) || defined(OPUS_X86_PRESUME_SSE4_1))) \
+ || defined(__SSE4_1__) || defined(__AVX__)
+#include <immintrin.h>
+#define VIVIVI_HAVE_SSE41_FLOOR 1
+#endif
 
 #ifdef FLOAT_APPROX
 #define celt_sqrt(x) (sqrtf((float)(x)))
@@ -160,7 +165,11 @@ static OPUS_INLINE float celt_exp2(float x)
       float f;
       opus_uint32 i;
    } res;
+#ifdef VIVIVI_HAVE_SSE41_FLOOR
+   integer = _mm_cvtss_si32(_mm_floor_ss(_mm_setzero_ps(), _mm_set_ss(x)));
+#else
    integer = (int)floor(x);
+#endif
    if (integer < -50)
       return 0;
    frac = x-integer;

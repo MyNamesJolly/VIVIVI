@@ -1390,6 +1390,27 @@ pub struct Hooks {
     /// Wave 13A: 14 game detours and 5 in-place patches (audio DSP, job/core,
     /// and draw-prep helpers).
     pub w13: Option<Wave13>,
+    /// Wave 16D: 7 native game CPU detours (`VIVIVI_W16_HOOKS`, default on).
+    pub w16: Option<Wave16>,
+}
+
+/// Wave 16D native game CPU detours for the exact title build.
+#[derive(Debug, Clone, Copy)]
+pub struct Wave16 {
+    /// H1: Scene/LOD tree update (`0x0262_8250`) — test-before-lock RMWs + inline small zero.
+    pub h1_lod_tree_update: Function,
+    /// H2: LOD distances + blend widths (`0x0557_9CE0`) — inlined TLS scale + 4-lane vminps.
+    pub h2_lod_distances: Function,
+    /// H3: 2-stage ITU-R BS.1770 K-weighting biquad + energy sum (`0x04E5_F5E0`).
+    pub h3_kweight_biquad: Function,
+    /// H4: Entity/resource readiness predicate (`0x0008_6D80`) — GM div + inlined ECS lookups.
+    pub h4_entity_ready: Function,
+    /// H5: Fused 4-fn read-only predicate (`0x04EC_80C0`).
+    pub h5_fused_pred: Function,
+    /// H6: Audio `f32 -> i16` PCM conversion (`0x04E6_4B10`) — TLS scratch + AVX2.
+    pub h6_audio_f32_to_i16: Function,
+    /// H7: Vyukov MPMC priority-queue pop (`0x04D9_D9F0`) — inlined empty/pop + spin_loop.
+    pub h7_mpmc_pop: Function,
 }
 
 /// An in-place byte patch verified against `old` before applying `new`.
@@ -2448,6 +2469,68 @@ const HOOKS: &[Hooks] = &[Hooks {
         tagged_ptr_filter: Function {
             rva: 0x04f5_0610,
             entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+    }),
+    w16: Some(Wave16 {
+        // H1 `0x0262_8250`: push r15..rbx; sub rsp, 48h (16B)
+        h1_lod_tree_update: Function {
+            rva: 0x0262_8250,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
+            ],
+            rip_relative: &[],
+        },
+        // H2 `0x0557_9CE0`: push rsi, rdi, rbx; sub rsp, 20h; vxorps xmm0; xor ebx, ebx; mov rsi, r8 (16B)
+        h2_lod_distances: Function {
+            rva: 0x0557_9CE0,
+            entry: &[
+                0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xC5,
+                0xF8, 0x57, 0xC0, 0x31, 0xDB, 0x4C, 0x89, 0xC6,
+            ],
+            rip_relative: &[],
+        },
+        // H3 `0x04E5_F5E0`: push rsi; sub rsp, 40h; vmovaps xmm0, [rdx]; mov eax, r8d (12B)
+        h3_kweight_biquad: Function {
+            rva: 0x04E5_F5E0,
+            entry: &[
+                0x56, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xF8, 0x28,
+                0x02, 0x44, 0x89, 0xC0,
+            ],
+            rip_relative: &[],
+        },
+        // H4 `0x0008_6D80`: push rsi, rdi, rbp, rbx; sub rsp, 28h; mov rbx, [rcx+28h]; test rbx, rbx (15B, before `je`)
+        h4_entity_ready: Function {
+            rva: 0x0008_6D80,
+            entry: &[
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28,
+                0x48, 0x8B, 0x59, 0x28, 0x48, 0x85, 0xDB,
+            ],
+            rip_relative: &[],
+        },
+        // H5 `0x04EC_80C0`: push rsi; sub rsp, 20h; test dl, 1 (8B, before `je`)
+        h5_fused_pred: Function {
+            rva: 0x04EC_80C0,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0xF6, 0xC2, 0x01],
+            rip_relative: &[],
+        },
+        // H6 `0x04E6_4B10`: push rbp, rsi, rdi; mov rbp, rsp; mov rsi, rcx; mov ecx, [rcx+5b58h] (15B, before RIP-rel `lea`)
+        h6_audio_f32_to_i16: Function {
+            rva: 0x04E6_4B10,
+            entry: &[
+                0x55, 0x56, 0x57, 0x48, 0x89, 0xE5, 0x48, 0x89,
+                0xCE, 0x8B, 0x89, 0x58, 0x5B, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // H7 `0x04D9_D9F0`: push rsi, rdi, rbx; sub rsp, 20h; movsxd rdi, [rcx+18h]; test rdi, rdi (14B, before `js`)
+        h7_mpmc_pop: Function {
+            rva: 0x04D9_D9F0,
+            entry: &[
+                0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
+                0x63, 0x79, 0x18, 0x48, 0x85, 0xFF,
+            ],
             rip_relative: &[],
         },
     }),

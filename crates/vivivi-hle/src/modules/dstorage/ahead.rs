@@ -17,10 +17,11 @@
 //! Counts are logged every 30 s while requests are served.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vivivi_formats::ahead::{self, Header, Record};
@@ -263,10 +264,60 @@ impl Drop for AlignedScratch {
     }
 }
 
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_to_hash(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.add_to_hash(u64::from_ne_bytes(*chunk));
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.add_to_hash(u64::from(u32::from_ne_bytes(*chunk)));
+            bytes = rest;
+        }
+        for &b in bytes {
+            self.add_to_hash(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 type CacheKey = (usize, u64, u32);
 
 struct CacheShard {
-    entries: HashMap<CacheKey, Arc<[u8]>>,
+    entries: FastMap<CacheKey, Arc<[u8]>>,
     order: VecDeque<CacheKey>,
     bytes: usize,
     budget: usize,
@@ -275,7 +326,7 @@ struct CacheShard {
 impl CacheShard {
     fn new(budget: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FastMap::default(),
             order: VecDeque::new(),
             bytes: 0,
             budget,
@@ -286,7 +337,7 @@ impl CacheShard {
         self.entries.get(key).cloned()
     }
 
-    fn insert(&mut self, key: CacheKey, data: Arc<[u8]>) {
+    fn insert(&mut self, key: CacheKey, data: Arc<[u8]>, cached_hint: &[AtomicU32]) {
         let len = data.len();
         if len == 0 || len > self.budget || self.entries.contains_key(&key) {
             return;
@@ -297,9 +348,11 @@ impl CacheShard {
             };
             if let Some(old_val) = self.entries.remove(&old_key) {
                 self.bytes = self.bytes.saturating_sub(old_val.len());
+                cached_hint[ChunkCache::hint_slot(old_key)].fetch_sub(1, Release);
             }
         }
         self.bytes += len;
+        cached_hint[ChunkCache::hint_slot(key)].fetch_add(1, Release);
         self.entries.insert(key, data);
         self.order.push_back(key);
     }
@@ -315,11 +368,15 @@ struct ChunkCache {
     shards: [Mutex<CacheShard>; Self::SHARDS],
     /// Direct-mapped "seen once" table of `(archive_id, offset)` hashes (0 = empty).
     seen: Box<[AtomicU64]>,
+    /// Lock-free direct-mapped count of live cached entries hashing to each slot.
+    /// Zero guarantees no matching entry exists in any shard (zero false misses).
+    cached_hint: Box<[AtomicU32]>,
 }
 
 impl ChunkCache {
     const SHARDS: usize = 16;
     const ADMISSION_SLOTS: usize = 4096;
+    const HINT_SLOTS: usize = 4096;
     /// Cap cached entries at 256 KiB (strictly below mimalloc's 512 KiB OS-alloc
     /// threshold) so cache churn stays 100% inside mimalloc's warm slab allocator
     /// and never triggers Windows `VirtualAlloc`/`VirtualFree` demand-zero fault storms.
@@ -333,7 +390,27 @@ impl ChunkCache {
                 .map(|_| AtomicU64::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            cached_hint: (0..Self::HINT_SLOTS)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         }
+    }
+
+    #[inline]
+    fn key_hash(key: CacheKey) -> u64 {
+        let mut h = key.1
+            ^ (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(key.2);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        h
+    }
+
+    #[inline]
+    fn hint_slot(key: CacheKey) -> usize {
+        (Self::key_hash(key) as usize) & (Self::HINT_SLOTS - 1)
     }
 
     #[inline]
@@ -357,22 +434,22 @@ impl ChunkCache {
 
     #[inline]
     fn shard_index(key: CacheKey) -> usize {
-        let mut h = key.1
-            ^ (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ u64::from(key.2);
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^= h >> 27;
-        (h as usize) & (Self::SHARDS - 1)
+        (Self::key_hash(key) as usize) & (Self::SHARDS - 1)
     }
 
     fn get(&self, key: CacheKey) -> Option<Arc<[u8]>> {
+        if self.cached_hint[Self::hint_slot(key)].load(Acquire) == 0 {
+            return None;
+        }
         let idx = Self::shard_index(key);
         let shard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&key)
     }
 
     fn contains(&self, key: CacheKey) -> bool {
+        if self.cached_hint[Self::hint_slot(key)].load(Acquire) == 0 {
+            return false;
+        }
         let idx = Self::shard_index(key);
         let shard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
         shard.entries.contains_key(&key)
@@ -381,7 +458,7 @@ impl ChunkCache {
     fn insert(&self, key: CacheKey, data: Arc<[u8]>) {
         let idx = Self::shard_index(key);
         let mut shard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-        shard.insert(key, data);
+        shard.insert(key, data, &self.cached_hint);
     }
 }
 
@@ -424,15 +501,43 @@ pub(super) fn can_coalesce_span(spans: &[(u64, u64)], next: (u64, u64)) -> Optio
     if n_end <= n_at {
         return None;
     }
-    let mut min_at = n_at;
-    let mut max_end = n_end;
-    for &(a, e) in spans {
+    let (mut min_at, mut max_end) = spans[0];
+    let mut prev_a = min_at;
+    let mut cur_e = max_end;
+    let mut union_bytes = 0u64;
+    let mut sorted = true;
+    for &(a, e) in &spans[1..] {
         min_at = min_at.min(a);
         max_end = max_end.max(e);
+        if sorted && a >= prev_a {
+            if a <= cur_e {
+                cur_e = cur_e.max(e);
+            } else {
+                union_bytes += cur_e - prev_a;
+                prev_a = a;
+                cur_e = e;
+            }
+        } else {
+            sorted = false;
+        }
     }
+    min_at = min_at.min(n_at);
+    max_end = max_end.max(n_end);
     let total_span = max_end.checked_sub(min_at)?;
     if total_span > COALESCE_MAX_SPAN {
         return None;
+    }
+    // Monotonic fast path: avoids stack copy and sort when offsets arrive sorted.
+    if sorted && n_at >= prev_a {
+        if n_at <= cur_e {
+            cur_e = cur_e.max(n_end);
+        } else {
+            union_bytes += cur_e - prev_a;
+            prev_a = n_at;
+            cur_e = n_end;
+        }
+        union_bytes += cur_e - prev_a;
+        return (total_span - union_bytes <= COALESCE_MAX_GAP).then_some((min_at, max_end));
     }
     let mut all = [(0u64, 0u64); COALESCE_MAX_COUNT];
     let n = spans.len() + 1;
@@ -623,10 +728,12 @@ thread_local! {
     static STORED: std::cell::RefCell<AlignedScratch> = const { std::cell::RefCell::new(AlignedScratch::new()) };
 }
 
-/// Serves `request` from `archive` if it has its chunk; `None`: go the usual way.
-pub(super) fn serve(
+/// Serves `request` from `archive` using a pre-resolved `rec` if present
+/// (avoiding a second index binary search on the hot path); `None`: go the usual way.
+pub(super) fn serve_with_record(
     request: &Request,
     archive: &Archive,
+    pre_rec: Option<Record>,
     into: Option<&Destination>,
     bc: u8,
     tables: Option<&Tables>,
@@ -635,7 +742,36 @@ pub(super) fn serve(
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    let rec = archive.lookup(request)?;
+    let rec = match pre_rec {
+        Some(r) if !check() => r,
+        _ => archive.lookup(request)?,
+    };
+    serve_record(request, archive, rec, into, bc, tables, scratch)
+}
+
+/// Serves `request` from `archive` if it has its chunk; `None`: go the usual way.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn serve(
+    request: &Request,
+    archive: &Archive,
+    into: Option<&Destination>,
+    bc: u8,
+    tables: Option<&Tables>,
+    scratch: bool,
+) -> Option<Served> {
+    serve_with_record(request, archive, None, into, bc, tables, scratch)
+}
+
+fn serve_record(
+    request: &Request,
+    archive: &Archive,
+    rec: Record,
+    into: Option<&Destination>,
+    bc: u8,
+    tables: Option<&Tables>,
+    scratch: bool,
+) -> Option<Served> {
     let size = request.destination_size as usize;
     let cache = chunk_cache();
     let cache_key = (archive.id, rec.at, rec.stored_size);
@@ -707,9 +843,11 @@ pub(super) fn serve_batch(
     span_end: u64,
     items: &[BatchItem<'_>],
     scratch: bool,
-) -> Vec<Option<Served>> {
-    let mut results = vec![None; items.len()];
-    let mut uncached = Vec::with_capacity(items.len());
+) -> [Option<Served>; COALESCE_MAX_COUNT] {
+    debug_assert!(items.len() <= COALESCE_MAX_COUNT);
+    let mut results = [None; COALESCE_MAX_COUNT];
+    let mut uncached = [0usize; COALESCE_MAX_COUNT];
+    let mut uncached_len = 0usize;
     let cache = chunk_cache();
     let do_check = check();
     let mut served_count = 0u64;
@@ -744,15 +882,17 @@ pub(super) fn serve_batch(
             if cache.is_some() {
                 CACHE_MISSES.fetch_add(1, Relaxed);
             }
-            uncached.push(i);
+            uncached[uncached_len] = i;
+            uncached_len += 1;
         }
     }
 
+    let uncached = &uncached[..uncached_len];
     if !uncached.is_empty() {
         // Tighten the read window if leading/trailing items were satisfied from cache.
         let mut read_start = u64::MAX;
         let mut read_end = 0u64;
-        for &i in &uncached {
+        for &i in uncached {
             let rec = &items[i].rec;
             read_start = read_start.min(rec.at);
             read_end = read_end.max(rec.at + u64::from(rec.stored_size));
@@ -762,12 +902,12 @@ pub(super) fn serve_batch(
         let span_len = read_end.saturating_sub(read_start) as usize;
         STORED.with_borrow_mut(|stored_buf| {
             let Some(base) = stats::timed(Phase::Read, || archive.read_span_into_scratch(read_start, span_len, stored_buf)) else {
-                for _ in &uncached {
+                for _ in uncached {
                     FAILED.fetch_add(1, Relaxed);
                 }
                 return;
             };
-            for &i in &uncached {
+            for &i in uncached {
                 let item = &items[i];
                 let rec = &item.rec;
                 let rel = (rec.at - read_start) as usize;
@@ -1047,5 +1187,25 @@ mod tests {
         cache.insert(key, Arc::from(&b"abcd"[..]));
         assert!(cache.contains(key));
         assert_eq!(cache.get(key).as_deref(), Some(&b"abcd"[..]));
+        // Eviction keeps cached_hint coherent with zero false misses.
+        let small = ChunkCache::new(ChunkCache::SHARDS * 8);
+        let k1 = (0, 0x1000, 8);
+        let k2 = (0, 0x2000, 8);
+        small.insert(k1, Arc::from(&b"01234567"[..]));
+        assert!(small.contains(k1));
+        assert_eq!(small.get(k1).as_deref(), Some(&b"01234567"[..]));
+        let mut evicted_k1 = false;
+        for i in 0..32u64 {
+            let k = (0, 0x2000 + i * 0x1000, 8);
+            small.insert(k, Arc::from(&b"abcdefgh"[..]));
+            if ChunkCache::shard_index(k) == ChunkCache::shard_index(k1) {
+                evicted_k1 = true;
+                break;
+            }
+        }
+        assert!(evicted_k1);
+        assert!(!small.contains(k1));
+        assert!(small.get(k1).is_none());
+        let _ = k2;
     }
 }

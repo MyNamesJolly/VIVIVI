@@ -821,6 +821,43 @@ struct Registry {
     cursor: u64,
 }
 
+/// Lock-free 8192-bucket counting filter over all handles present in
+/// `Registry::by_handle` or `Registry::lingering` (descriptor records are 32 B
+/// aligned). Conservative: false positives are allowed, ZERO false negatives.
+/// Lets [`not_shown`] / [`unshown`] skip `floor::locks()` + `REGISTRY` mutex
+/// for overwritten non-shown slots.
+const SHOWN_HASH_LEN: usize = 8192;
+struct ShownFilter([AtomicU32; SHOWN_HASH_LEN]);
+
+impl ShownFilter {
+    const fn new() -> Self {
+        Self([const { AtomicU32::new(0) }; SHOWN_HASH_LEN])
+    }
+
+    #[inline]
+    fn bucket(handle: u64) -> usize {
+        let h = handle >> 5;
+        ((h ^ (h >> 13)) as usize) & (SHOWN_HASH_LEN - 1)
+    }
+
+    #[inline]
+    fn add(&self, handle: u64) {
+        self.0[Self::bucket(handle)].fetch_add(1, Release);
+    }
+
+    #[inline]
+    fn sub(&self, handle: u64) {
+        self.0[Self::bucket(handle)].fetch_sub(1, Release);
+    }
+
+    #[inline]
+    fn may_have(&self, handle: u64) -> bool {
+        self.0[Self::bucket(handle)].load(Acquire) != 0
+    }
+}
+
+static SHOWN_HASH: ShownFilter = ShownFilter::new();
+
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
@@ -830,13 +867,22 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        if self
+            .by_handle
+            .insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words })
+            .is_none()
+        {
+            SHOWN_HASH.add(handle);
+        }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            SHOWN_HASH.sub(handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        SHOWN_HASH.sub(handle);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -1966,13 +2012,23 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if SHOWN_HASH.may_have(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if SHOWN_HASH.may_have(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
+}
+
+/// Whether any slot currently has an active registry hold.
+#[inline]
+pub(crate) fn any_held() -> bool {
+    HOLDING.load(Acquire) > 0
 }
 
 /// The record at `handle` names a view that is not the registry's, or none:
@@ -2616,8 +2672,10 @@ pub(crate) fn lingered_paced(finished: u64, max: usize) -> Vec<(u64, Arc<Hosted>
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
     with_registry(|r| {
         over.retain(|(handle, hosted)| {
-            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
-                r.lingering.remove(handle);
+            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted))
+                && r.lingering.remove(handle).is_some()
+            {
+                SHOWN_HASH.sub(*handle);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -3048,8 +3106,11 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                if let Some(shown) = r.by_handle.remove(&handle)
+                    && r.lingering.insert(handle, (shown, hosted.clone())).is_some()
+                {
+                    // Already lingering: removed one duplicate key across the two maps.
+                    SHOWN_HASH.sub(handle);
                 }
                 unbind.push((handle, hosted));
             }
@@ -5425,7 +5486,7 @@ pub mod mips {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RETAINED_READ, READ, Reader, drain_unread_with, shrink_read_scratch,
+        MAX_RETAINED_READ, READ, Reader, ShownFilter, drain_unread_with, shrink_read_scratch,
         texture_worker_count, with_runs,
     };
 
@@ -5527,5 +5588,58 @@ mod tests {
             let cap = read.borrow().capacity();
             assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
         });
+    }
+
+    #[test]
+    fn shown_hash_tracks_register_unregister_collisions_and_clear() {
+        let filter = ShownFilter::new();
+        // Pick two distinct 32 B-aligned handles that collide into the exact same bucket.
+        let h1 = 0x1000_0020u64;
+        // Shift by 2^(5 + 13 + 13) so both (h >> 5) & 0x1FFF and (h >> 18) & 0x1FFF match.
+        let h2 = h1 + (1u64 << 31);
+        let h_other = h1 + 0x20;
+        assert_ne!(ShownFilter::bucket(h1), ShownFilter::bucket(h_other));
+        assert_eq!(ShownFilter::bucket(h1), ShownFilter::bucket(h2));
+
+        // Initially empty: zero false positives and zero false negatives.
+        assert!(!filter.may_have(h1));
+        assert!(!filter.may_have(h2));
+        assert!(!filter.may_have(h_other));
+
+        // Register h1: bucket count = 1.
+        filter.add(h1);
+        assert!(filter.may_have(h1));
+        assert!(filter.may_have(h2)); // conservative false positive on collision
+        assert!(!filter.may_have(h_other));
+
+        // Register colliding h2: bucket count = 2.
+        filter.add(h2);
+        assert!(filter.may_have(h1));
+        assert!(filter.may_have(h2));
+
+        // Unregister h1: bucket count = 1 (must stay true for h2 — zero false negatives!).
+        filter.sub(h1);
+        assert!(filter.may_have(h2));
+        assert!(filter.may_have(h1));
+
+        // Unregister h2: bucket count = 0 (cleanly cleared).
+        filter.sub(h2);
+        assert!(!filter.may_have(h1));
+        assert!(!filter.may_have(h2));
+
+        // Simulate clearing a full batch of handles across buckets.
+        let batch: Vec<u64> = (0..256).map(|i| 0x2000_0000 + i * 0x20).collect();
+        for &h in &batch {
+            filter.add(h);
+        }
+        for &h in &batch {
+            assert!(filter.may_have(h));
+        }
+        for &h in &batch {
+            filter.sub(h);
+        }
+        for &h in &batch {
+            assert!(!filter.may_have(h));
+        }
     }
 }

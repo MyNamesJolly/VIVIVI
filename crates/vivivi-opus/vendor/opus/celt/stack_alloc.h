@@ -35,8 +35,8 @@
 #include "opus_types.h"
 #include "opus_defines.h"
 
-#if (!defined (VAR_ARRAYS) && !defined (USE_ALLOCA) && !defined (NONTHREADSAFE_PSEUDOSTACK))
-#error "Opus requires one of VAR_ARRAYS, USE_ALLOCA, or NONTHREADSAFE_PSEUDOSTACK be defined to select the temporary allocation mode."
+#if (!defined (VAR_ARRAYS) && !defined (USE_ALLOCA) && !defined (NONTHREADSAFE_PSEUDOSTACK) && !defined (VIVIVI_TLS_PSEUDOSTACK))
+#error "Opus requires one of VAR_ARRAYS, USE_ALLOCA, NONTHREADSAFE_PSEUDOSTACK, or VIVIVI_TLS_PSEUDOSTACK be defined to select the temporary allocation mode."
 #endif
 
 #ifdef USE_ALLOCA
@@ -111,6 +111,48 @@
 #define SAVE_STACK
 #define RESTORE_STACK
 #define ALLOC_STACK
+#define ALLOC_NONE 0
+
+#elif defined(VIVIVI_TLS_PSEUDOSTACK)
+
+#include <stddef.h>
+#include <stdlib.h>
+
+#define VIVIVI_TLS_STACK_SIZE (128u * 1024u)
+
+#if defined(_MSC_VER)
+# define VIVIVI_TLS __declspec(thread)
+# define VIVIVI_ALIGN32 __declspec(align(32))
+#else
+# define VIVIVI_TLS _Thread_local
+# define VIVIVI_ALIGN32 __attribute__((aligned(32)))
+#endif
+
+#ifdef CELT_C
+VIVIVI_TLS VIVIVI_ALIGN32 unsigned char vivivi_tls_buf[VIVIVI_TLS_STACK_SIZE];
+VIVIVI_TLS size_t vivivi_tls_off = 0;
+#else
+extern VIVIVI_TLS VIVIVI_ALIGN32 unsigned char vivivi_tls_buf[VIVIVI_TLS_STACK_SIZE];
+extern VIVIVI_TLS size_t vivivi_tls_off;
+#endif /* CELT_C */
+
+static OPUS_INLINE void *vivivi_tls_push(size_t bytes)
+{
+   size_t aligned = (bytes + 31u) & ~(size_t)31u;
+   size_t cur = vivivi_tls_off;
+   if (aligned > VIVIVI_TLS_STACK_SIZE - cur)
+   {
+      abort();
+   }
+   vivivi_tls_off = cur + aligned;
+   return (void *)(vivivi_tls_buf + cur);
+}
+
+#define VARDECL(type, var) type *var
+#define ALLOC(var, size, type) var = ((type *)vivivi_tls_push(sizeof(type) * (size_t)(size)))
+#define SAVE_STACK size_t _saved_stack = vivivi_tls_off;
+#define ALLOC_STACK size_t _saved_stack = vivivi_tls_off;
+#define RESTORE_STACK (vivivi_tls_off = _saved_stack)
 #define ALLOC_NONE 0
 
 #else

@@ -43,6 +43,11 @@
 #include "quant_bands.h"
 #include "pitch.h"
 
+#if defined(__AVX2__) && !defined(FIXED_POINT)
+#include <immintrin.h>
+#define VIVIVI_BANDS_AVX2 1
+#endif
+
 int hysteresis_decision(opus_val16 val, const opus_val16 *thresholds, const opus_val16 *hysteresis, int N, int prev)
 {
    int i;
@@ -256,9 +261,27 @@ void denormalise_bands(const CELTMode *m, const celt_norm * OPUS_RESTRICT X,
       } else
 #endif
          /* Be careful of the fixed-point "else" just above when changing this code */
+#ifdef VIVIVI_BANDS_AVX2
+         {
+            __m256 gv = _mm256_set1_ps(g);
+            for (; j + 8 <= band_end; j += 8)
+            {
+               _mm256_storeu_ps(f, _mm256_mul_ps(_mm256_loadu_ps(x), gv));
+               x += 8;
+               f += 8;
+            }
+            if (j < band_end)
+            {
+               do {
+                  *f++ = SHR32(MULT16_16(*x++, g), shift);
+               } while (++j<band_end);
+            }
+         }
+#else
          do {
             *f++ = SHR32(MULT16_16(*x++, g), shift);
          } while (++j<band_end);
+#endif
    }
    celt_assert(start <= end);
    OPUS_CLEAR(&freq[bound], N-bound);

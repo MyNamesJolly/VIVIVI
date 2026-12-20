@@ -917,18 +917,18 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
     let desc = normalize_placed_desc(unordered, desc);
-    shape_of_normalized(unordered, resource, desc)
+    shape_of_normalized(unordered, &resource, &desc)
 }
 
 /// A placed view's shape and address when `resource` and `desc` have already
 /// been passed through `placed_desc_key` and `normalize_placed_desc`.
 #[inline]
-fn shape_of_normalized(unordered: bool, resource: [u32; 14], desc: [u32; 16]) -> (Shape, u64) {
+fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -1101,7 +1101,7 @@ fn words_for(view: View) -> [u32; 2] {
 /// [`words_for`] for a `View::Placed` whose `resource` and `desc` are already
 /// normalized by `placed_desc_key` and `normalize_placed_desc` (avoids doing
 /// both a second time on every placed SRV/UAV creation).
-fn words_for_placed_normalized(unordered: bool, resource: [u32; 14], desc: [u32; 16]) -> [u32; 2] {
+fn words_for_placed_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> [u32; 2] {
     let (shape, address) = shape_of_normalized(unordered, resource, desc);
     if crate::mips::is_handle(address)
         && let Some(shape) = shape_number(&shape)
@@ -1118,7 +1118,7 @@ fn words_for_placed_normalized(unordered: bool, resource: [u32; 14], desc: [u32;
     VIEWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(View::Placed(unordered, resource, desc))
+        .entry(View::Placed(unordered, *resource, *desc))
 }
 
 /// Every build's memory line (`crate::shadow::memory_line`), once a minute:
@@ -1808,7 +1808,7 @@ pub(crate) extern "system" fn create_placed_srv(
         // Buffer views never belong to the texture registry and never take
         // `texevents`'s locks: skip `floor::call()` and `texevents` checks.
         if resource[0] == 1 {
-            placed_record_normalized(handle, false, resource, desc);
+            placed_record_normalized(handle, false, &resource, &desc);
             return;
         }
         // One priority raise for the whole call (VIVIVI_FLOOR_ONCE): it takes the texture registry's
@@ -1825,6 +1825,7 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         crate::texevents::left(&view);
+        let View::Placed(_, resource, desc) = &view else { unreachable!() };
         placed_record_normalized(handle, false, resource, desc);
     }
 }
@@ -1910,7 +1911,7 @@ pub(crate) extern "system" fn create_placed_uav(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
-        placed_record_normalized(handle, true, resource, desc);
+        placed_record_normalized(handle, true, &resource, &desc);
     }
 }
 
@@ -1920,13 +1921,13 @@ pub(crate) extern "system" fn create_placed_uav(
 /// of the fed heap and its record carries their place ([`Record::carried`],
 /// `stage::carry`). Buffer views written at `handle` use the fast
 /// `HostHeap::note_written_buffer` path.
-fn placed_record_normalized(handle: u64, unordered: bool, resource: [u32; 14], desc: [u32; 16]) {
+fn placed_record_normalized(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
     if handle == 0 {
         return;
     }
     let is_buffer = resource[0] == 1;
-    let view = View::Placed(unordered, resource, desc);
     let [i, generation] = words_for_placed_normalized(unordered, resource, desc);
+    let view = View::Placed(unordered, *resource, *desc);
     let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
@@ -1983,8 +1984,27 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        if count > 0
+            && step != 0
+            && let Some((heap, first)) = shader_slot(dst)
+            && step == heap.step
+            && dst.checked_add(len).is_some_and(|end| end <= heap.end())
+        {
+            if let Some(host) = heap.host.get() {
+                if let Some(host) = host {
+                    for i in 0..count {
+                        host.mirror_by(first + i, dst + u64::from(i) * step, host::By::Write);
+                    }
+                }
+            } else {
+                for i in 0..count {
+                    mirror_slot(heap, first + i, dst + u64::from(i) * step, host::By::Write);
+                }
+            }
+        } else {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {

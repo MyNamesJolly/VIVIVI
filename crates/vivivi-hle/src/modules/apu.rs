@@ -784,31 +784,36 @@ impl Stream {
 
         let chunk = shared.chunk;
         let deinterleaved = shared.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
-        let ready = converter.output.len() / channels;
+        let ready = converter.output_len() / channels;
         let flush = command.id.options & FLUSH != 0;
         let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        // SAFETY: inside the title's output buffer of `output_length` bytes
-        // (checked against `room` above), written as bytes: it need not be
-        // aligned.
-        let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        if deinterleaved {
-            for i in 0..give {
-                let l = converter.output.pop_front().unwrap_or(0.0);
-                let r = converter.output.pop_front().unwrap_or(0.0);
-                write(i, l);
-                write(chunk + i, r);
+        let total_samples = give * channels;
+        if give > 0 {
+            let src = &converter.output_slice()[..total_samples];
+            if deinterleaved {
+                // SAFETY: `output` holds at least `(chunk + give) * 4 <= output_length` bytes
+                // and `src` holds `give * 2` stereo f32 samples.
+                unsafe {
+                    deinterleave_stereo_to_bytes(src, output, output.add(chunk * 4), give);
+                }
+            } else if cfg!(target_endian = "little") {
+                // SAFETY: `src` is `total_samples * 4` bytes of little-endian f32 samples and
+                // `output` is a valid non-overlapping buffer of at least `total_samples * 4` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), output, total_samples * 4);
+                }
+            } else {
+                for (i, &v) in src.iter().enumerate() {
+                    // SAFETY: inside `output_length`.
+                    unsafe { output.add(i * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
+                }
             }
-        } else {
-            let total_samples = give * channels;
-            for i in 0..total_samples {
-                let v = converter.output.pop_front().unwrap_or(0.0);
-                write(i, v);
-            }
+            converter.consume_output(total_samples);
         }
-        let left = converter.output.len() / channels;
+        let left = converter.output_len() / channels;
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
             (0, _) => 0,
@@ -845,14 +850,15 @@ struct Converter {
     input: Vec<f32>,
     head: usize,
     pos: f64,
-    /// Converted frames not given out yet (interleaved).
-    output: VecDeque<f32>,
+    /// Converted frames not given out yet (interleaved, unread slice starts at `out_head`).
+    output: Vec<f32>,
+    out_head: usize,
 }
 
 impl Converter {
     fn new(channels: usize, start_pitch: f32) -> Converter {
         let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
-        Converter { channels, start_pitch, pitch: start_pitch, input: Vec::new(), head: 0, pos: 0.0, output: VecDeque::new() }
+        Converter { channels, start_pitch, pitch: start_pitch, input: Vec::new(), head: 0, pos: 0.0, output: Vec::new(), out_head: 0 }
     }
 
     fn reset(&mut self) {
@@ -861,11 +867,34 @@ impl Converter {
         self.head = 0;
         self.pos = 0.0;
         self.output.clear();
+        self.out_head = 0;
     }
 
     #[inline]
     fn pending_frames(&self) -> usize {
         (self.input.len() - self.head) / self.channels
+    }
+
+    #[inline]
+    fn output_slice(&self) -> &[f32] {
+        &self.output[self.out_head..]
+    }
+
+    #[inline]
+    fn output_len(&self) -> usize {
+        self.output.len() - self.out_head
+    }
+
+    #[inline]
+    fn consume_output(&mut self, samples: usize) {
+        self.out_head += samples;
+        if self.out_head == self.output.len() {
+            self.output.clear();
+            self.out_head = 0;
+        } else if self.out_head > 4096 {
+            self.output.drain(..self.out_head);
+            self.out_head = 0;
+        }
     }
 
     /// Converts as far as the input reaches (an output frame needs the
@@ -876,13 +905,29 @@ impl Converter {
         let slice = &self.input[self.head..];
         let frames = slice.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
+        if self.pitch == 1.0 && target == 1.0 && self.pos == 0.0 {
+            if frames <= 1 {
+                return 0;
+            }
+            let used = frames - 1;
+            self.output.extend_from_slice(&slice[..used * channels]);
+            self.head += used * channels;
+            if self.head == self.input.len() {
+                self.input.clear();
+                self.head = 0;
+            } else if self.head >= 4096 {
+                self.input.drain(..self.head);
+                self.head = 0;
+            }
+            return used;
+        }
         let ramp = ramp.abs();
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
             for c in 0..channels {
                 let (a, b) = (slice[i * channels + c], slice[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
+                self.output.push(a + (b - a) * t);
             }
             self.pos += f64::from(self.pitch);
             // No ramp: straight to the target.
@@ -906,6 +951,66 @@ impl Converter {
         self.pos -= used as f64;
         used
     }
+}
+
+/// Deinterleaves `frames` stereo `f32` samples from `src` (`len >= frames * 2`)
+/// into `left_out` and `right_out` byte buffers (`len >= frames * 4` each),
+/// handling arbitrary unaligned destination pointers.
+///
+/// # Safety
+/// `left_out` and `right_out` must be valid, writable, non-overlapping regions
+/// of at least `frames * 4` bytes each, and must not overlap `src`.
+#[inline]
+unsafe fn deinterleave_stereo_to_bytes(
+    src: &[f32],
+    left_out: *mut u8,
+    right_out: *mut u8,
+    frames: usize,
+) {
+    debug_assert!(src.len() >= frames * 2);
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if cfg!(target_endian = "little") && frames >= 8 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above and buffer bounds guaranteed by caller.
+        i = unsafe { deinterleave_stereo_avx2(src, left_out, right_out, frames) };
+    }
+    for j in i..frames {
+        let l = src[j * 2].to_le_bytes();
+        let r = src[j * 2 + 1].to_le_bytes();
+        // SAFETY: caller guarantees `frames * 4` writable bytes per channel buffer.
+        unsafe {
+            left_out.add(j * 4).cast::<[u8; 4]>().write_unaligned(l);
+            right_out.add(j * 4).cast::<[u8; 4]>().write_unaligned(r);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn deinterleave_stereo_avx2(
+    src: &[f32],
+    left_out: *mut u8,
+    right_out: *mut u8,
+    frames: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let src_ptr = src.as_ptr();
+    while i + 8 <= frames {
+        // SAFETY: `i + 8 <= frames` ensures 16 f32 reads and 8 f32 unaligned writes per plane.
+        unsafe {
+            let v0 = _mm256_loadu_ps(src_ptr.add(i * 2));
+            let v1 = _mm256_loadu_ps(src_ptr.add(i * 2 + 8));
+            let l_mix = _mm256_shuffle_ps(v0, v1, 0x88);
+            let r_mix = _mm256_shuffle_ps(v0, v1, 0xDD);
+            let left = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(l_mix), 0xD8));
+            let right = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(r_mix), 0xD8));
+            _mm256_storeu_ps(left_out.add(i * 4).cast::<f32>(), left);
+            _mm256_storeu_ps(right_out.add(i * 4).cast::<f32>(), right);
+        }
+        i += 8;
+    }
+    i
 }
 
 /// `VIVIVI_VOICE_LOG=<ms>`: every `ms`, a line per active stream with the
@@ -1028,12 +1133,10 @@ fn process(decoder: &mut OpusDecoder, pcm: &mut [f32], options: u32, command: &P
         // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
         let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
         if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-            let (left, right) = out.split_at_mut(frames * 4);
-            let (left, _) = left.as_chunks_mut::<4>();
-            let (right, _) = right.as_chunks_mut::<4>();
-            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-                left[i] = frame[0].to_le_bytes();
-                right[i] = frame[1].to_le_bytes();
+            // SAFETY: `output` holds at least `bytes == frames * 8` writable bytes,
+            // non-overlapping with `kept`.
+            unsafe {
+                deinterleave_stereo_to_bytes(kept, output, output.add(frames * 4), frames);
             }
         } else if cfg!(target_endian = "little") {
             // SAFETY: `kept` is `bytes` bytes of little-endian f32 samples and
@@ -1125,18 +1228,18 @@ mod tests {
         let mut c = Converter::new(1, 1.0);
         c.input.extend((0..100).map(|i| i as f32));
         assert_eq!(c.run(1.0, 0.0), 99);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..99).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(c.output_slice(), (0..99).map(|i| i as f32).collect::<Vec<_>>());
         // Pitch 2: every other frame; half as many.
         let mut c = Converter::new(2, 2.0);
         c.input.extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
         c.run(2.0, 0.0);
-        assert_eq!(c.output.len() / 2, 100);
-        assert_eq!((c.output[2], c.output[3]), (2.0, -2.0));
+        assert_eq!(c.output_len() / 2, 100);
+        assert_eq!((c.output_slice()[2], c.output_slice()[3]), (2.0, -2.0));
         // Pitch 0.5: between frames, twice as many.
         let mut c = Converter::new(1, 0.5);
         c.input.extend([0.0, 1.0, 2.0]);
         c.run(0.5, 0.0);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), [0.0, 0.5, 1.0, 1.5]);
+        assert_eq!(c.output_slice(), [0.0, 0.5, 1.0, 1.5]);
         // A ramp moves the pitch by its rate per output frame, up to the target.
         let mut c = Converter::new(1, 1.0);
         c.input.extend(std::iter::repeat_n(0.0, 50));
@@ -1147,6 +1250,36 @@ mod tests {
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+        // Flat output buffer compaction works cleanly across partial consumes.
+        let mut c = Converter::new(2, 1.0);
+        c.input.extend((0..3000).flat_map(|i| [i as f32, -(i as f32)]));
+        assert_eq!(c.run(1.0, 0.0), 2999);
+        assert_eq!(c.output_len(), 2999 * 2);
+        c.consume_output(2100 * 2);
+        assert_eq!(c.out_head, 0, "compacts past 4096 samples");
+        assert_eq!(c.output_len(), 899 * 2);
+        assert_eq!((c.output_slice()[0], c.output_slice()[1]), (2100.0, -2100.0));
+    }
+
+    #[test]
+    fn avx2_stereo_deinterleave_matches_scalar_and_unaligned() {
+        for frames in [0usize, 1, 7, 8, 9, 15, 16, 23, 64] {
+            let src: Vec<f32> = (0..frames * 2).map(|i| (i as f32) * 0.25 - 10.0).collect();
+            let mut buf = vec![0u8; frames * 8 + 7];
+            let offset = 1usize; // intentionally misaligned
+            let left_ptr = buf[offset..].as_mut_ptr();
+            let right_ptr = buf[offset + frames * 4..].as_mut_ptr();
+            unsafe {
+                deinterleave_stereo_to_bytes(&src, left_ptr, right_ptr, frames);
+            }
+            for i in 0..frames {
+                let l = f32::from_le_bytes(buf[offset + i * 4..offset + i * 4 + 4].try_into().unwrap());
+                let r = f32::from_le_bytes(
+                    buf[offset + frames * 4 + i * 4..offset + frames * 4 + i * 4 + 4].try_into().unwrap(),
+                );
+                assert_eq!((l, r), (src[i * 2], src[i * 2 + 1]), "frames={frames} i={i}");
+            }
+        }
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {

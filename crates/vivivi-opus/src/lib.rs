@@ -235,4 +235,50 @@ mod tests {
             dec.reset_state().unwrap();
         }
     }
+
+    #[test]
+    fn multiframe_celt_mono_and_stereo_various_sizes() {
+        // Exercises CELT MDCT, KissFFT (bfly2/bfly4/bfly5), denormalise_bands, comb filter,
+        // celt_exp2 floor, and TLS pseudostack across frame sizes and consecutive frames.
+        for ch in [1usize, 2usize] {
+            for frame_size in [120usize, 240, 480, 960, 1920, 2880] {
+                let mut enc = OpusEncoder::new(48_000, ch, Application::RestrictedLowdelay).unwrap();
+                let mut dec = OpusDecoder::new(48_000, ch).unwrap();
+                let mut pcm_in = vec![0.0f32; frame_size * ch];
+                let mut pkt = vec![0u8; 4000];
+                let mut pcm_out = vec![0.0f32; frame_size * ch];
+                let mut total_energy = 0.0f64;
+
+                for frame in 0..8usize {
+                    for i in 0..frame_size {
+                        let t = (frame * frame_size + i) as f32 / 48_000.0;
+                        let s0 = (t * std::f32::consts::TAU * 440.0).sin() * 0.45
+                            + (t * std::f32::consts::TAU * 1320.0).sin() * 0.15;
+                        pcm_in[i * ch] = s0;
+                        if ch == 2 {
+                            let s1 = (t * std::f32::consts::TAU * 660.0).sin() * 0.4
+                                + (t * std::f32::consts::TAU * 1760.0).sin() * 0.1;
+                            pcm_in[i * ch + 1] = s1;
+                        }
+                    }
+                    let nbytes = enc.encode(&pcm_in, frame_size, &mut pkt).unwrap();
+                    assert!(nbytes > 0, "ch={ch} frame_size={frame_size} frame={frame}");
+                    let nsamples = dec.decode(&pkt[..nbytes], frame_size, &mut pcm_out).unwrap();
+                    assert_eq!(nsamples, frame_size, "ch={ch} frame_size={frame_size} frame={frame}");
+                    for (idx, &s) in pcm_out.iter().enumerate() {
+                        assert!(
+                            s.is_finite() && s.abs() <= 1.5,
+                            "ch={ch} frame_size={frame_size} frame={frame} idx={idx} sample={s}"
+                        );
+                        total_energy += f64::from(s) * f64::from(s);
+                    }
+                }
+                let mean_energy = total_energy / (8 * frame_size * ch) as f64;
+                assert!(
+                    mean_energy > 0.01,
+                    "ch={ch} frame_size={frame_size}: unexpected low energy {mean_energy}"
+                );
+            }
+        }
+    }
 }

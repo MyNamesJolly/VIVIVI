@@ -41,6 +41,19 @@
 #include "mathops.h"
 #include "stack_alloc.h"
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(FIXED_POINT)
+#include <immintrin.h>
+#define VIVIVI_KISS_FFT_AVX2 1
+
+static OPUS_INLINE __m256 vivivi_cpx_mul_avx(__m256 a, __m256 b)
+{
+   __m256 a_r = _mm256_moveldup_ps(a);
+   __m256 a_i = _mm256_movehdup_ps(a);
+   __m256 b_s = _mm256_shuffle_ps(b, b, 0xB1);
+   return _mm256_fmaddsub_ps(a_r, b, _mm256_mul_ps(a_i, b_s));
+}
+#endif
+
 /* The guts header contains all the multiplication and addition macros that are defined for
    complex numbers.  It also delares the kf_ internal functions.
 */
@@ -74,6 +87,23 @@ static void kf_bfly2(
       tw = QCONST16(0.7071067812f, 15);
       /* We know that m==4 here because the radix-2 is just after a radix-4 */
       celt_assert(m==4);
+#ifdef VIVIVI_KISS_FFT_AVX2
+      {
+         const __m256 w  = _mm256_setr_ps(1.0f, 0.0f,  tw, -tw,  0.0f, -1.0f, -tw, -tw);
+         const __m256 ws = _mm256_setr_ps(0.0f, 1.0f, -tw,  tw, -1.0f,  0.0f, -tw, -tw);
+         for (i=0;i<N;i++)
+         {
+            __m256 a = _mm256_loadu_ps((const float *)Fout);
+            __m256 b = _mm256_loadu_ps((const float *)(Fout + 4));
+            __m256 b_r = _mm256_moveldup_ps(b);
+            __m256 b_i = _mm256_movehdup_ps(b);
+            __m256 t = _mm256_fmaddsub_ps(b_r, w, _mm256_mul_ps(b_i, ws));
+            _mm256_storeu_ps((float *)Fout, _mm256_add_ps(a, t));
+            _mm256_storeu_ps((float *)(Fout + 4), _mm256_sub_ps(a, t));
+            Fout += 8;
+         }
+      }
+#else
       for (i=0;i<N;i++)
       {
          kiss_fft_cpx t;
@@ -98,6 +128,7 @@ static void kf_bfly2(
          C_ADDTO( Fout[3] ,  t );
          Fout += 8;
       }
+#endif
    }
 }
 
@@ -144,7 +175,53 @@ static void kf_bfly4(
          Fout = Fout_beg + i*mm;
          tw3 = tw2 = tw1 = st->twiddles;
          /* m is guaranteed to be a multiple of 4. */
-         for (j=0;j<m;j++)
+         j = 0;
+#ifdef VIVIVI_KISS_FFT_AVX2
+         {
+            const __m256 sign_pn = _mm256_setr_ps(1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f);
+            const size_t fs2 = fstride * 2;
+            const size_t fs3 = fstride * 3;
+            for (; j + 4 <= m; j += 4)
+            {
+               __m256 x0 = _mm256_loadu_ps((const float *)Fout);
+               __m256 x1 = _mm256_loadu_ps((const float *)(Fout + m));
+               __m256 x2 = _mm256_loadu_ps((const float *)(Fout + m2));
+               __m256 x3 = _mm256_loadu_ps((const float *)(Fout + m3));
+               __m256 w1 = _mm256_setr_ps(
+                   tw1[0].r, tw1[0].i,
+                   tw1[fstride].r, tw1[fstride].i,
+                   tw1[fs2].r, tw1[fs2].i,
+                   tw1[fs3].r, tw1[fs3].i);
+               __m256 w2 = _mm256_setr_ps(
+                   tw2[0].r, tw2[0].i,
+                   tw2[fs2].r, tw2[fs2].i,
+                   tw2[fs2*2].r, tw2[fs2*2].i,
+                   tw2[fs2*3].r, tw2[fs2*3].i);
+               __m256 w3 = _mm256_setr_ps(
+                   tw3[0].r, tw3[0].i,
+                   tw3[fs3].r, tw3[fs3].i,
+                   tw3[fs3*2].r, tw3[fs3*2].i,
+                   tw3[fs3*3].r, tw3[fs3*3].i);
+               __m256 s0 = vivivi_cpx_mul_avx(x1, w1);
+               __m256 s1 = vivivi_cpx_mul_avx(x2, w2);
+               __m256 s2 = vivivi_cpx_mul_avx(x3, w3);
+               __m256 s5 = _mm256_sub_ps(x0, s1);
+               __m256 xp = _mm256_add_ps(x0, s1);
+               __m256 s3 = _mm256_add_ps(s0, s2);
+               __m256 s4 = _mm256_sub_ps(s0, s2);
+               __m256 s4_rot = _mm256_mul_ps(_mm256_shuffle_ps(s4, s4, 0xB1), sign_pn);
+               _mm256_storeu_ps((float *)Fout, _mm256_add_ps(xp, s3));
+               _mm256_storeu_ps((float *)(Fout + m2), _mm256_sub_ps(xp, s3));
+               _mm256_storeu_ps((float *)(Fout + m), _mm256_add_ps(s5, s4_rot));
+               _mm256_storeu_ps((float *)(Fout + m3), _mm256_sub_ps(s5, s4_rot));
+               tw1 += fstride * 4;
+               tw2 += fs2 * 4;
+               tw3 += fs3 * 4;
+               Fout += 4;
+            }
+         }
+#endif
+         for (;j<m;j++)
          {
             C_MUL(scratch[0],Fout[m] , *tw1 );
             C_MUL(scratch[1],Fout[m2] , *tw2 );
@@ -269,7 +346,65 @@ static void kf_bfly5(
       Fout4=Fout0+4*m;
 
       /* For non-custom modes, m is guaranteed to be a multiple of 4. */
-      for ( u=0; u<m; ++u ) {
+      u = 0;
+#ifdef VIVIVI_KISS_FFT_AVX2
+      {
+         const __m256 yar = _mm256_set1_ps(ya.r);
+         const __m256 yai = _mm256_set1_ps(ya.i);
+         const __m256 ybr = _mm256_set1_ps(yb.r);
+         const __m256 ybi = _mm256_set1_ps(yb.i);
+         const __m256 sign_pn = _mm256_setr_ps(1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f);
+         for (; u + 4 <= m; u += 4)
+         {
+            const size_t t1i = (size_t)u * fstride;
+            const size_t t2i = 2 * t1i;
+            const size_t t3i = 3 * t1i;
+            const size_t t4i = 4 * t1i;
+            __m256 w1 = _mm256_setr_ps(
+                tw[t1i].r, tw[t1i].i,
+                tw[t1i + fstride].r, tw[t1i + fstride].i,
+                tw[t1i + 2*fstride].r, tw[t1i + 2*fstride].i,
+                tw[t1i + 3*fstride].r, tw[t1i + 3*fstride].i);
+            __m256 w2 = _mm256_setr_ps(
+                tw[t2i].r, tw[t2i].i,
+                tw[t2i + 2*fstride].r, tw[t2i + 2*fstride].i,
+                tw[t2i + 4*fstride].r, tw[t2i + 4*fstride].i,
+                tw[t2i + 6*fstride].r, tw[t2i + 6*fstride].i);
+            __m256 w3 = _mm256_setr_ps(
+                tw[t3i].r, tw[t3i].i,
+                tw[t3i + 3*fstride].r, tw[t3i + 3*fstride].i,
+                tw[t3i + 6*fstride].r, tw[t3i + 6*fstride].i,
+                tw[t3i + 9*fstride].r, tw[t3i + 9*fstride].i);
+            __m256 w4 = _mm256_setr_ps(
+                tw[t4i].r, tw[t4i].i,
+                tw[t4i + 4*fstride].r, tw[t4i + 4*fstride].i,
+                tw[t4i + 8*fstride].r, tw[t4i + 8*fstride].i,
+                tw[t4i + 12*fstride].r, tw[t4i + 12*fstride].i);
+            __m256 s0 = _mm256_loadu_ps((const float *)Fout0);
+            __m256 s1 = vivivi_cpx_mul_avx(_mm256_loadu_ps((const float *)Fout1), w1);
+            __m256 s2 = vivivi_cpx_mul_avx(_mm256_loadu_ps((const float *)Fout2), w2);
+            __m256 s3 = vivivi_cpx_mul_avx(_mm256_loadu_ps((const float *)Fout3), w3);
+            __m256 s4 = vivivi_cpx_mul_avx(_mm256_loadu_ps((const float *)Fout4), w4);
+            __m256 s7 = _mm256_add_ps(s1, s4);
+            __m256 s10 = _mm256_sub_ps(s1, s4);
+            __m256 s8 = _mm256_add_ps(s2, s3);
+            __m256 s9 = _mm256_sub_ps(s2, s3);
+            __m256 s10_s = _mm256_shuffle_ps(s10, s10, 0xB1);
+            __m256 s9_s = _mm256_shuffle_ps(s9, s9, 0xB1);
+            _mm256_storeu_ps((float *)Fout0, _mm256_add_ps(s0, _mm256_add_ps(s7, s8)));
+            __m256 s5 = _mm256_fmadd_ps(s8, ybr, _mm256_fmadd_ps(s7, yar, s0));
+            __m256 s6 = _mm256_mul_ps(_mm256_fmadd_ps(s9_s, ybi, _mm256_mul_ps(s10_s, yai)), sign_pn);
+            _mm256_storeu_ps((float *)Fout1, _mm256_sub_ps(s5, s6));
+            _mm256_storeu_ps((float *)Fout4, _mm256_add_ps(s5, s6));
+            __m256 s11 = _mm256_fmadd_ps(s8, yar, _mm256_fmadd_ps(s7, ybr, s0));
+            __m256 s12 = _mm256_mul_ps(_mm256_fnmadd_ps(s10_s, ybi, _mm256_mul_ps(s9_s, yai)), sign_pn);
+            _mm256_storeu_ps((float *)Fout2, _mm256_add_ps(s11, s12));
+            _mm256_storeu_ps((float *)Fout3, _mm256_sub_ps(s11, s12));
+            Fout0 += 4; Fout1 += 4; Fout2 += 4; Fout3 += 4; Fout4 += 4;
+         }
+      }
+#endif
+      for ( ; u<m; ++u ) {
          scratch[0] = *Fout0;
 
          C_MUL(scratch[1] ,*Fout1, tw[u*fstride]);

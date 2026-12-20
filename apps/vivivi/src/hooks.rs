@@ -9231,3 +9231,1409 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 16D: 7 native game CPU detours (`VIVIVI_W16_HOOKS`, default ON)
+//   - Master gate: `VIVIVI_OPT_GAME_HOOKS` AND `VIVIVI_W16_HOOKS`
+//   - Per-hook toggles: `VIVIVI_W16_H1`..`VIVIVI_W16_H7` (default ON)
+// ---------------------------------------------------------------------------
+
+#[allow(unsafe_op_in_unsafe_fn)]
+mod wave16_hooks {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static H4_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    static ORIG_H1: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_H2: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_H3: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_H4: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_H5: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_H6: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_H7: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    fn env_enabled(name: &str) -> bool {
+        !std::env::var(name)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    }
+
+    // =======================================================================
+    // H4: Entity/resource readiness predicate (`0x0008_6D80`)
+    //   - 256-entry lock-free Granlund-Montgomery 64-bit div cache indexed by pool_type: u8
+    //   - Inlined & deduplicated ECS lookups `0x4e681d0` + `0x4e34680`, `0x5162130` + `0x4e2a2d0`
+    // =======================================================================
+
+    #[repr(align(32))]
+    struct GmSlot {
+        seq: AtomicU64,
+        stride: AtomicU64,
+        magic: AtomicU64,
+        params: AtomicU64,
+    }
+
+    impl GmSlot {
+        const fn new() -> Self {
+            Self {
+                seq: AtomicU64::new(0),
+                stride: AtomicU64::new(0),
+                magic: AtomicU64::new(0),
+                params: AtomicU64::new(0),
+            }
+        }
+    }
+
+    static GM_CACHE: [GmSlot; 256] = [const { GmSlot::new() }; 256];
+
+    /// Computes exact Granlund-Montgomery magic multiplier for dividing any `u64`
+    /// dividend by a `u32` divisor `d >= 1`.
+    /// Returns `(magic, params)` where `params = (kind << 56) | shift`:
+    /// - `kind == 0`: power of 2 (incl. 1) -> `n >> shift`
+    /// - `kind == 1`: simple high-mul -> `((n * m) >> 64) >> shift`
+    /// - `kind == 2`: add high-mul -> `(((n - t) >> 1) + t) >> shift`
+    #[inline]
+    pub(super) fn compute_gm_magic_u32(d: u32) -> (u64, u64) {
+        debug_assert!(d >= 1);
+        if d.is_power_of_two() {
+            return (0, d.trailing_zeros() as u64);
+        }
+        let d128 = d as u128;
+        let l = 32 - (d - 1).leading_zeros();
+        let s_simple = l - 1;
+        let two_p_simple = 1u128 << (64 + s_simple);
+        let q_s = two_p_simple / d128;
+        let r_s = two_p_simple % d128;
+        let e_s = d128 - r_s;
+        if e_s <= (1u128 << s_simple) && q_s + 1 <= u64::MAX as u128 {
+            return ((q_s + 1) as u64, (1u64 << 56) | (s_simple as u64));
+        }
+        let two_p = 1u128 << (64 + l);
+        let m_full = (two_p / d128) + 1;
+        let m_prime = (m_full - (1u128 << 64)) as u64;
+        (m_prime, (2u64 << 56) | ((l - 1) as u64))
+    }
+
+    #[inline(always)]
+    pub(super) fn gm_eval_u64(n: u64, magic: u64, params: u64) -> u64 {
+        let kind = params >> 56;
+        let shift = (params & 0xff) as u32;
+        match kind {
+            0 => n >> shift,
+            1 => (((n as u128).wrapping_mul(magic as u128)) >> 64) as u64 >> shift,
+            _ => {
+                let t = (((n as u128).wrapping_mul(magic as u128)) >> 64) as u64;
+                (((n - t) >> 1) + t) >> shift
+            }
+        }
+    }
+
+    #[inline]
+    fn fast_div_pool(pool_type: u8, diff: u64, stride: u64) -> u64 {
+        if stride == 0 {
+            return 0;
+        }
+        if stride > u32::MAX as u64 {
+            return diff / stride;
+        }
+        let slot = &GM_CACHE[pool_type as usize];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) == 0 {
+            let cached_d = slot.stride.load(Ordering::Relaxed);
+            let magic = slot.magic.load(Ordering::Relaxed);
+            let params = slot.params.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if slot.seq.load(Ordering::Relaxed) == s1 && cached_d == stride {
+                return gm_eval_u64(diff, magic, params);
+            }
+        }
+        let (magic, params) = compute_gm_magic_u32(stride as u32);
+        // Best-effort lock-free seqlock publish; on contention we still return exact result.
+        let cur = slot.seq.load(Ordering::Relaxed);
+        if (cur & 1) == 0
+            && slot
+                .seq
+                .compare_exchange(cur, cur.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            slot.stride.store(stride, Ordering::Relaxed);
+            slot.magic.store(magic, Ordering::Relaxed);
+            slot.params.store(params, Ordering::Relaxed);
+            slot.seq.store(cur.wrapping_add(2), Ordering::Release);
+        }
+        gm_eval_u64(diff, magic, params)
+    }
+
+    /// Shared ECS archetype lookup used by `0x4e681d0` (+0x78), `0x4e34680` (+0x44),
+    /// and `0x5162130` (+0x60).
+    #[inline(always)]
+    unsafe fn ecs_arch_header(base: usize, handle: u32) -> Option<(*const u8, u32, u32)> {
+        let arch_idx = ((handle >> 17) & 0x1f) as usize;
+        let arch = ((base + 0x0abb_f3b0) as *const u8).add(arch_idx * 0x238);
+        let stride = arch.add(0x14).cast::<u32>().read();
+        if stride == 0 {
+            return None;
+        }
+        Some((arch, stride, handle & 0x1ffff))
+    }
+
+    #[inline(always)]
+    unsafe fn ecs_comp_from_arch(arch: *const u8, stride: u32, idx: u32, slot_off: usize) -> *const u8 {
+        let comp_slot = arch.add(slot_off).cast::<u8>().read() as u32;
+        if comp_slot == 0xff {
+            return std::ptr::null();
+        }
+        let lookup = arch.add(0x20).cast::<*const u16>().read();
+        let row = stride.wrapping_mul(idx).wrapping_add(comp_slot) as usize;
+        let slot_idx = lookup.add(row).read() as u64;
+        if slot_idx == 0xffff {
+            return std::ptr::null();
+        }
+        let pools = arch.add(0x30).cast::<*const u8>().read();
+        let entry = pools.add((comp_slot as usize) << 4);
+        let elem_stride = entry.add(8).cast::<u64>().read();
+        let pool_base = entry.cast::<usize>().read();
+        pool_base.wrapping_add(slot_idx.wrapping_mul(elem_stride) as usize) as *const u8
+    }
+
+    #[inline(always)]
+    unsafe fn ecs_lookup_4e2a2d0(base: usize, handle: u32) -> *const u8 {
+        if (handle & 0x3e_0000) != 0x04_0000 {
+            return std::ptr::null();
+        }
+        let idx = handle & 0x1ffff;
+        let stride = ((base + 0x0abb_dfe4) as *const u32).read();
+        let lookup = ((base + 0x0abb_dff0) as *const *const u16).read();
+        let row = idx.wrapping_mul(stride).wrapping_add(8) as usize;
+        let slot_idx = lookup.add(row).read() as u64;
+        if slot_idx == 0xffff {
+            return std::ptr::null();
+        }
+        let pools = ((base + 0x0abb_e000) as *const *const u8).read();
+        let elem_stride = pools.add(0x88).cast::<u64>().read();
+        let pool_base = pools.add(0x80).cast::<usize>().read();
+        pool_base.wrapping_add(slot_idx.wrapping_mul(elem_stride) as usize) as *const u8
+    }
+
+    #[inline]
+    unsafe fn h4_entity_ready_impl(entity: *const u8, flag: u8) -> u8 {
+        let base = BASE.load(Ordering::Relaxed);
+        let comp28 = entity.add(0x28).cast::<*const u8>().read();
+        if comp28.is_null() {
+            return 0;
+        }
+        let kind = entity.add(0x30).read();
+        let check_0x86f36 = |entity: *const u8| -> u8 {
+            // SAFETY: valid entity pointer matching `0x0008_6F36`.
+            unsafe {
+                let p20 = entity.add(0x20).cast::<*const u8>().read();
+                let arg = p20.add(0x2a0).cast::<usize>().read();
+                let fn_452090: extern "win64" fn(usize) -> u8 = std::mem::transmute(base + 0x0045_2090);
+                if fn_452090(arg) == 0 {
+                    return 1;
+                }
+                let handle = entity.add(0x9c).cast::<u32>().read();
+                let obj = ecs_lookup_4e2a2d0(base, handle);
+                if obj.is_null() {
+                    return 0;
+                }
+                let sub = obj.add(0x30).cast::<*const u8>().read();
+                if sub.is_null() {
+                    return 0;
+                }
+                if sub.add(0x408).cast::<u32>().read() == 0 {
+                    return 0;
+                }
+                (sub.add(0x40c).cast::<u32>().read() != 0) as u8
+            }
+        };
+
+        if kind == 2 {
+            let handle = entity.add(0x9c).cast::<u32>().read();
+            let Some((arch, stride, idx)) = ecs_arch_header(base, handle) else {
+                return 0;
+            };
+            // Inlined `0x4e681d0` (+0x78)
+            let c1 = ecs_comp_from_arch(arch, stride, idx, 0x78);
+            if c1.is_null()
+                || c1.add(0x304).cast::<u32>().read() == 0
+                || c1.add(0x169).read() != 1
+            {
+                return 0;
+            }
+            // Deduplicated `0x4e34680` (+0x44) — reuses `arch`, `stride`, `idx`!
+            let c2 = ecs_comp_from_arch(arch, stride, idx, 0x44);
+            if c2.is_null() {
+                return 0;
+            }
+            let inner = c2.add(0x10).cast::<*const u8>().read();
+            if inner.is_null() {
+                return 0;
+            }
+            let fn_50385b0: extern "win64" fn(*const u8) -> u8 = std::mem::transmute(base + 0x0503_85b0);
+            if fn_50385b0(inner) != 0 {
+                return if flag != 0 { 1 } else { check_0x86f36(entity) };
+            }
+            let a = comp28.add(0x854).cast::<u32>().read();
+            let b = comp28.add(0xb14).cast::<u16>().read();
+            let fn_52f8e30: extern "win64" fn(u32, u16, u8) -> u32 = std::mem::transmute(base + 0x052f_8e30);
+            let r = fn_52f8e30(a, b, 1);
+            if flag == 0 && r == 0 {
+                return check_0x86f36(entity);
+            }
+            return (r != 0) as u8;
+        }
+
+        if kind == 4 {
+            if comp28.add(0x138).read() == 0x11 && comp28.add(0xa60).read() != 0 {
+                return 0;
+            }
+            let flags_a4 = entity.add(0xa4).cast::<u32>().read();
+            if ((!flags_a4) & 0x7ffe) == 0 {
+                return 1;
+            }
+            let a0 = entity.add(0xa0).cast::<u32>().read();
+            let fn_4d9d7a0: extern "win64" fn(u32, u32) -> u8 = std::mem::transmute(base + 0x04d9_d7a0);
+            if fn_4d9d7a0(a0, a0 >> 16) != 0 {
+                return 1;
+            }
+            if entity.add(0x80).cast::<usize>().read() == 0 {
+                return 1;
+            }
+            let handle = entity.add(0x9c).cast::<u32>().read();
+            let c3 = match ecs_arch_header(base, handle) {
+                Some((arch, stride, idx)) => ecs_comp_from_arch(arch, stride, idx, 0x60),
+                None => std::ptr::null(),
+            };
+            if c3.is_null() {
+                return 1;
+            }
+            if (c3.add(0x59).read() & 4) == 0 {
+                return 0;
+            }
+            let any_ptr = c3.add(0x18).cast::<u64>().read()
+                | c3.add(0x10).cast::<u64>().read()
+                | c3.add(0x20).cast::<u64>().read();
+            if any_ptr == 0 || (c3.add(0x58).read() & 1) != 0 {
+                return 1;
+            }
+            let count = c3.add(0x3c).cast::<u32>().read() as usize;
+            if count == 0 {
+                return 1;
+            }
+            let items = c3.add(0x40).cast::<*const *const u8>().read();
+            let pool_descs = (base + 0x0abb_e7c0) as *const *const u8;
+            let pool_bitmaps = (base + 0x0ab7_5fb0) as *const u8;
+            for i in 0..count {
+                let item = items.add(i).read();
+                if item.add(0x28).cast::<u64>().read() != 0 {
+                    continue;
+                }
+                let pool_type = item.add(0x30).read();
+                let desc = pool_descs.add(pool_type as usize).read();
+                let pool_base = desc.cast::<u64>().read();
+                let stride = desc.add(8).cast::<u32>().read() as u64;
+                let diff = (item as u64).wrapping_sub(pool_base);
+                let q = fast_div_pool(pool_type, diff, stride);
+                let bm = pool_bitmaps.add((pool_type as usize) << 4).cast::<*const u32>().read();
+                let bit_idx = (q as u32) << 2;
+                let word = bm.add((bit_idx >> 5) as usize).read();
+                if ((word >> (bit_idx & 31)) & 1) != 0 {
+                    // Original `0x86ef3: jb 0x86e71` with `ecx == 0` -> returns 0!
+                    return 0;
+                }
+            }
+            return 1;
+        }
+
+        1
+    }
+
+    extern "win64" fn h4_entity_ready_detour(entity: *const u8, flag: u8) -> u8 {
+        // SAFETY: title passes valid entity pointer matching `0x0008_6D80`.
+        unsafe { h4_entity_ready_impl(entity, flag) }
+    }
+
+    // =======================================================================
+    // H1: Scene/LOD tree update (`0x0262_8250`)
+    //   - Test-Before-Lock on all 4 unguarded lock RMWs
+    //   - Inline small (<= 64B) bitset zeroing
+    // =======================================================================
+
+    #[inline]
+    unsafe fn zero_bitset(dst: *mut u8, bytes: usize) {
+        if bytes == 0 || dst.is_null() {
+            return;
+        }
+        if bytes <= 64 {
+            let mut off = 0usize;
+            while off + 8 <= bytes {
+                dst.add(off).cast::<u64>().write_unaligned(0);
+                off += 8;
+            }
+            if off + 4 <= bytes {
+                dst.add(off).cast::<u32>().write_unaligned(0);
+                off += 4;
+            }
+            while off < bytes {
+                dst.add(off).write(0);
+                off += 1;
+            }
+        } else {
+            std::ptr::write_bytes(dst, 0, bytes);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn call_readiness(base: usize, node: *mut u8, flag: u8) -> u8 {
+        if H4_INSTALLED.load(Ordering::Relaxed) {
+            h4_entity_ready_impl(node, flag)
+        } else {
+            let f: extern "win64" fn(*const u8, u8) -> u8 = std::mem::transmute(base + 0x0008_6d80);
+            f(node, flag)
+        }
+    }
+
+    extern "win64" fn h1_lod_tree_update_detour(
+        node: *mut u8,
+        ctx: *const u8,
+        mask_a: u64,
+        mask_b: u64,
+        arg5: u8,
+        arg6: u8,
+        arg7: u8,
+    ) {
+        let base = BASE.load(Ordering::Relaxed);
+        // SAFETY: exact mirror of `0x0262_8250..0x0262_8668`.
+        unsafe {
+            let ctx_q0 = ctx.cast::<u64>().read();
+            let ctx_q8 = ctx.add(8).cast::<u64>().read();
+            let shift_idx = (ctx_q8 >> 33) & 0xf;
+            let cond = (((0x7d1eu32 >> shift_idx) & 1) != 0) && ((ctx_q8 & 4) == 0);
+            let r11b = call_readiness(base, node, 0) & 1;
+            let dl_94 = node.add(0x94).read();
+            if cond {
+                let p20 = node.add(0x20).cast::<*const u8>().read();
+                let b84 = p20.add(0x84).read();
+                let r2 = call_readiness(base, node, 1);
+                if r2 == 0 && (b84 & 7) != 4 {
+                    let bits_to_clear = ctx.cast::<u64>().read() >> 8;
+                    let g = &*((base + 0x08d7_aa70) as *const AtomicU64);
+                    // Test-Before-Lock #1: skip atomic bus lock when target bits are already clear.
+                    if (g.load(Ordering::Relaxed) & bits_to_clear) != 0 {
+                        g.fetch_and(!bits_to_clear, Ordering::AcqRel);
+                    }
+                }
+            }
+            let r12 = ctx_q0 >> 8;
+            let al_94: u8;
+            if arg5 != 0 {
+                let dl95 = node.add(0x95).read();
+                al_94 = node.add(0x94).read();
+                let bit3 = if (r12 & mask_a) != 0 { 8u8 } else { 0u8 };
+                node.add(0x95).write((dl95 & 0xf6) | bit3 | r11b);
+                let edx = (node.add(0x96).read() & 0xf) as u32;
+                let glob = ((base + 0x09df_7358) as *const u32).read();
+                node.add(0x90).write(if ((glob >> edx) & 1) != 0 { 0xff } else { 0x00 });
+            } else {
+                node.add(0x91).write(0);
+                let w8e = node.add(0x8e).cast::<u16>().read();
+                let w8c = node.add(0x8c).cast::<u16>().read();
+                let b94 = &*(node.add(0x94) as *const AtomicU8);
+                if w8e == w8c {
+                    // Test-Before-Lock #2: `lock or [rsi+0x94], 0x20`
+                    if (b94.load(Ordering::Relaxed) & 0x20) == 0 {
+                        b94.fetch_or(0x20, Ordering::AcqRel);
+                    }
+                } else {
+                    // Test-Before-Lock #3: `lock and [rsi+0x94], 0xdf`
+                    if (b94.load(Ordering::Relaxed) & 0x20) != 0 {
+                        b94.fetch_and(0xdf, Ordering::AcqRel);
+                    }
+                }
+                let ecx = if (r12 & mask_a) != 0 && (dl_94 & 0xc0) == 0x40 && arg6 != 0 {
+                    node.add(0x90).write(0);
+                    0u32
+                } else {
+                    node.add(0x90).read() as u32
+                };
+                let mut al95 = node.add(0x95).read();
+                let r8b = node.add(0x94).read();
+                let combined = mask_a | mask_b;
+                let bit3 = if (r12 & combined) != 0 { 8u8 } else { 0u8 };
+                al95 = (al95 & 0xf6) | r11b | bit3;
+                node.add(0x95).write(al95);
+                node.add(0x94).write(r8b & 0xbf);
+                let edx = if (r8b & 0x10) != 0 {
+                    ecx.max(0x33) - 0x33
+                } else {
+                    let mut d = ctx.read() as u32;
+                    let flag_g = ((base + 0x09df_7334) as *const u8).read();
+                    if d > ecx && (flag_g & 1) != 0 && (r12 & combined) != 0 {
+                        let w96 = node.add(0x96).cast::<u16>().read();
+                        let mask_g = ((base + 0x09df_7330) as *const u32).read();
+                        let r9_low = (w96 & 0xf) as u32;
+                        let clamp = ((mask_g >> r9_low) & 1) != 0
+                            || (node.add(0x80).cast::<usize>().read() == 0 && r9_low != 5 && r9_low != 0)
+                            || (w96 & 0x70) == 0x60
+                            || (w96 & 0x7f) == 0x15;
+                        if clamp {
+                            let c33 = ecx.wrapping_add(0x33);
+                            if c33 < d {
+                                d = c33;
+                            }
+                        }
+                    }
+                    d
+                };
+                al95 &= 0xfb;
+                node.add(0x90).write(edx as u8);
+                node.add(0x95).write(al95);
+                let r8_ptr = node.add(0x80).cast::<*mut u8>().read();
+                if !r8_ptr.is_null() && (ctx_q8 & 0x1e_0000_0000) != 0x0c_0000_0000 {
+                    let target = edx as u8;
+                    let p91 = &*(r8_ptr.add(0x91) as *const AtomicU8);
+                    let mut cur = p91.load(Ordering::Relaxed);
+                    while cur < target {
+                        match p91.compare_exchange_weak(
+                            cur,
+                            target,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(v) => cur = v,
+                        }
+                    }
+                    if node.add(0x90).read() == 0xff {
+                        let b95 = node.add(0x95).read();
+                        if (b95 & 8) != 0 && ((b95 | arg7) & 1) == 0 {
+                            let p94 = &*(r8_ptr.add(0x94) as *const AtomicU8);
+                            // Test-Before-Lock #4: `lock and [r8+0x94], 0xdf`
+                            if (p94.load(Ordering::Relaxed) & 0x20) != 0 {
+                                p94.fetch_and(0xdf, Ordering::AcqRel);
+                            }
+                        }
+                    }
+                }
+                let mut cur94 = node.add(0x94).read();
+                if r11b != 0 {
+                    cur94 &= 0x7f;
+                    node.add(0x94).write(cur94);
+                }
+                al_94 = cur94;
+            }
+            if (al_94 & 3) != 0 {
+                let w8e = node.add(0x8e).cast::<u16>().read();
+                let c95 = node.add(0x95).read();
+                node.add(0x95).write((c95 & 0xbf) | if w8e != 0 { 0x40 } else { 0 });
+                let limit = node.add(0x13c).cast::<i32>().read();
+                if limit != 0 {
+                    let bytes = (node.add(0x138).cast::<u32>().read() as usize) << 2;
+                    let dst = node.add(0x130).cast::<*mut u8>().read();
+                    zero_bitset(dst, bytes);
+                }
+                if (node.add(0xb4).cast::<u32>().read() & 0x3e) == 8 {
+                    #[repr(C, align(16))]
+                    struct LookupRes {
+                        _f0: u32,
+                        len: u32,
+                        ptr: *mut u32,
+                    }
+                    let mut res = LookupRes { _f0: 0, len: 0, ptr: std::ptr::null_mut() };
+                    let fn_404d400: extern "win64" fn(*mut u8, *mut LookupRes) -> u8 =
+                        std::mem::transmute(base + 0x0404_d400);
+                    let ok = fn_404d400(node, &mut res);
+                    if ok != 0 {
+                        node.add(0x95).write(node.add(0x95).read() | 0x40);
+                        if res.len != 0 && !res.ptr.is_null() {
+                            let cur_limit = node.add(0x13c).cast::<i32>().read();
+                            let bitset = node.add(0x130).cast::<*mut u32>().read();
+                            for i in 0..res.len as usize {
+                                let v = res.ptr.add(i).read();
+                                if (v as i32) < cur_limit {
+                                    let word = bitset.add((v >> 5) as usize);
+                                    word.write(word.read() | (1u32 << (v & 31)));
+                                }
+                            }
+                        }
+                    }
+                    if !res.ptr.is_null() {
+                        let fn_4d9c130: extern "win64" fn(*mut u32) =
+                            std::mem::transmute(base + 0x04d9_c130);
+                        fn_4d9c130(res.ptr);
+                    }
+                }
+            } else if (node.add(0x97).read() & 2) != 0 && node.add(0x13c).cast::<i32>().read() != 0 {
+                let bytes = (node.add(0x138).cast::<u32>().read() as usize) << 2;
+                let dst = node.add(0x130).cast::<*mut u8>().read();
+                zero_bitset(dst, bytes);
+            }
+            if arg7 != 0 {
+                let fn_2283440: extern "win64" fn(*mut u8) =
+                    std::mem::transmute(base + 0x0228_3440);
+                fn_2283440(node);
+            }
+        }
+    }
+
+    // =======================================================================
+    // H2: LOD distances + blend widths (`0x0557_9CE0`)
+    //   - Single gs:[0x58] + _tls_index read fast path of `0x04e656e0`
+    //   - Branchless 4-lane SSE `vminps` preserving exact IEEE NaN operand order
+    // =======================================================================
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn read_tls_array() -> *const *const u8 {
+        let ptr: *const *const u8;
+        std::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) ptr,
+            options(nostack, readonly, preserves_flags),
+        );
+        ptr
+    }
+
+    #[inline]
+    pub(super) fn lod_blend_widths_simd(d_scaled: [f32; 4], count: u32) -> [f32; 4] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::*;
+            let d = _mm_loadu_ps(d_scaled.as_ptr());
+            let d_prev = _mm_castsi128_ps(_mm_slli_si128(_mm_castps_si128(d), 4));
+            let diffs = _mm_sub_ps(d, d_prev);
+            let widths = _mm_mul_ps(diffs, _mm_set1_ps(0.5));
+            let c0 = if count == 1 { 20.0f32 } else { 5.0f32 };
+            let c1 = if count == 2 { 20.0f32 } else { 5.0f32 };
+            let c2 = if count == 3 { 20.0f32 } else { 5.0f32 };
+            // `minps(caps, widths)` returns `widths` if either operand is NaN — exact `vminss` order!
+            let caps = _mm_set_ps(-1.0f32, c2, c1, c0);
+            let res = _mm_min_ps(caps, widths);
+            let mut out = [0.0f32; 4];
+            _mm_storeu_ps(out.as_mut_ptr(), res);
+            out[3] = -1.0f32;
+            out
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            lod_blend_widths_scalar(d_scaled, count)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lod_blend_widths_scalar(d_scaled: [f32; 4], count: u32) -> [f32; 4] {
+        // Exact x86 `vminss(a, b)` semantics: `if a < b { a } else { b }` (returns `b` on NaN).
+        let vminss = |a: f32, b: f32| if a < b { a } else { b };
+        let c0 = if count == 1 { 20.0f32 } else { 5.0f32 };
+        let c1 = if count == 2 { 20.0f32 } else { 5.0f32 };
+        let c2 = if count == 3 { 20.0f32 } else { 5.0f32 };
+        [
+            vminss(c0, 0.5f32 * d_scaled[0]),
+            vminss(c1, (d_scaled[1] - d_scaled[0]) * 0.5f32),
+            vminss(c2, (d_scaled[2] - d_scaled[1]) * 0.5f32),
+            -1.0f32,
+        ]
+    }
+
+    extern "win64" fn h2_lod_distances_detour(
+        obj: *const u8,
+        out_dist: *mut [f32; 4],
+        out_blend: *mut [f32; 4],
+    ) -> u32 {
+        let base = BASE.load(Ordering::Relaxed);
+        // SAFETY: exact mirror of `0x0557_9CE0..0x0557_9E1F` and fast path of `0x04E6_56E0`.
+        unsafe {
+            let mut d = [0.0f32; 4];
+            let mut count = 0u32;
+            let data = obj.add(8).cast::<*const u8>().read();
+            if data.add(0x50).cast::<u64>().read() != 0 {
+                d[0] = data.add(0x70).cast::<f32>().read();
+                if data.add(0x58).cast::<u64>().read() != 0 {
+                    d[1] = data.add(0x74).cast::<f32>().read();
+                    if data.add(0x60).cast::<u64>().read() != 0 {
+                        d[2] = data.add(0x78).cast::<f32>().read();
+                        if data.add(0x68).cast::<u64>().read() != 0 {
+                            d[3] = data.add(0x7c).cast::<f32>().read();
+                            count = 3;
+                        } else {
+                            count = 2;
+                        }
+                    } else {
+                        count = 1;
+                    }
+                }
+            }
+
+            let vtbl = obj.cast::<*const usize>().read();
+            let vfn_addr = vtbl.add(0x180 / 8).read();
+            let scale: f32 = if vfn_addr == base + 0x04e6_56e0 {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let tls_idx = ((base + 0x06e0_8b2c) as *const u32).read() as usize;
+                    let tls_array = read_tls_array();
+                    let tls_slot = tls_array.add(tls_idx).read();
+                    if tls_slot.add(8).read() != 0 {
+                        let tls0 = tls_array.read();
+                        let flags = tls0.add(0x12d8).cast::<u32>().read();
+                        let kind = obj.add(0x33c).read();
+                        let tbl = (base + 0x0a15_e080) as *const u8;
+                        let sh = (((flags & 0x20) >> 5) << 7) as usize;
+                        if (kind & 0x1a) == 2 {
+                            let (off_a, off_b) = if (flags & 6) != 0 {
+                                (0x12cusize, 0x108usize)
+                            } else {
+                                (sh + 0xac, sh + 0x88)
+                            };
+                            tbl.add(off_a + 4).cast::<f32>().read()
+                                * tbl.add(off_b).cast::<f32>().read()
+                        } else if (kind & 4) != 0 {
+                            let (off_a, off_b) = if (flags & 6) != 0 {
+                                (0x12cusize, 0x10cusize)
+                            } else {
+                                (sh + 0xac, sh + 0x8c)
+                            };
+                            tbl.add(off_a + 8).cast::<f32>().read()
+                                * tbl.add(off_b).cast::<f32>().read()
+                        } else {
+                            let off = if (flags & 6) != 0 { 0x100usize } else { sh + 0x80 };
+                            tbl.add(off).cast::<f32>().read()
+                        }
+                    } else {
+                        let f: extern "win64" fn(*const u8) -> f32 = std::mem::transmute(vfn_addr);
+                        f(obj)
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let f: extern "win64" fn(*const u8) -> f32 = std::mem::transmute(vfn_addr);
+                    f(obj)
+                }
+            } else {
+                let f: extern "win64" fn(*const u8) -> f32 = std::mem::transmute(vfn_addr);
+                f(obj)
+            };
+
+            let d_scaled = [scale * d[0], scale * d[1], scale * d[2], scale * d[3]];
+            out_dist.write(d_scaled);
+            out_blend.write(lod_blend_widths_simd(d_scaled, count));
+            count
+        }
+    }
+
+    // =======================================================================
+    // H3: 2-stage ITU-R BS.1770 K-weighting biquad + energy sum (`0x04E5_F5E0`)
+    //   - Pure 0-global function; both `0x04e5f640` stages inlined in XMM regs
+    // =======================================================================
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn kweight_stage_fma(s: *mut u8, x: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
+        use std::arch::x86_64::*;
+        let x0 = _mm_permute_ps::<0x00>(x);
+        let x1 = _mm_permute_ps::<0x55>(x);
+        let x2 = _mm_permute_ps::<0xaa>(x);
+        let x3 = _mm_permute_ps::<0xff>(x);
+        let mut y = _mm_mul_ps(x3, _mm_load_ps(s.add(0x50).cast::<f32>()));
+        y = _mm_fmadd_ps(x2, _mm_load_ps(s.add(0x60).cast::<f32>()), y);
+        y = _mm_fmadd_ps(x1, _mm_load_ps(s.add(0x70).cast::<f32>()), y);
+        let s1 = _mm_load_ps(s.add(0x10).cast::<f32>());
+        y = _mm_fmadd_ps(x0, _mm_load_ps(s.add(0x80).cast::<f32>()), y);
+        let s0 = _mm_load_ps(s.cast::<f32>());
+        y = _mm_fmadd_ps(s0, _mm_load_ps(s.add(0x90).cast::<f32>()), y);
+        y = _mm_fmadd_ps(s1, _mm_load_ps(s.add(0xa0).cast::<f32>()), y);
+        let t2 = _mm_shuffle_ps::<0x98>(_mm_movelh_ps(s0, y), y);
+        let t1 = _mm_shuffle_ps::<0x48>(_mm_movelh_ps(s1, s0), y);
+        let mut out = _mm_mul_ps(t2, _mm_load_ps(s.add(0x30).cast::<f32>()));
+        out = _mm_fmadd_ps(t1, _mm_load_ps(s.add(0x40).cast::<f32>()), out);
+        out = _mm_fmadd_ps(y, _mm_load_ps(s.add(0x20).cast::<f32>()), out);
+        _mm_store_ps(s.add(0x10).cast::<f32>(), _mm_permute_ps::<0xaa>(y));
+        _mm_store_ps(s.cast::<f32>(), _mm_permute_ps::<0xff>(y));
+        out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx,fma")]
+    pub(super) unsafe fn kweight_biquad_fma(state: *mut u8, input: *const [f32; 4], ch: u32) -> f32 {
+        use std::arch::x86_64::*;
+        let off = (ch as usize).wrapping_mul(0xb0);
+        let x = _mm_loadu_ps(input.cast::<f32>());
+        let mid = kweight_stage_fma(state.add(off + 0x8d90), x);
+        let out = kweight_stage_fma(state.add(off + 0x98a0), mid);
+        let sq = _mm_mul_ps(out, out);
+        let h1 = _mm_hadd_ps(sq, sq);
+        let h2 = _mm_hadd_ps(h1, h1);
+        _mm_cvtss_f32(h2)
+    }
+
+    pub(super) unsafe fn kweight_biquad_scalar(state: *mut u8, input: *const [f32; 4], ch: u32) -> f32 {
+        let stage = |s: *mut u8, x: [f32; 4]| -> [f32; 4] {
+            // SAFETY: valid 16-byte aligned biquad stage matching `0x04E5_F640`.
+            unsafe {
+                let ld = |off: usize| -> [f32; 4] { s.add(off).cast::<[f32; 4]>().read() };
+                let s0 = ld(0x00);
+                let s1 = ld(0x10);
+                let c20 = ld(0x20);
+                let c30 = ld(0x30);
+                let c40 = ld(0x40);
+                let c50 = ld(0x50);
+                let c60 = ld(0x60);
+                let c70 = ld(0x70);
+                let c80 = ld(0x80);
+                let c90 = ld(0x90);
+                let ca0 = ld(0xa0);
+                let mut y = [0.0f32; 4];
+                for i in 0..4 {
+                    let mut v = x[3] * c50[i];
+                    v = x[2].mul_add(c60[i], v);
+                    v = x[1].mul_add(c70[i], v);
+                    v = x[0].mul_add(c80[i], v);
+                    v = s0[i].mul_add(c90[i], v);
+                    v = s1[i].mul_add(ca0[i], v);
+                    y[i] = v;
+                }
+                let t2 = [s0[0], y[0], y[1], y[2]];
+                let t1 = [s1[0], s0[0], y[0], y[1]];
+                let mut out = [0.0f32; 4];
+                for i in 0..4 {
+                    let mut v = t2[i] * c30[i];
+                    v = t1[i].mul_add(c40[i], v);
+                    v = y[i].mul_add(c20[i], v);
+                    out[i] = v;
+                }
+                s.add(0x10).cast::<[f32; 4]>().write([y[2]; 4]);
+                s.cast::<[f32; 4]>().write([y[3]; 4]);
+                out
+            }
+        };
+        let off = (ch as usize).wrapping_mul(0xb0);
+        let mid = stage(state.add(off + 0x8d90), input.read());
+        let out = stage(state.add(off + 0x98a0), mid);
+        let sq = [out[0] * out[0], out[1] * out[1], out[2] * out[2], out[3] * out[3]];
+        (sq[0] + sq[1]) + (sq[2] + sq[3])
+    }
+
+    extern "win64" fn h3_kweight_biquad_detour(
+        state: *mut u8,
+        input: *const [f32; 4],
+        ch: u32,
+    ) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: feature-detected AVX+FMA; valid aligned filter state and input.
+            return unsafe { kweight_biquad_fma(state, input, ch) };
+        }
+        // SAFETY: valid filter state and input.
+        unsafe { kweight_biquad_scalar(state, input, ch) }
+    }
+
+    // =======================================================================
+    // H5: Fused 4-fn read-only predicate (`0x04EC_80C0`)
+    //   - Combines `0x04ec80c0` + `0x04ec8110` + `0x04ec8180` + `0x04ec8200`
+    // =======================================================================
+
+    #[inline(always)]
+    fn cvttss_i64_exact(v: f32) -> i64 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_cvttss_si64(std::arch::x86_64::_mm_set_ss(v))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            if v.is_nan() || v < i64::MIN as f32 || v >= 9223372036854775808.0f32 {
+                i64::MIN
+            } else {
+                v as i64
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn h5_fused_pred_impl(
+        obj: *const u8,
+        flags: u8,
+        tbl_global: *const u8,
+        g1_idx: u8,
+        g2_idx: u8,
+    ) -> u8 {
+        if (flags & 1) == 0 {
+            return 0;
+        }
+        let p0 = obj.cast::<*const u8>().read();
+        let idx14 = p0.add(0xd14).cast::<u16>().read() as usize;
+        let tbl_off = idx14 * 48;
+        if (tbl_global.add(tbl_off).cast::<u32>().read() & 0x1c) != 0x10 {
+            return 0;
+        }
+        let type_id = p0.add(0xd10).cast::<u32>().read();
+        if type_id != 0x7f3a_6aa9 {
+            // `0x4ec8110` returns 0 (needs 0x7f3a6aa9); `0x4ec8180` returns 0 -> `0 ^ 1 = 1`.
+            return 1;
+        }
+        // Share intermediate pointers across both `0x4ec8110` and `0x4ec8180`!
+        let p0_vtbl = p0.cast::<*const u8>().read();
+        let r8 = p0_vtbl.add(0x50).cast::<*const u8>().read();
+        let p0_c88 = p0.add(0xc88).cast::<*const u8>().read();
+        let p1 = obj.add(8).cast::<*const *const u8>().read();
+        let base_slot = p0_c88.cast::<u16>().read() as usize;
+
+        if g1_idx != 0 {
+            let entry = r8.add((g1_idx as usize) << 4);
+            let w_m8 = entry.sub(8).cast::<u16>().read() as usize;
+            let w_m6 = entry.sub(6).cast::<u16>().read() as usize;
+            let field_off = p0_c88.add((base_slot + w_m6) * 24 + 0xc).cast::<u16>().read() as usize;
+            let target = p1.add(w_m8).read();
+            let fval = target.add(field_off).cast::<f32>().read();
+            if (cvttss_i64_exact(fval) & 1) != 0 {
+                return 0;
+            }
+        }
+        if g2_idx == 0 {
+            return 1;
+        }
+        let entry = r8.add((g2_idx as usize) << 4);
+        let w_m8 = entry.sub(8).cast::<u16>().read() as usize;
+        let w_m6 = entry.sub(6).cast::<u16>().read() as usize;
+        let field_off = p0_c88.add((base_slot + w_m6) * 24 + 0xc).cast::<u16>().read() as usize;
+        let target = p1.add(w_m8).read();
+        let val = target.add(field_off).cast::<u32>().read();
+        (val == 0) as u8
+    }
+
+    extern "win64" fn h5_fused_pred_detour(obj: *const u8, flags: u8) -> u8 {
+        let base = BASE.load(Ordering::Relaxed);
+        // SAFETY: exact mirror of `0x04EC_80C0` fused with `0x04EC_8110`/`8180`/`8200`.
+        unsafe {
+            let tbl_global = ((base + 0x0842_0a48) as *const *const u8).read();
+            let g1 = ((base + 0x07b9_a44f) as *const u8).read();
+            let g2 = ((base + 0x07b9_a445) as *const u8).read();
+            h5_fused_pred_impl(obj, flags, tbl_global, g1, g2)
+        }
+    }
+
+    // =======================================================================
+    // H6: Audio `f32 -> i16` PCM conversion (`0x04E6_4B10`)
+    //   - TLS aligned scratch buffer (eliminates `_chkstk`)
+    //   - 256-bit AVX2 YMM loop (16 floats/iter) + exact bulk/tail semantics
+    // =======================================================================
+
+    const PCM_SCALE: f32 = 32767.0;
+
+    #[repr(align(32))]
+    struct AlignedScratch(Vec<i16>);
+
+    thread_local! {
+        static H6_SCRATCH: RefCell<AlignedScratch> = const { RefCell::new(AlignedScratch(Vec::new())) };
+    }
+
+    /// Exact match of `vcvtps2dq(x * 32767.0)` + `vpackssdw` (round-to-nearest-even, NaN/+-inf -> -32768).
+    #[inline]
+    pub(super) fn f32_to_i16_bulk_scalar_sample(x: f32) -> i16 {
+        let scaled = x * PCM_SCALE;
+        let i = if scaled.is_nan() || scaled < (i32::MIN as f32) || scaled >= 2147483648.0f32 {
+            i32::MIN
+        } else {
+            scaled.round_ties_even() as i32
+        };
+        i.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    }
+
+    /// Exact match of the original tail loop: `vfmadd231ps(0.5, x, 32767.0)` -> `vroundps(_, 9)` (floor)
+    /// -> `vcvttps2dq` -> `vpackssdw`.
+    #[inline]
+    pub(super) fn f32_to_i16_tail_scalar_sample(x: f32) -> i16 {
+        let v = x.mul_add(PCM_SCALE, 0.5f32).floor();
+        let i = if v.is_nan() || v < (i32::MIN as f32) || v >= 2147483648.0f32 {
+            i32::MIN
+        } else {
+            v as i32
+        };
+        i.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn convert_f32_to_i16_avx2(src: *const f32, dst: *mut i16, count: usize) {
+        use std::arch::x86_64::*;
+        let scale = _mm256_set1_ps(PCM_SCALE);
+        let bulk = count & !7;
+        let mut i = 0usize;
+        // 16 floats -> 16 i16 per iteration (YMM AVX2).
+        while i + 16 <= bulk {
+            let a = _mm256_mul_ps(_mm256_loadu_ps(src.add(i)), scale);
+            let b = _mm256_mul_ps(_mm256_loadu_ps(src.add(i + 8)), scale);
+            let ia = _mm256_cvtps_epi32(a);
+            let ib = _mm256_cvtps_epi32(b);
+            let packed = _mm256_packs_epi32(ia, ib);
+            // Fix per-128-bit-lane interleaving: [ia0..3, ia4..7, ib0..3, ib4..7].
+            let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+            _mm256_storeu_si256(dst.add(i).cast::<__m256i>(), ordered);
+            i += 16;
+        }
+        // Remaining 8 floats (if `bulk` wasn't a multiple of 16).
+        if i + 8 <= bulk {
+            let s128 = _mm_set1_ps(PCM_SCALE);
+            let lo = _mm_mul_ps(_mm_loadu_ps(src.add(i)), s128);
+            let hi = _mm_mul_ps(_mm_loadu_ps(src.add(i + 4)), s128);
+            let ilo = _mm_cvtps_epi32(lo);
+            let ihi = _mm_cvtps_epi32(hi);
+            let packed = _mm_packs_epi32(ilo, ihi);
+            _mm_storeu_si128(dst.add(i).cast::<__m128i>(), packed);
+            i += 8;
+        }
+        // Exact tail (0..7 samples): `floor(fma(x, 32767.0, 0.5)) -> cvttps2dq -> packssdw`.
+        while i < count {
+            dst.add(i).write(f32_to_i16_tail_scalar_sample(src.add(i).read()));
+            i += 1;
+        }
+    }
+
+    pub(super) unsafe fn convert_f32_to_i16_scalar(src: *const f32, dst: *mut i16, count: usize) {
+        let bulk = count & !7;
+        for i in 0..bulk {
+            dst.add(i).write(f32_to_i16_bulk_scalar_sample(src.add(i).read()));
+        }
+        for i in bulk..count {
+            dst.add(i).write(f32_to_i16_tail_scalar_sample(src.add(i).read()));
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn convert_f32_to_i16(src: *const f32, dst: *mut i16, count: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            convert_f32_to_i16_avx2(src, dst, count);
+            return;
+        }
+        convert_f32_to_i16_scalar(src, dst, count);
+    }
+
+    extern "win64" fn h6_audio_f32_to_i16_detour(stream: *mut u8) -> u32 {
+        let base = BASE.load(Ordering::Relaxed);
+        // SAFETY: exact mirror of `0x04E6_4B10..0x04E6_4EAE`.
+        unsafe {
+            let idx = stream.add(0x5b58).cast::<i32>().read();
+            let tbl = (base + 0x09ae_8960) as *const u8;
+            let row_off = (idx as isize) * 12;
+            let slot = tbl.offset(row_off + 0x338).cast::<i32>().read();
+            let fn_4eaa940: extern "win64" fn(i32, u32) = std::mem::transmute(base + 0x04ea_a940);
+            let fn_4e64eb0: extern "win64" fn(i32) = std::mem::transmute(base + 0x04e6_4eb0);
+            if slot < 0 {
+                fn_4eaa940(idx, 4);
+                fn_4e64eb0(idx);
+                return 0;
+            }
+            let byte_len = tbl.offset(row_off + 0x334).cast::<i32>().read();
+            let samples = byte_len >> 2;
+            if samples <= 0 {
+                fn_4eaa940(idx, 4);
+                fn_4e64eb0(idx);
+                return (samples.wrapping_add(samples)) as u32;
+            }
+            let src_base = ((base + 0x09ae_98a8) as *const *const u8).read();
+            let src = src_base
+                .add((slot.wrapping_mul(0x1e00) as usize) + 0x14000)
+                .cast::<f32>();
+            let count = samples as usize;
+            let fn_4e64f00: extern "win64" fn(*mut u8, *const i16, u32, u32, u8) =
+                std::mem::transmute(base + 0x04e6_4f00);
+
+            H6_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.0.len() < count {
+                    scratch.0.resize(count, 0);
+                }
+                let dst = scratch.0.as_mut_ptr();
+                // SAFETY: `src` holds `count` floats, `dst` has len >= `count`, `stream+0x100` valid.
+                unsafe {
+                    convert_f32_to_i16(src, dst, count);
+                    fn_4e64f00(stream.add(0x100), dst, (samples.wrapping_add(samples)) as u32, 0, 0);
+                }
+            });
+
+            let cur_idx = stream.add(0x5b58).cast::<i32>().read();
+            fn_4eaa940(cur_idx, 4);
+            fn_4e64eb0(stream.add(0x5b58).cast::<i32>().read());
+            (samples.wrapping_add(samples)) as u32
+        }
+    }
+
+    // =======================================================================
+    // H7: Vyukov MPMC priority-queue pop (`0x04D9_D9F0`)
+    //   - Inlines `0x04d9da50` + `0x04d9da60`, hoists queue array base,
+    //     adds `spin_loop()` on CAS/jns retry.
+    // =======================================================================
+
+    #[inline]
+    pub(super) unsafe fn mpmc_queue_pop(q: *mut u8) -> *mut u8 {
+        let tail_atomic = &*(q.add(4) as *const AtomicU32);
+        let mut tail = tail_atomic.load(Ordering::Relaxed);
+        loop {
+            let slot = (tail & 0x7ff) as usize;
+            let seq_atomic = &*(q.add(8 + slot * 4) as *const AtomicU32);
+            let seq = seq_atomic.load(Ordering::Acquire);
+            let next_tail = tail.wrapping_add(1);
+            let diff = seq.wrapping_sub(next_tail) as i32;
+            if diff == 0 {
+                match tail_atomic.compare_exchange_weak(
+                    tail,
+                    next_tail,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let item = q.add(0x2008 + slot * 8).cast::<*mut u8>().read();
+                        seq_atomic.store(tail.wrapping_add(0x800), Ordering::Release);
+                        return item;
+                    }
+                    Err(actual) => {
+                        tail = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            } else if diff < 0 {
+                return std::ptr::null_mut();
+            } else {
+                core::hint::spin_loop();
+                tail = tail_atomic.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    extern "win64" fn h7_mpmc_pop_detour(pq: *mut u8) -> *mut u8 {
+        // SAFETY: exact mirror of `0x04D9_D9F0` + `0x04D9_DA50` + `0x04D9_DA60`.
+        unsafe {
+            let mut prio = pq.add(0x18).cast::<i32>().read();
+            if prio < 0 {
+                return std::ptr::null_mut();
+            }
+            let arr_base = pq.add(8).cast::<*mut u8>().read();
+            while prio >= 0 {
+                let q = arr_base.add((prio as usize) * 0x6008);
+                let head = (*(q as *const AtomicU32)).load(Ordering::Relaxed);
+                let tail = (*(q.add(4) as *const AtomicU32)).load(Ordering::Relaxed);
+                if head != tail {
+                    let item = mpmc_queue_pop(q);
+                    if !item.is_null() {
+                        return item;
+                    }
+                }
+                prio -= 1;
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    // =======================================================================
+    // Installer
+    // =======================================================================
+
+    pub fn install(blake3_hex: &str, base: usize) {
+        if !env_enabled("VIVIVI_OPT_GAME_HOOKS") || !env_enabled("VIVIVI_W16_HOOKS") {
+            return;
+        }
+        let Some(w16) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.w16) else {
+            return;
+        };
+        BASE.store(base, Ordering::Release);
+
+        let mut installed: Vec<&'static str> = Vec::with_capacity(7);
+        let try_detour = |label: &'static str,
+                          env_flag: &'static str,
+                          f: &vivivi_game::hooks::Function,
+                          hook: usize,
+                          orig: &AtomicUsize,
+                          installed: &mut Vec<&'static str>| {
+            if !env_enabled(env_flag) {
+                return false;
+            }
+            // SAFETY: verified exact build hash & entry bytes; no title threads running yet.
+            match unsafe { vivivi_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, orig) } {
+                Ok(()) => {
+                    installed.push(label);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!("hook: wave16 {label} at title+{:#x} not placed: {e}", f.rva);
+                    false
+                }
+            }
+        };
+
+        // Install H4 first so H1 can observe `H4_INSTALLED`.
+        if try_detour(
+            "H4(0x00086d80)",
+            "VIVIVI_W16_H4",
+            &w16.h4_entity_ready,
+            h4_entity_ready_detour as *const () as usize,
+            &ORIG_H4,
+            &mut installed,
+        ) {
+            H4_INSTALLED.store(true, Ordering::Release);
+        }
+        try_detour(
+            "H1(0x02628250)",
+            "VIVIVI_W16_H1",
+            &w16.h1_lod_tree_update,
+            h1_lod_tree_update_detour as *const () as usize,
+            &ORIG_H1,
+            &mut installed,
+        );
+        try_detour(
+            "H2(0x05579ce0)",
+            "VIVIVI_W16_H2",
+            &w16.h2_lod_distances,
+            h2_lod_distances_detour as *const () as usize,
+            &ORIG_H2,
+            &mut installed,
+        );
+        try_detour(
+            "H3(0x04e5f5e0)",
+            "VIVIVI_W16_H3",
+            &w16.h3_kweight_biquad,
+            h3_kweight_biquad_detour as *const () as usize,
+            &ORIG_H3,
+            &mut installed,
+        );
+        try_detour(
+            "H5(0x04ec80c0)",
+            "VIVIVI_W16_H5",
+            &w16.h5_fused_pred,
+            h5_fused_pred_detour as *const () as usize,
+            &ORIG_H5,
+            &mut installed,
+        );
+        try_detour(
+            "H6(0x04e64b10)",
+            "VIVIVI_W16_H6",
+            &w16.h6_audio_f32_to_i16,
+            h6_audio_f32_to_i16_detour as *const () as usize,
+            &ORIG_H6,
+            &mut installed,
+        );
+        try_detour(
+            "H7(0x04d9d9f0)",
+            "VIVIVI_W16_H7",
+            &w16.h7_mpmc_pop,
+            h7_mpmc_pop_detour as *const () as usize,
+            &ORIG_H7,
+            &mut installed,
+        );
+
+        if !installed.is_empty() {
+            tracing::info!(
+                "hook: Wave 16D installed {}/7 detours: {} (VIVIVI_W16_HOOKS)",
+                installed.len(),
+                installed.join(", ")
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wave16_gm_div_exactness() {
+            let strides: [u32; 13] = [1, 2, 3, 7, 16, 24, 48, 56, 64, 96, 128, 1000, u32::MAX];
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            for &d in &strides {
+                let (m, p) = compute_gm_magic_u32(d);
+                let d64 = d as u64;
+                let edges = [
+                    0u64,
+                    1,
+                    u64::MAX,
+                    d64.wrapping_sub(1),
+                    d64,
+                    d64.saturating_add(1),
+                    u64::MAX - 1,
+                    (1u64 << 32) - 1,
+                    1u64 << 32,
+                ];
+                for &n in &edges {
+                    assert_eq!(gm_eval_u64(n, m, p), n / d64, "edge n={n} d={d}");
+                }
+                for _ in 0..500 {
+                    let n = next_u64();
+                    assert_eq!(gm_eval_u64(n, m, p), n / d64, "rand n={n} d={d}");
+                }
+            }
+        }
+
+        #[test]
+        fn wave16_kweight_biquad_parity() {
+            #[repr(align(16))]
+            struct Buf([u8; 0x98a0 + 0xb0]);
+            let mut buf_fma = Box::new(Buf([0u8; 0x98a0 + 0xb0]));
+            let mut buf_ref = Box::new(Buf([0u8; 0x98a0 + 0xb0]));
+
+            let mut rng = 0x1234_5678_9abc_def1u64;
+            let mut next_f32 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ((rng as i64 % 2001) as f32) * 0.001
+            };
+            for stage_off in [0x8d90usize, 0x98a0usize] {
+                for slot in 0..11usize {
+                    let vals = [next_f32() * 0.25; 4];
+                    unsafe {
+                        buf_fma.0.as_mut_ptr().add(stage_off + slot * 16).cast::<[f32; 4]>().write(vals);
+                        buf_ref.0.as_mut_ptr().add(stage_off + slot * 16).cast::<[f32; 4]>().write(vals);
+                    }
+                }
+            }
+            for _ in 0..1000 {
+                let x = [next_f32(), next_f32(), next_f32(), next_f32()];
+                let r_ref = unsafe { kweight_biquad_scalar(buf_ref.0.as_mut_ptr(), &x, 0) };
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+                    let r_fma = unsafe { kweight_biquad_fma(buf_fma.0.as_mut_ptr(), &x, 0) };
+                    assert!(
+                        (r_fma - r_ref).abs() <= 1e-7 * r_ref.abs().max(1.0),
+                        "fma={r_fma} ref={r_ref}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn wave16_lod_blend_nan_order_and_simd() {
+            let cases: &[[f32; 4]] = &[
+                [10.0, 30.0, 80.0, 200.0],
+                [f32::NAN, 30.0, 80.0, 200.0],
+                [10.0, f32::NAN, 80.0, 200.0],
+                [10.0, 30.0, f32::NAN, 200.0],
+                [-0.0, 0.0, 10.0, 100.0],
+                [f32::INFINITY, f32::NEG_INFINITY, 5.0, 10.0],
+                [0.5, 1.5, 100.0, 150.0],
+            ];
+            for count in 0..=3u32 {
+                for &d in cases {
+                    let got = lod_blend_widths_simd(d, count);
+                    let want = lod_blend_widths_scalar(d, count);
+                    for lane in 0..4 {
+                        assert_eq!(
+                            got[lane].to_bits(),
+                            want[lane].to_bits(),
+                            "count={count} d={d:?} lane={lane}: got={} want={}",
+                            got[lane],
+                            want[lane]
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn wave16_f32_to_i16_avx2_and_tails() {
+            let base_vals = [
+                -2.0f32,
+                -1.0,
+                -0.5,
+                -0.0,
+                0.0,
+                0.5,
+                1.0,
+                2.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ];
+            for len in 0..=35usize {
+                let mut src = Vec::with_capacity(len);
+                for i in 0..len {
+                    src.push(base_vals[i % base_vals.len()]);
+                }
+                let mut out_scalar = vec![0i16; len];
+                let mut out_fast = vec![0i16; len];
+                unsafe {
+                    convert_f32_to_i16_scalar(src.as_ptr(), out_scalar.as_mut_ptr(), len);
+                    convert_f32_to_i16(src.as_ptr(), out_fast.as_mut_ptr(), len);
+                }
+                assert_eq!(out_fast, out_scalar, "mismatch at len={len}");
+            }
+        }
+
+        #[test]
+        fn wave16_mpmc_wraparound_and_empty() {
+            #[repr(align(16))]
+            struct Q([u8; 0x6008]);
+            let mut q = Box::new(Q([0u8; 0x6008]));
+            let ptr = q.0.as_mut_ptr();
+            unsafe {
+                // Empty when seq = u32::MAX, tail = u32::MAX (diff = -1).
+                let slot = (u32::MAX & 0x7ff) as usize;
+                ptr.add(4).cast::<u32>().write(u32::MAX);
+                ptr.add(8 + slot * 4).cast::<u32>().write(u32::MAX);
+                assert!(mpmc_queue_pop(ptr).is_null());
+
+                // Ready wraparound: seq = 0, tail = u32::MAX (next_tail = 0, diff = 0).
+                let sentinel = 0xdead_beefusize as *mut u8;
+                ptr.add(8 + slot * 4).cast::<u32>().write(0);
+                ptr.add(0x2008 + slot * 8).cast::<*mut u8>().write(sentinel);
+                assert_eq!(mpmc_queue_pop(ptr), sentinel);
+                assert_eq!(ptr.add(4).cast::<u32>().read(), 0);
+                assert_eq!(ptr.add(8 + slot * 4).cast::<u32>().read(), u32::MAX.wrapping_add(0x800));
+            }
+        }
+
+        #[test]
+        fn wave16_h5_fused_pred_edge_cases() {
+            let mut tbl = [0u8; 96];
+            tbl[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+
+            let mut target_f = [0u8; 16];
+            target_f[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+            let mut p1 = [0usize; 2];
+            p1[0] = target_f.as_ptr() as usize;
+
+            let mut p0_vtbl = [0u8; 0x60];
+            let mut r8 = [0u8; 32];
+            r8[8..10].copy_from_slice(&0u16.to_le_bytes()); // w_m8 = 0
+            r8[10..12].copy_from_slice(&0u16.to_le_bytes()); // w_m6 = 0
+            p0_vtbl[0x50..0x58].copy_from_slice(&(r8.as_ptr() as usize).to_le_bytes());
+
+            let mut c88 = [0u8; 0x20];
+            c88[0..2].copy_from_slice(&0u16.to_le_bytes()); // base_slot = 0
+            c88[0xc..0xe].copy_from_slice(&0u16.to_le_bytes()); // field_off = 0
+
+            let mut p0 = vec![0u8; 0xd20];
+            p0[0..8].copy_from_slice(&(p0_vtbl.as_ptr() as usize).to_le_bytes());
+            p0[0xc88..0xc90].copy_from_slice(&(c88.as_ptr() as usize).to_le_bytes());
+            p0[0xd10..0xd14].copy_from_slice(&0x7f3a_6aa9u32.to_le_bytes());
+            p0[0xd14..0xd16].copy_from_slice(&0u16.to_le_bytes());
+
+            let mut obj = [0usize; 2];
+            obj[0] = p0.as_ptr() as usize;
+            obj[1] = p1.as_ptr() as usize;
+
+            unsafe {
+                // flag & 1 == 0 -> 0
+                assert_eq!(h5_fused_pred_impl(obj.as_ptr().cast(), 0, tbl.as_ptr(), 1, 1), 0);
+                // NaN -> cvttss2si64 = i64::MIN (low bit 0), so with g2=0 returns 1;
+                // with g2=1 second val = f32::NAN.to_bits() != 0 -> returns 0.
+                assert_eq!(h5_fused_pred_impl(obj.as_ptr().cast(), 1, tbl.as_ptr(), 1, 0), 1);
+                assert_eq!(h5_fused_pred_impl(obj.as_ptr().cast(), 1, tbl.as_ptr(), 1, 1), 0);
+                // Zero val with g1=1, g2=1 -> cvttss2si64(0.0) & 1 == 0, val == 0 -> 1
+                target_f[0..4].copy_from_slice(&0.0f32.to_le_bytes());
+                assert_eq!(h5_fused_pred_impl(obj.as_ptr().cast(), 1, tbl.as_ptr(), 1, 1), 1);
+                // Odd int 3.9 -> cvttss2si64 = 3 (low bit 1) -> 0
+                target_f[0..4].copy_from_slice(&3.9f32.to_le_bytes());
+                assert_eq!(h5_fused_pred_impl(obj.as_ptr().cast(), 1, tbl.as_ptr(), 1, 0), 0);
+            }
+        }
+    }
+}
+
+pub fn wave16(blake3_hex: &str, base: usize) {
+    wave16_hooks::install(blake3_hex, base);
+}

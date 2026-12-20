@@ -218,9 +218,14 @@ pub fn decode(store: u8, stored: &[u8], out: &mut [u8]) -> Result<usize, ()> {
             out.copy_from_slice(stored);
             Ok(out.len())
         }
-        LZ4 => lz4_flex::block::decompress_into(stored, out).map_err(drop).and_then(|n| {
-            if n == out.len() { Ok(n) } else { Err(()) }
-        }),
+        LZ4 => {
+            let Ok(max_out) = i32::try_from(out.len()) else {
+                return Err(());
+            };
+            lz4::block::decompress_to_buffer(stored, Some(max_out), out)
+                .map_err(drop)
+                .and_then(|n| if n == out.len() { Ok(n) } else { Err(()) })
+        }
         ZSTD => {
             thread_local! {
                 static ZD: std::cell::RefCell<zstd::bulk::Decompressor<'static>> =

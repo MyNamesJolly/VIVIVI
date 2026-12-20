@@ -53,6 +53,11 @@
 #include "mathops.h"
 #include "stack_alloc.h"
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(FIXED_POINT)
+#include <immintrin.h>
+#define VIVIVI_MDCT_AVX2 1
+#endif
+
 #if defined(MIPSr1_ASM)
 #include "mips/mdct_mipsr1.h"
 #endif
@@ -291,7 +296,41 @@ void clt_mdct_backward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_sca
       const kiss_twiddle_scalar *t = &trig[0];
       /* Loop to (N4+1)>>1 to handle odd N4. When N4 is odd, the
          middle pair will be computed twice. */
-      for(i=0;i<(N4+1)>>1;i++)
+      i = 0;
+#ifdef VIVIVI_MDCT_AVX2
+      for (; i + 4 <= (N4 >> 1); i += 4)
+      {
+         __m256 v0 = _mm256_loadu_ps(yp0);
+         __m256 v1 = _mm256_loadu_ps(yp1 - 6);
+         __m128 t0a = _mm_loadu_ps(t + i);
+         __m128 t1a = _mm_loadu_ps(t + N4 + i);
+         __m128 t0b = _mm_loadu_ps(t + N4 - i - 4);
+         __m128 t1b = _mm_loadu_ps(t + N2 - i - 4);
+         __m128 v0_lo = _mm256_castps256_ps128(v0);
+         __m128 v0_hi = _mm256_extractf128_ps(v0, 1);
+         __m128 v1_lo = _mm256_castps256_ps128(v1);
+         __m128 v1_hi = _mm256_extractf128_ps(v1, 1);
+         __m128 im0 = _mm_shuffle_ps(v0_lo, v0_hi, 0x88);
+         __m128 re0 = _mm_shuffle_ps(v0_lo, v0_hi, 0xDD);
+         __m128 im1 = _mm_shuffle_ps(v1_lo, v1_hi, 0x88);
+         __m128 re1 = _mm_shuffle_ps(v1_lo, v1_hi, 0xDD);
+         __m128 yr0 = _mm_fmadd_ps(re0, t0a, _mm_mul_ps(im0, t1a));
+         __m128 yi0 = _mm_fmsub_ps(re0, t1a, _mm_mul_ps(im0, t0a));
+         __m128 yr1 = _mm_fmadd_ps(re1, t0b, _mm_mul_ps(im1, t1b));
+         __m128 yi1 = _mm_fmsub_ps(re1, t1b, _mm_mul_ps(im1, t0b));
+         __m128 yi1_rev = _mm_shuffle_ps(yi1, yi1, 0x1B);
+         __m128 yi0_rev = _mm_shuffle_ps(yi0, yi0, 0x1B);
+         __m128 out0_lo = _mm_unpacklo_ps(yr0, yi1_rev);
+         __m128 out0_hi = _mm_unpackhi_ps(yr0, yi1_rev);
+         __m128 out1_lo = _mm_unpacklo_ps(yr1, yi0_rev);
+         __m128 out1_hi = _mm_unpackhi_ps(yr1, yi0_rev);
+         _mm256_storeu_ps(yp0, _mm256_insertf128_ps(_mm256_castps128_ps256(out0_lo), out0_hi, 1));
+         _mm256_storeu_ps(yp1 - 6, _mm256_insertf128_ps(_mm256_castps128_ps256(out1_lo), out1_hi, 1));
+         yp0 += 8;
+         yp1 -= 8;
+      }
+#endif
+      for(;i<(N4+1)>>1;i++)
       {
          kiss_fft_scalar re, im, yr, yi;
          kiss_twiddle_scalar t0, t1;
@@ -328,7 +367,28 @@ void clt_mdct_backward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_sca
       const opus_val16 * OPUS_RESTRICT wp1 = window;
       const opus_val16 * OPUS_RESTRICT wp2 = window+overlap-1;
 
-      for(i = 0; i < overlap/2; i++)
+      i = 0;
+#ifdef VIVIVI_MDCT_AVX2
+      {
+         const __m256i rev8 = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+         for (; i + 8 <= overlap / 2; i += 8)
+         {
+            __m256 x2 = _mm256_loadu_ps(yp1);
+            __m256 x1 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(xp1 - 7), rev8);
+            __m256 w1 = _mm256_loadu_ps(wp1);
+            __m256 w2 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(wp2 - 7), rev8);
+            __m256 y = _mm256_fnmadd_ps(w1, x1, _mm256_mul_ps(w2, x2));
+            __m256 x = _mm256_fmadd_ps(w2, x1, _mm256_mul_ps(w1, x2));
+            _mm256_storeu_ps(yp1, y);
+            _mm256_storeu_ps(xp1 - 7, _mm256_permutevar8x32_ps(x, rev8));
+            yp1 += 8;
+            xp1 -= 8;
+            wp1 += 8;
+            wp2 -= 8;
+         }
+      }
+#endif
+      for(; i < overlap/2; i++)
       {
          kiss_fft_scalar x1, x2;
          x1 = *xp1;

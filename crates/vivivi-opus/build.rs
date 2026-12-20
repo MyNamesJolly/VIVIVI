@@ -22,6 +22,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=vendor/opus/celt/mathops.h");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/stack_alloc.h");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/kiss_fft.c");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/mdct.c");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/bands.c");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/celt.c");
     println!("cargo:rerun-if-changed=vendor/opus/celt/x86/pitch_sse.c");
 
     let common_sources: &[&str] = &[
@@ -198,13 +203,13 @@ fn main() {
             .define("OPUS_BUILD", "1")
             .define("FLOATING_POINT", "1")
             .define("FLOAT_APPROX", "1")
-            .define("USE_ALLOCA", "1")
+            .define("VIVIVI_TLS_PSEUDOSTACK", "1")
             .define("HAVE_LRINTF", "1")
             .define("HAVE_LRINT", "1")
             .define("PACKAGE_VERSION", "\"1.5.2\"")
             .warnings(false);
         if is_msvc {
-            b.flag("/O2").flag("/Oi").flag("/Ot").flag("/fp:fast");
+            b.flag("/O2").flag("/Oi").flag("/Ot").flag("/Gy").flag("/Ob3").flag("/GS-").flag("/fp:fast");
         } else {
             b.opt_level(3);
         }

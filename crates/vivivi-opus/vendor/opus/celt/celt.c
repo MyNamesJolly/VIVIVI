@@ -50,6 +50,11 @@
 #include "celt_lpc.h"
 #include "vq.h"
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(FIXED_POINT)
+#include <immintrin.h>
+#define VIVIVI_CELT_AVX2 1
+#endif
+
 #ifndef PACKAGE_VERSION
 #define PACKAGE_VERSION "unknown"
 #endif
@@ -163,12 +168,34 @@ void comb_filter_const_c(opus_val32 *y, opus_val32 *x, int T, int N,
       opus_val16 g10, opus_val16 g11, opus_val16 g12)
 {
    opus_val32 x0, x1, x2, x3, x4;
-   int i;
-   x4 = x[-T-2];
-   x3 = x[-T-1];
-   x2 = x[-T];
-   x1 = x[-T+1];
-   for (i=0;i<N;i++)
+   int i = 0;
+#ifdef VIVIVI_CELT_AVX2
+   if (T >= 10 && N >= 8)
+   {
+      __m256 g10v = _mm256_set1_ps(g10);
+      __m256 g11v = _mm256_set1_ps(g11);
+      __m256 g12v = _mm256_set1_ps(g12);
+      for (; i < N - 7; i += 8)
+      {
+         const opus_val32 *xp = &x[i - T - 2];
+         __m256 yi  = _mm256_loadu_ps(x + i);
+         __m256 x0v = _mm256_loadu_ps(xp);
+         __m256 x1v = _mm256_loadu_ps(xp + 1);
+         __m256 x2v = _mm256_loadu_ps(xp + 2);
+         __m256 x3v = _mm256_loadu_ps(xp + 3);
+         __m256 x4v = _mm256_loadu_ps(xp + 4);
+         __m256 yi2 = _mm256_fmadd_ps(g11v, _mm256_add_ps(x3v, x1v),
+                                      _mm256_mul_ps(g12v, _mm256_add_ps(x4v, x0v)));
+         yi = _mm256_fmadd_ps(g10v, x2v, yi);
+         _mm256_storeu_ps(y + i, _mm256_add_ps(yi, yi2));
+      }
+   }
+#endif
+   x4 = x[i-T-2];
+   x3 = x[i-T-1];
+   x2 = x[i-T];
+   x1 = x[i-T+1];
+   for (;i<N;i++)
    {
       x0=x[i-T+2];
       y[i] = x[i]

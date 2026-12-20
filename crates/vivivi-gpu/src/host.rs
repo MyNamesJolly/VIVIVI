@@ -11648,11 +11648,15 @@ impl HostList {
         if before == class {
             return false;
         }
-        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: single recording thread owns `named` while list is open, so
+        // `uses_changed` and `texture_writes` have a single writer.
+        let v = self.uses_changed.load(Ordering::Relaxed).wrapping_add(1);
+        self.uses_changed.store(v, Ordering::Relaxed);
         // (A texture the list names first has no draw of the list that
         // made it readable.)
         if write && before != 0 {
-            self.texture_writes.fetch_add(1, Ordering::Relaxed);
+            let tw = self.texture_writes.load(Ordering::Relaxed).wrapping_add(1);
+            self.texture_writes.store(tw, Ordering::Relaxed);
         }
         true
     }
@@ -12134,7 +12138,8 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        let next = self.refresh_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.refresh_epoch.store(next, Ordering::Relaxed);
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -12874,7 +12879,8 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        let next = self.refresh_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.refresh_epoch.store(next, Ordering::Relaxed);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
