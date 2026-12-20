@@ -1,10 +1,10 @@
-# VIVIVI (MyNamesJolly Performance Fork — Wave 16)
+# VIVIVI (MyNamesJolly Performance Fork — Wave 17)
 
 A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [larp](https://github.com/gamingwithhomie/larp), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
 
 **This repository contains no game files, code, or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-> **Current Build:** **Wave 16 (`psl-v14` PGO, fat-LTO, `x86-64-v3`)** — 7 new native Rust/AVX2 game CPU detours (`VIVIVI_W16_HOOKS`, `-4.1%` med / `-4.6%` p99 `title_cpu_ms`), C `liblz4` restored (`-32%` to `-54%` `dstorage` CPU), AVX2+FMA Opus/CELT TLS pseudostack + flat APU resampler, single-pass `stage::take_or_quick`, `records_diff_mask_avx2` incremental CBV/table carry (`-17.2%` transient table lists built), lock-free `texevents::ShownFilter`, non-RMW `HostList` epoch increments, FSR `4.1.2` Native AA, HDR10, and 97 active replacement shaders (`usable=97 refused=0`).
+> **Current Build:** **Wave 17 (`psl-v14` PGO, fat-LTO, `x86-64-v3`)** — 12 new PE-verified native game CPU detours/patches (`VIVIVI_W17_HOOKS`, **`-7.23 ms/f`** `title_cpu_ms` in same-session `nohooks` A/B), passive `heapfeed` coarse-lock wait (`FEED_DIRECT` **`-45%` to `-69%`**, `20–36 us`), `z_cardbefore_ms` **`-98.5%`** (`0.60–0.68 → 0.01 ms`), adaptive SDL `gameinput` (**`-47%` to `-58%`**), specialized APU + AVX2 Opus/CELT (**`-21%` to `-40%`** `apu`, **`-28.5%` to `-69.8%`** `dsp`), `vivivi-land` **`-12%` to `-19%`**, `vivivi-reaper` **`-13%` to `-31%`**, `execute_ms` **`-3%` to `-20%`**, FSR `4.1.2` Native AA, HDR10, and **97 active replacement shaders (`usable=97 refused=0`)**. Recommended downtown phase order: `VIVIVI_PHASE_ORDER=1,81,25,11,78`.
 
 ---
 
@@ -19,7 +19,7 @@ A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [la
 | **Display / Upscaler** | `1920x1080`, **FSR `4.1.2` Native AA** (`1920x1072 → 1920x1080`; `VIVIVI_FSR_VERSION=3.1` optional), **HDR10** verified (`R10G10B10A2` PQ/P2020) |
 | **Profile** | `series-x`, `release-max` + fat-LTO + PGO (`x86-64-v3`) |
 | **Build Errors** | `0` errors, **`97/97` replacement shaders active (`usable=97 refused=0`)** |
-| **Warm World Load** | `~36–41 s` (zero shader-cache invalidation across Waves 11.1 → 16) |
+| **Warm World Load** | `~36–41 s` (zero shader-cache invalidation across Waves 11.1 → 17) |
 
 ### Porch Benchmark (`1920x1080`, 60 FPS Cap, FSR Native AA, DoF Off, `6,400–6,550` Draws)
 | Run | Mode | Median (FPS) | p95 | p99 | p99.9 | Key Notes |
@@ -29,10 +29,12 @@ A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [la
 | **Wave 14A** (`w14a-porch-cardtimes-v2`) | `CARD_TIMES=1` | `23.75 ms` (`42.10`) | `26.25 ms` | `27.62 ms` | `29.69 ms` | gfx **`21.52 ms`**; 10 active Porch rebuilt compute shaders (`-0.256 ms/f` across 9 visible) |
 | **Wave 15** (`w15-record-ct`) | `CARD_TIMES=1` | `23.41 ms` (`42.72`) | `25.92 ms` | `27.19 ms` | `64.55 ms` | `not yet sent 0.679 → 0.000 ms`, `copy queue wait 0.179 → 0.120 ms`, `title_cpu_ms 213.35 ms`, `10,891` transient lists |
 | **Wave 16** (`w16-record-ct`) | `CARD_TIMES=1` | `23.42 ms` (`41.41` avg) | `27.98 ms` | **`26.76 ms`** | **`44.03 ms`** | **`title_cpu_ms 213.35 → 204.64 ms (-4.1%, p99 -4.6%)`**, `ours` `-3.0%`, `transient lists -17.2% (9,023)`, `z_framewait -58.6%`, `present -31.4%`, FSR `4.1.2` |
+| **Wave 17** (`w17c-record-ct` / `w17b-nohooks` A/B) | `CARD_TIMES=1` | `25.24 ms`* (`w17b` `23.60 ms`) | `31.56 ms`* | `39.64 ms`* | — | `z_cardbefore -98.3%`, `FEED_DIRECT 65→20 us (-69%)`, `vivivi-gameinput -57.9%`, `vivivi-reaper -13.0%`, **12/12 Wave 17D hooks `-7.23 ms/f` `title_cpu_ms` vs `nohooks`** *(note: bg `ffmpeg` ~10 threads spiked `ct` tail & `b1`)* |
 | **Wave 13** (`w13-porch-bench`) | Uninstrumented | `22.73 ms` (`44.00`) | `24.84 ms` | `25.97 ms` | `26.81 ms` | `0` errors, `usable=86 refused=0` |
 | **Wave 14A** (`w14a-porch-bench`) | Uninstrumented | **`22.53 ms` (`44.39`)** | `25.07 ms` | `26.49 ms` | `28.72 ms` | `0` errors, `usable=97 refused=0` |
 | **Wave 15** (`w15-record-bench-1/-2`) | Uninstrumented | `22.74 / 23.00 ms` (`41.96` avg) | `28.45–28.50 ms` | `26.33–27.03 ms` | `44.48–46.86 ms` | `oCPU 11.32 / 11.48 ms`, `dstorage 1.12 / 0.74 ms/f`, `0` errors |
 | **Wave 16** (`w16-record-bench-1/-2`) | Uninstrumented | `22.91 / 23.10 ms` (`41.71` avg) | `27.75–28.32 ms` | `26.34–27.07 ms` | `52.72–53.46 ms` | **`dstorage 0.51 / 0.50 ms/f (-54% / -32%)`**, `title_top_ms -3.0%`, 7/7 Wave 16D detours active, HDR10 verified, `0` errors |
+| **Wave 17** (`w17c-record-bench-1/-2`) | Uninstrumented | `24.90* / 23.54 ms` | `27.42* / 26.01 ms` | `28.59* / 27.72 ms` | — | **`vivivi-land -12.2% / -18.7%`**, **`vivivi-reaper -30.5% / -23.3%`**, **`execute_ms -5.2% / -19.7%`**, **`z_queue -24.6%` (`b2`)**, **`vivivi-gameinput -55.5% / -47.4%`**, **`vivivi-apu -37.9%/-40.4%` (`b1`) & `-21.0%/-29.4%` (`b2`)**, **`vivivi-dsp -28.5% / -69.8%`**, `0` errors *(bg `ffmpeg` affected `b1` wall time)* |
 
 **Wave 14A per-shader GPU wins on RX 6800 XT (4-interval steady median, `w13` → `w14a-v2`):**
 - `776d835da5ffa646` (#1 compute shader): `0.883 → 0.788 ms` (**`-0.095 ms`, `-10.8%`**) + city twin `87df99711607dd60`
@@ -49,6 +51,7 @@ A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [la
 ### Live City Driving (`1920x1080`, 30 FPS Cap, FSR 3.1.6 Native AA)
 | Run | Steady Frames | Draws (Avg / Max) | Avg FPS (ms) | Median | 1% Low | 0.1% Low | `>40 ms` | `>50 ms` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Wave 16** (`live city drive`, FSR `4.1.2`) | `5,283` | `8,822` avg | — | — | p99 **`36.03 ms`** | p99.9 **`39.91 ms`** | **`99.91% <= 40 ms`** (`5`f) | `ours_cpu 24.00→22.09 ms (-8.0%)`, `apu -11.1%`, `dstorage -6.6%` |
 | **Wave 12** (`live drive`) | — | — | **`29.87`** | **`33.34 ms`** | p99 `38.41 ms` | p99.9 `43.36 ms` | **`99.5% <= 40 ms`** | `texmake 0.00 ms`, `card_busy 25.45 ms` med |
 | **Wave 11** (`prev`) | `6,481` | `9,278` / `28,160` | `29.77` (`33.59 ms`) | `33.33 ms` | `25.27` (`39.57 ms`) | `21.07` (`47.45 ms`) | `8.3 / 1k` | `3` (max `138.2 ms`) |
 | **Wave 11.1 — Short Drive** | `2,911` | `8,905` / `17,088` | **`29.97` (`33.37 ms`)** | `33.33 ms` | **`28.47` (`35.13 ms`)** | **`24.72` (`40.46 ms`)** | **`1.4 / 1k`** | **`0`** (max `49.8 ms`) |
@@ -64,7 +67,14 @@ A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [la
 
 ---
 
-## Major Changes (Waves 1–16)
+## Major Changes (Waves 1–17)
+
+### Wave 17 — 12 Native Game CPU Detours/Patches, Passive `heapfeed` Locks, Opus/APU/GameInput/DStorage Cuts & Host/Descriptor Batching
+- **Wave 17A (`gameinput/sdl.rs`, `gameinput/stats.rs`, `vivivi-opus`, `apu.rs`, `dstorage.rs`):** adaptive SDL polling (`4 ms` active / `32 ms` idle, skip `SDL_UpdateGamepads` with 0 pads, `rumble_dirty` atomic) + `DEBUG`-gated stats (`-47%` to `-58%` `vivivi-gameinput`); inlined Opus range decoder fast paths + 4-byte `_byteswap_ulong` refill, non-variadic `celt_decoder_set_frame_params`, gated `CELT_GET_MODE`, AVX2+FMA `mdct.c` pre-rotate / `vq.c` normalize / `kiss_fft.c` butterflies; specialized APU `Converter::run` + pitch-1.0 zero-extra-copy fast path (`-21%` to `-40%` `vivivi-apu`); direct uncompressed DirectStorage reads (bounce fallback on `1784`/`998`) + hoisted `is_cached()`.
+- **Wave 17B (`heapfeed.rs`, `draw.rs`, `pipeline.rs`, `barriers.rs`, `descriptor/stage.rs`, `descriptor.rs`):** passive `PaddedStripeLock::wait_until_unlocked()` with `WakeByAddressAll`, `256`-iter spin, and `COARSE_COUNT=2048` (64 MiB wrap; `FEED_DIRECT` **`-45%` to `-69%`**); `Built::bytes_mask` unlocking incremental AVX2 carry with static fed-heap `BYTES` views; cached `pipeline_flags: u8` on `draw::State`; 1-entry `last_copy` cache in `barriers.rs`; batched `stage::sweep()` and single `WAITING.lock()` in `descriptor::make_waiting()`. *(Reverted inline `TargetViewCache` after Porch caught 1.2 KB `State` bloat hurting `z_queue_ms`/`vivivi-land`.)*
+- **Wave 17C (`host.rs`, `list.rs`, `slotfree.rs`, `texevents.rs`, `resource.rs`, `allocators.rs`):** skip `Touch::of` when `COMPUTE` inactive `>60f`; `Batch::declared_writes` dedup + `declared_list` reuse + overlap-only flush + MRU cache (`z_cardbefore_ms -98.5%`, `execute_ms -2.8% to -19.7%`); coalesced `HostTexture::stated_batch`; atomic `allocators::leases_taken`; `slotfree` & `list::recycle_flights` (`overflow_states`) reaper offloads; `texevents::take_paced` + `LAST_SENT_GEN` skip + `tried_batch` + `unmark_due`; zero-clone `pre_storage.append`; `HostList` atomic fast-skips; shrunk `BatchCom` to true COM drops with `BELOW_NORMAL` `vivivi-reaper` and restored gated `sweep()`/`linger_send()`/`slotfree::send()`. *(Reverted `vivivi-housekeep` per-submit thread and `list::detach_parts` `FastMap` after Porch verification.)*
+- **Wave 17D (`vivivi-game/src/hooks.rs`, `apps/vivivi/src/hooks.rs`, `apps/vivivi/src/run.rs`):** 12 PE-verified native game CPU detours/patches (`G1` EBU R128 loudness ring, `G2a/b/c` `sinf`/`exp2f`/`log2f` CRT thunks, `G3` `tzcnt` job-edge bitset, `G4` AVX2 8-plane frustum culler, `G5` SSE2 SwissTable sweep, `G6` AVX2 7-plane bit-sliced decrementer, `G7` register-only fractional comb IIR, `G8a/b` 2× MPMC `xchg→mov`, `G9` AVX2 `u32` hash lookup), gated by `VIVIVI_OPT_GAME_HOOKS && VIVIVI_W17_HOOKS` with per-hook `VIVIVI_W17_G1..G9` toggles (**`-7.23 ms/f`** `title_cpu_ms` vs `VIVIVI_W17_HOOKS=0`).
+- **Config (`play.cmd`):** restored all 5 Wave 14A DXILs (`usable=97`), reverted temporary `VIVIVI_ANISOTROPY=16`, and set `VIVIVI_PHASE_ORDER=1,81,25,11,78` for downtown driving (`phase 81` finished last in 41% of heavy frames).
 
 ### Wave 16 — 7 Native Game CPU Detours, C `liblz4`, Opus AVX2/TLS, Single-Pass Descriptors & Incremental Table Carry
 - **Wave 16A (`ahead.rs`, `dstorage.rs`, `dstorage/ahead.rs`, `vivivi-opus`, `apu.rs`):** restored C `liblz4` (`lz4::block::decompress_to_buffer`) fixing Wave 15's `dstorage` regression (`-32%` to `-54%` 6-worker `dstorage` CPU); pre-resolved unpack-ahead records outside scheduler lock + lock-free counting `cached_hint` + inline `FxHashMap` + monotonic `can_coalesce_span` + stack batch arrays; replaced Opus `USE_ALLOCA` with a 128 KiB 32B-aligned TLS pseudostack + `/Gy /Ob3 /GS-` + SSE4.1 `celt_exp2` + AVX2+FMA CELT (`kf_bfly2/4/5`, `clt_mdct_backward_c`, `denormalise_bands`, `comb_filter_const_c`); flat `Vec<f32>` APU resampler + `pitch==1.0` bulk fast path + AVX2 8-frame stereo deinterleave.

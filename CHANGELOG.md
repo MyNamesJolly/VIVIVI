@@ -3,6 +3,33 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 17] – 2026-12-19
+
+12 native game CPU detours/patches, passive `heapfeed` coarse-lock waiting, adaptive SDL `gameinput`, inlined/AVX2 Opus+CELT, specialized APU resampler, direct uncompressed DirectStorage reads, `Built::bytes_mask`, `pipeline_flags`, host submission deduplication & descriptor batching (zero shader-cache invalidation, `usable=97 refused=0`, FSR `4.1.2` Native AA, HDR10 active, `0` errors).
+
+### Added / Changed
+- **Wave 17A (`gameinput/sdl.rs`, `gameinput/stats.rs`, `vivivi-opus`, `apu.rs`, `dstorage.rs`):** adaptive `4 ms` active / `32 ms` idle SDL polling (skip `SDL_UpdateGamepads` with 0 pads, `rumble_dirty` atomic) + `DEBUG`-gated stats; inlined Opus range decoder fast paths + 4-byte `_byteswap_ulong` refill, non-variadic `celt_decoder_set_frame_params`, gated `CELT_GET_MODE`, AVX2+FMA `mdct.c` pre-rotate, `vq.c` normalize, and `kiss_fft.c` butterflies (`m==1` / `fstride==1`); specialized APU `Converter::run` (1ch/2ch fast paths) + pitch-1.0 zero-extra-copy fast path; direct uncompressed DirectStorage reads (bounce fallback on `1784`/`998`) + hoisted `is_cached()`.
+- **Wave 17B (`heapfeed.rs`, `draw.rs`, `pipeline.rs`, `barriers.rs`, `descriptor/stage.rs`, `descriptor.rs`):** passive `PaddedStripeLock::wait_until_unlocked()` with `WakeByAddressAll`, `256`-iter spin, and `COARSE_COUNT=2048` (64 MiB wrap); `Built::bytes_mask` enabling incremental AVX2 carry with static fed-heap `BYTES` views; cached `pipeline_flags: u8` on `draw::State`; 1-entry `last_copy` cache + raw-ptr compare in `barriers.rs`; batched `ranged.lock()` + `retire_all(gone)` in `stage::sweep()`; single `WAITING.lock()` outside loop in `descriptor::make_waiting()`.
+- **Wave 17C (`host.rs`, `list.rs`, `slotfree.rs`, `texevents.rs`, `resource.rs`, `allocators.rs`):** skip `Touch::of` when `COMPUTE` inactive `>60f`; `Batch::declared_writes` dedup + disjoint-range skip + `Step::Copy` overlap-only flush + hoisted `PLANNED` borrow + MRU cache + `declared_list` reuse across `card_before`/`declared_writes`; zero-clone `pre_storage.append`; `HostList` atomic fast-skips; coalesced `HostTexture::stated_batch`; atomic `allocators::leases_taken`; `slotfree::finish_send` and `list::recycle_flights` (`overflow_states`) reaper offloads; `texevents::take_paced` + `LAST_SENT_GEN` skip + `tried_batch` + `unmark_due`; shrunk `BatchCom` to true COM drops, kept `vivivi-reaper` at `THREAD_PRIORITY_BELOW_NORMAL`, and restored gated `sweep()`/`linger_send()`/`slotfree::send()`.
+- **Wave 17D (`crates/vivivi-game/src/hooks.rs`, `apps/vivivi/src/hooks.rs`, `apps/vivivi/src/run.rs`):** 12 PE-verified native game detours/patches gated by `VIVIVI_OPT_GAME_HOOKS && VIVIVI_W17_HOOKS` with per-hook `VIVIVI_W17_G1..G9` toggles (`G1` `0x04e5eb50` EBU R128 loudness meter, `G2a/b/c` `sinf`/`exp2f`/`log2f` CRT math thunks, `G3` `0x04e53760` `tzcnt` job-edge bitset, `G4` `0x054a48e0` AVX2 8-plane frustum culler, `G5` `0x052ddb60` SSE2 SwissTable sweep, `G6` `0x04e53ad0` AVX2 7-plane bit-sliced decrementer, `G7` `0x055d7930` register-only fractional comb IIR, `G8a/b` 2× 1-byte MPMC `xchg→mov`, `G9` `0x00047dc0` AVX2 `u32` hash lookup).
+- **Porch-caught fixes before ship:** removed per-submit `vivivi-housekeep` thread (`+1.48 ms/f`), reverted `vivivi-reaper` `NORMAL`→`BELOW_NORMAL`, stripped `BatchCom` Arc-scanning churn, reverted inline `TargetViewCache` (`1,216 B` `draw::State` bloat hurting `z_queue_ms`/`vivivi-land`), and reverted `list::detach_parts` `FastMap`.
+- **Play config:** restored 5 Wave 14A DXILs (`usable=97`), reverted temporary `VIVIVI_ANISOTROPY=16`, and set `VIVIVI_PHASE_ORDER=1,81,25,11,78` for downtown driving.
+
+### Verified Numbers (Porch, `1920x1080`, FSR `4.1.2` Native AA, DoF off, `6,276–6,561` draws)
+- **Unit tests:** `vivivi-opus` 3/3 (scalar + `/arch:AVX2`), `vivivi-gpu` 191/191, `vivivi-hle` 124/124, `vivivi` `wave1*`/`wave16*`/`wave17*` 26/26 (0 failures).
+- **`w17c-record-*` vs `w16-record-*` (`0` errors, 3 standard warns, 12/12 Wave 17D hooks installed):**
+  - `z_cardbefore_ms`: `0.60 / 0.64 / 0.68 → 0.01 / 0.01 / 0.01 ms` (**`-98.3%` to `-98.5%`**)
+  - `FEED_DIRECT` lock wait: `65 / 66 / 72 → 20 / 36 / 24 us` (**`-45%` to `-69%`**)
+  - `execute_ms`: `3.96 / 4.10 / 4.29 → 3.85 / 3.89 / 3.45 ms` (**`-2.8% / -5.2% / -19.7%`**)
+  - `vivivi-gameinput`: **`-57.9% / -55.5% / -47.4%`**
+  - `vivivi-reaper`: **`-13.0% / -30.5% / -23.3%`**
+  - `vivivi-land`: `b1 1080 → 948 (-12.2%)`, `b2 1007 → 819 (-18.7%)` (`ct` spiked by external `ffmpeg`)
+  - `vivivi-apu-0/1` & `vivivi-dsp`: `b1 -37.9%/-40.4%` & `-28.5%`, `b2 -21.0%/-29.4%` & `-69.8%`
+  - `b2` `z_queue_ms`: `0.62 → 0.47 ms` (**`-24.6%`**); `b2` `z_land_ours_ms`: `5.56 → 5.53 ms`
+- **Same-session `w17b-nohooks` A/B (`VIVIVI_W17_HOOKS=0`):** `title_cpu_ms` `217.18 → 209.95 ms` (**`-7.23 ms/f` saved by 12/12 Wave 17D hooks**).
+- **Note:** An external background `ffmpeg` process (~10/12 logical threads) spiked wall-clock times during `w17c-record-ct`'s final 10s (`25.24 ms` med) and `w17c-record-bench-1` (`24.90 ms`); `w17c-record-bench-2` finished cleanly at `23.54 ms` med / `27.72 ms` p99 / `0` frames `>35 ms`.
+- **Wave 16 live city drive baseline (`5,283` steady frames, `8,822` avg draws, FSR `4.1.2`):** **`99.91% <= 40 ms`**, p99 `37.44 → 36.03 ms`, p99.9 `41.65 → 39.91 ms`, `ours_cpu_ms` `24.00 → 22.09 ms (-8.0%)`, `vivivi-apu -11.1%`, `dstorage -6.6%`.
+
 ## [Wave 16] – 2026-12-19
 
 Title CPU detours, C `liblz4` restoration, DirectStorage lock-free hints, Opus AVX2+FMA / TLS pseudostack, APU flat resampler, single-pass descriptor staging, incremental table carry, and non-RMW `HostList` epochs (zero shader-cache invalidation, `usable=97 refused=0`, FSR `4.1.2` Native AA, HDR10 active, `0` errors).
