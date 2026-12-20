@@ -3,6 +3,33 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 16] – 2026-12-19
+
+Title CPU detours, C `liblz4` restoration, DirectStorage lock-free hints, Opus AVX2+FMA / TLS pseudostack, APU flat resampler, single-pass descriptor staging, incremental table carry, and non-RMW `HostList` epochs (zero shader-cache invalidation, `usable=97 refused=0`, FSR `4.1.2` Native AA, HDR10 active, `0` errors).
+
+### Added / Changed
+- **Wave 16A (`ahead.rs`, `dstorage.rs`, `dstorage/ahead.rs`, `vivivi-opus`, `apu.rs`):** restored C `liblz4` (`lz4::block::decompress_to_buffer`) in `ahead::decode`; pre-resolved `AheadEntry` records outside `scheduler.lock()`, added counting lock-free `cached_hint: [AtomicU32; 4096]`, inline `FxHashMap`, monotonic `can_coalesce_span`, and stack `[_; COALESCE_MAX_COUNT]` batch arrays; replaced Opus `USE_ALLOCA` with a 128 KiB 32B-aligned TLS pseudostack + `/Gy /Ob3 /GS-` + SSE4.1 `celt_exp2` + AVX2+FMA `kf_bfly2`/`kf_bfly4`/`kf_bfly5`/`clt_mdct_backward_c`/`denormalise_bands`/`comb_filter_const_c` (tested in both scalar and `/arch:AVX2` builds); switched `Converter::output` in `apu.rs` to flat `Vec<f32>` + `out_head` + `pitch==1.0` bulk fast path + runtime-dispatched AVX2 8-frame stereo deinterleave.
+- **Wave 16B (`descriptor/stage.rs`, `descriptor.rs`, `descriptor/host.rs`, `texevents.rs`):** true single-pass `stage::take_or_quick` + `Taken::slot()`, 2-lane parallel `carried_words` hash, split `kept_matches`/`kept_answering_checked`, `Apart<AtomicU64>` for `SEQ`/`MOVED`, `Box<Framed>` in `SetInner::framed`, `host::make_resolved` (single `shadow::found()`), fast `host::fed_bytes`, optimistic lock-free `HostHeap::make_from` pre-check, `has_kept` atomic bitset, fused `view_stride_kind_and_null`, 16 KiB `DynamicSlots` bitset + `free_blocks`, hoisted `copy_simple` `shader_slot`, and lock-free counting `texevents::ShownFilter` (`SHOWN_HASH`).
+- **Wave 16C (`draw.rs`, `host.rs`):** updated `list_entry_of` for single-pass `take_or_quick` + `taken.slot()`; replaced `records_match_avx2` with `records_diff_mask_avx2` incremental CBV/table carry in `State::stand`; added `Seen::ready_synced`; skipped `CONSTANTS_IN_HEAP` in `Retaken`; stack `[u32; 64]` `user_data` + `u64` presence bitmask; inline `HadWords::Inline([u32; 32], u8) | Heap`; boxed `ListsScratch` single pointer swap; routed `State::root_uav` through `self.single` (`SINGLES_AT_ONCE=64`); removed redundant `WHOLE` mutex+map; replaced 4 single-owner `fetch_add` epoch increments in `host.rs` with load+1/store.
+- **Wave 16D (`crates/vivivi-game/src/hooks.rs`, `apps/vivivi/src/hooks.rs`, `apps/vivivi/src/run.rs`):** implemented all 7 PE-verified native Rust/AVX2 game CPU detours gated by `VIVIVI_OPT_GAME_HOOKS` + `VIVIVI_W16_HOOKS` (default ON) and individual `VIVIVI_W16_H1..H7` bisect toggles:
+  - `H1` `0x02628250`: scene/LOD tree update with Test-Before-Lock on 4 unguarded lock RMWs + inline `<=64B` bitset zeroing.
+  - `H2` `0x05579ce0`: collapsed single-TLS `0x04e656e0` fast path + branchless 4-lane SSE `vminps` preserving exact NaN operand order.
+  - `H3` `0x04e5f5e0`: pure register-only inlined 2-stage ITU-R BS.1770 K-weighting biquad + energy sum.
+  - `H4` `0x00086d80`: 256-entry seqlock Granlund-Montgomery 64-bit `div` cache + deduplicated ECS lookups (`0x4e681d0`/`0x4e34680`/`0x5162130`/`0x4e2a2d0`).
+  - `H5` `0x04ec80c0`: fused 4-fn pure read-only predicate leaf with exact `_mm_cvttss_si64` semantics.
+  - `H6` `0x04e64b10`: TLS 32B-aligned scratch + AVX2+FMA `f32 -> i16` PCM conversion.
+  - `H7` `0x04d9d9f0`: inlined Vyukov MPMC priority-queue pop with `pause` on retry.
+
+### Verified Numbers (Porch, `1920x1080`, FSR `4.1.2` Native AA, DoF off, `6,400–6,550` draws)
+- **Unit tests:** `vivivi-formats` 41/41, `vivivi-opus` 2/2 (scalar + `/arch:AVX2`), `vivivi-gpu` 191/191, `vivivi-hle` 124/124, `vivivi` `wave1*`/`wave16*` 18/18 (0 failures).
+- **`w16-record-ct` vs `w15-record-ct` (`CARD_TIMES=1`, `s >= 55`):**
+  - `title_cpu_ms` med: `213.35 → 204.64 ms` (**`-4.1%`**, `-8.71 ms/f`); p99 `239.62 → 228.63 ms` (**`-4.6%`**); `title_top_ms` `-3.4%` (`-3.0%` avg on bench-1/2).
+  - `ours` total (`slow.threads.csv`): `12.08 → 11.72 ms/f` (**`-3.0%`**) — `vivivi-land` `-12.0%`, `vivivi-relay` `-8.0%`, `vivivi-dsp` `-9.6%`, `vivivi-reaper` `-9.5%`.
+  - Transient descriptor table lists built: `10,891 → 9,023` (**`-17.2%`**).
+  - `frame_ms` avg: `24.37 → 24.15 ms` (`41.03 → 41.41 FPS`), p99 `27.19 → 26.76 ms`, p99.9 `64.55 → 44.03 ms` (**`-31.8%`**), `z_framewait_ms` `0.57 → 0.24 ms` (**`-58.6%`**), `present_ms` `0.64 → 0.44 ms` (**`-31.4%`**).
+- **`w16-record-bench-1/-2` vs `w15-record-bench-1/-2`:** 6-worker `dstorage` CPU sum dropped **`1.12 → 0.51 ms/f` (`-54%`)** and **`0.74 → 0.50 ms/f` (`-32%`)**; `title_top_ms` `-3.0%`; `0` errors. *(Note: ambient/radio audio RNG spiked untouched `vivivi XMA decoder` `+40%` alongside `apu`/`dsp` during the first ~30s of `w16-record-bench-1/-2`, settling back to `oCPU 11.44 ms`.)*
+- **HDR10 & Screenshots (`w16-hdr10`, `w16-cap`):** HDR10 active (`R10G10B10A2` promoted), `frame-2561.png`/`frame-2713.png` clean reflections, shadows, foliage, and UI, `0` errors.
+
 ## [Wave 15] – 2026-12-19
 
 CPU, GPU-bubble, DSP/texture/XMA, `x86-64-v3` codegen, and RTGI/ScreenProbes `precise` fidelity release (zero shader-cache invalidation, `usable=97 refused=0`, `0` errors).

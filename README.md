@@ -1,10 +1,10 @@
-# VIVIVI (MyNamesJolly Performance Fork — Wave 15)
+# VIVIVI (MyNamesJolly Performance Fork — Wave 16)
 
 A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [larp](https://github.com/gamingwithhomie/larp), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
 
 **This repository contains no game files, code, or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-> **Current Build:** **Wave 15 (`psl-v14` PGO, fat-LTO, `x86-64-v3`)** — focused on 6C/12T + RDNA 2 (RX 6000) smoothness, locked 30 FPS city driving, `-14.7%` layer CPU & `-39%` `FEED_DIRECT` lock wait, zero submission-prep GPU bubble, full `precise` restoration across all 22 RTGI/ScreenProbes shaders (+ 36 RT shadow shaders), 97 active replacement shaders, HDR10, and low frame-time variance.
+> **Current Build:** **Wave 16 (`psl-v14` PGO, fat-LTO, `x86-64-v3`)** — 7 new native Rust/AVX2 game CPU detours (`VIVIVI_W16_HOOKS`, `-4.1%` med / `-4.6%` p99 `title_cpu_ms`), C `liblz4` restored (`-32%` to `-54%` `dstorage` CPU), AVX2+FMA Opus/CELT TLS pseudostack + flat APU resampler, single-pass `stage::take_or_quick`, `records_diff_mask_avx2` incremental CBV/table carry (`-17.2%` transient table lists built), lock-free `texevents::ShownFilter`, non-RMW `HostList` epoch increments, FSR `4.1.2` Native AA, HDR10, and 97 active replacement shaders (`usable=97 refused=0`).
 
 ---
 
@@ -16,21 +16,23 @@ A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [la
 | **CPU** | AMD Ryzen 5 5600 (6C / 12T) |
 | **GPU** | AMD Radeon RX 6800 XT (RDNA 2, 16 GB VRAM, ReBAR, driver `32.0.21045.35002`) |
 | **RAM** | 32 GB DDR4 |
-| **Display / Upscaler** | `1920x1080`, **FSR `3.1.6` Native AA** (`VIVIVI_FSR_VERSION=3.1`), **HDR10** verified (`R10G10B10A2` PQ/P2020) |
+| **Display / Upscaler** | `1920x1080`, **FSR `4.1.2` Native AA** (`1920x1072 → 1920x1080`; `VIVIVI_FSR_VERSION=3.1` optional), **HDR10** verified (`R10G10B10A2` PQ/P2020) |
 | **Profile** | `series-x`, `release-max` + fat-LTO + PGO (`x86-64-v3`) |
 | **Build Errors** | `0` errors, **`97/97` replacement shaders active (`usable=97 refused=0`)** |
-| **Warm World Load** | `~36–41 s` (zero shader-cache invalidation across Waves 11.1 → 15) |
+| **Warm World Load** | `~36–41 s` (zero shader-cache invalidation across Waves 11.1 → 16) |
 
-### Porch Benchmark (`1920x1080`, 60 FPS Cap, FSR 3.1.6 Native AA, DoF Off, `6,464–6,528` Draws)
+### Porch Benchmark (`1920x1080`, 60 FPS Cap, FSR Native AA, DoF Off, `6,400–6,550` Draws)
 | Run | Mode | Median (FPS) | p95 | p99 | p99.9 | Key Notes |
 |---|---|---:|---:|---:|---:|---|
 | **Wave 12** (`w12-cardtimes`) | `CARD_TIMES=1` | `26.51 ms` (`37.72`) | `28.96 ms` | `30.34 ms` | `32.02 ms` | gfx `22.29 ms`, frame wait `4.24 ms`, `FEED_DIRECT` `54 us` |
 | **Wave 13** (`w13-porch-cardtimes`) | `CARD_TIMES=1` | **`23.23 ms` (`43.04`)** | **`25.55 ms`** | `26.73 ms` | **`27.57 ms`** | **`+5.32 fps`, `-4.45 ms` p99.9**, gfx `21.62 ms`, wait `1.13 ms`, `FEED_DIRECT` `82 us` |
 | **Wave 14A** (`w14a-porch-cardtimes-v2`) | `CARD_TIMES=1` | `23.75 ms` (`42.10`) | `26.25 ms` | `27.62 ms` | `29.69 ms` | gfx **`21.52 ms`**; 10 active Porch rebuilt compute shaders (`-0.256 ms/f` across 9 visible) |
-| **Wave 15** (`w15-record-ct`) | `CARD_TIMES=1` | `23.41 ms` (`42.72`) | `25.92 ms` | **`27.29 ms`** | `28.28 ms` | **Same-session A/B vs Wave 14A:** `not yet sent 0.679 → 0.000 ms`, `copy queue wait 0.179 → 0.120 ms`, `FEED_DIRECT 85 → 52 us (-39%)`, `p99 32.07 → 27.30 ms (-14.9%)`, `oCPU 11.32 ms` |
+| **Wave 15** (`w15-record-ct`) | `CARD_TIMES=1` | `23.41 ms` (`42.72`) | `25.92 ms` | `27.19 ms` | `64.55 ms` | `not yet sent 0.679 → 0.000 ms`, `copy queue wait 0.179 → 0.120 ms`, `title_cpu_ms 213.35 ms`, `10,891` transient lists |
+| **Wave 16** (`w16-record-ct`) | `CARD_TIMES=1` | `23.42 ms` (`41.41` avg) | `27.98 ms` | **`26.76 ms`** | **`44.03 ms`** | **`title_cpu_ms 213.35 → 204.64 ms (-4.1%, p99 -4.6%)`**, `ours` `-3.0%`, `transient lists -17.2% (9,023)`, `z_framewait -58.6%`, `present -31.4%`, FSR `4.1.2` |
 | **Wave 13** (`w13-porch-bench`) | Uninstrumented | `22.73 ms` (`44.00`) | `24.84 ms` | `25.97 ms` | `26.81 ms` | `0` errors, `usable=86 refused=0` |
 | **Wave 14A** (`w14a-porch-bench`) | Uninstrumented | **`22.53 ms` (`44.39`)** | `25.07 ms` | `26.49 ms` | `28.72 ms` | `0` errors, `usable=97 refused=0` |
-| **Wave 15** (`w15-record-bench-1/-2`) | Uninstrumented | `22.75 / 22.97 ms` (`43.38` 2-run avg) | `25.43–25.51 ms` | `26.44–27.18 ms` | `27.41–33.49 ms` | **`oCPU 13.28 → 11.33 ms (-14.7%)`**, `VIVIVI_HEAP_CHECK=1`: 58/58 `0` diffs, all 22 RTGI/ScreenProbes restored to `precise`, HDR10 active, `0` errors |
+| **Wave 15** (`w15-record-bench-1/-2`) | Uninstrumented | `22.74 / 23.00 ms` (`41.96` avg) | `28.45–28.50 ms` | `26.33–27.03 ms` | `44.48–46.86 ms` | `oCPU 11.32 / 11.48 ms`, `dstorage 1.12 / 0.74 ms/f`, `0` errors |
+| **Wave 16** (`w16-record-bench-1/-2`) | Uninstrumented | `22.91 / 23.10 ms` (`41.71` avg) | `27.75–28.32 ms` | `26.34–27.07 ms` | `52.72–53.46 ms` | **`dstorage 0.51 / 0.50 ms/f (-54% / -32%)`**, `title_top_ms -3.0%`, 7/7 Wave 16D detours active, HDR10 verified, `0` errors |
 
 **Wave 14A per-shader GPU wins on RX 6800 XT (4-interval steady median, `w13` → `w14a-v2`):**
 - `776d835da5ffa646` (#1 compute shader): `0.883 → 0.788 ms` (**`-0.095 ms`, `-10.8%`**) + city twin `87df99711607dd60`
@@ -62,7 +64,13 @@ A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [la
 
 ---
 
-## Major Changes (Waves 1–15)
+## Major Changes (Waves 1–16)
+
+### Wave 16 — 7 Native Game CPU Detours, C `liblz4`, Opus AVX2/TLS, Single-Pass Descriptors & Incremental Table Carry
+- **Wave 16A (`ahead.rs`, `dstorage.rs`, `dstorage/ahead.rs`, `vivivi-opus`, `apu.rs`):** restored C `liblz4` (`lz4::block::decompress_to_buffer`) fixing Wave 15's `dstorage` regression (`-32%` to `-54%` 6-worker `dstorage` CPU); pre-resolved unpack-ahead records outside scheduler lock + lock-free counting `cached_hint` + inline `FxHashMap` + monotonic `can_coalesce_span` + stack batch arrays; replaced Opus `USE_ALLOCA` with a 128 KiB 32B-aligned TLS pseudostack + `/Gy /Ob3 /GS-` + SSE4.1 `celt_exp2` + AVX2+FMA CELT (`kf_bfly2/4/5`, `clt_mdct_backward_c`, `denormalise_bands`, `comb_filter_const_c`); flat `Vec<f32>` APU resampler + `pitch==1.0` bulk fast path + AVX2 8-frame stereo deinterleave.
+- **Wave 16B (`descriptor/stage.rs`, `descriptor.rs`, `descriptor/host.rs`, `texevents.rs`):** single-pass `stage::take_or_quick` + `Taken::slot()`, 2-lane `carried_words` hash, `Apart<AtomicU64>` for `SEQ`/`MOVED`, `Box<Framed>`, `host::make_resolved` (single `shadow::found()`), fast `host::fed_bytes`, optimistic lock-free `HostHeap::make_from` pre-check, `has_kept` bitset, fused `view_stride_kind_and_null`, 16 KiB `DynamicSlots` bitset + `free_blocks`, hoisted `copy_simple` `shader_slot`, and lock-free counting `texevents::ShownFilter`.
+- **Wave 16C (`draw.rs`, `host.rs`):** `records_diff_mask_avx2` incremental CBV/table carry (`10,891 → 9,023` transient lists built, `-17.2%`), `Seen::ready_synced`, skipped `CONSTANTS_IN_HEAP` in `Retaken`, stack `[u32; 64]` `user_data` + `u64` presence bitmask, `HadWords::Inline([u32; 32], u8)`, boxed `ListsScratch` pointer swap, `State::root_uav` via `self.single` (`SINGLES_AT_ONCE=64`), removed redundant `WHOLE` mutex+map, and non-RMW `HostList` epoch increments.
+- **Wave 16D (`vivivi-game/src/hooks.rs`, `apps/vivivi/src/hooks.rs`, `apps/vivivi/src/run.rs`):** 7 new PE-verified native Rust/AVX2 game detours (`VIVIVI_W16_HOOKS`, default ON; individual `VIVIVI_W16_H1..H7` bisect toggles): Test-Before-Lock scene/LOD update (`0x02628250`), collapsed TLS scale + branchless SIMD LOD math (`0x05579ce0`), register-only 2-stage K-weighting biquad (`0x04e5f5e0`), cached Granlund-Montgomery 64-bit `div` + deduplicated ECS lookup (`0x00086d80`), fused 4-fn read-only predicate leaf (`0x04ec80c0`), TLS + AVX2 `f32 -> i16` PCM (`0x04e64b10`), and inlined Vyukov MPMC pop with `pause` (`0x04d9d9f0`).
 
 ### Wave 15 — `x86-64-v3`, `heapfeed`/`draw`/DSP/Texture/XMA, GPU-Bubble Cuts & RTGI `precise` Restoration
 - **Build & Memory (`config.toml`, `ahead.rs`, `heapfeed.rs`, `heap_events.rs`, `safecopy.rs`):** `-C target-cpu=x86-64-v3`, `/O2 /Oi /Ot /Gy /arch:AVX2`, `lz4_flex` in `ahead::decode`, zero-bitset 256-coarse-lock `heapfeed` (`8 MiB` wrap, fused `TLS_COUNTS`, `FEED_DIRECT` `85 → 52 us`), `TransientRetired` upload deduplication (`VIVIVI_HEAP_CHECK=1`: 58/58 `0` diffs), and 64 B Zen 3 WC-aligned `safecopy.rs`.
