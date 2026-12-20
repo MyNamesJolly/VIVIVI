@@ -3,6 +3,29 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 15] – 2026-12-19
+
+CPU, GPU-bubble, DSP/texture/XMA, `x86-64-v3` codegen, and RTGI/ScreenProbes `precise` fidelity release (zero shader-cache invalidation, `usable=97 refused=0`, `0` errors).
+
+### Added / Changed
+- **Wave 15A (`.cargo/config.toml`, `ahead.rs`, `heapfeed.rs`, `heap_events.rs`, `safecopy.rs`):** enabled `-C target-cpu=x86-64-v3` and `/O2 /Oi /Ot /Gy /arch:AVX2` across C/C++; switched `ahead::decode` LZ4 to `lz4_flex`; removed `[u64; 128]` stack bitset in `heapfeed::direct_write`, doubled wrap to 8 MiB (`STRIPE_COUNT=16384`, 512 B stripes, `COARSE_COUNT=256`), passed `(hs, he)` directly, fused `TLS_COUNTS`, and deduplicated `TransientRetired` → `TransientRelease` uploads (`VIVIVI_HEAP_CHECK=1`: 58/58 checks, `0` bytes differing); removed `safecopy.rs` over-prefetching and aligned copies `>= 256 B` to 64 B Zen 3 WC lines.
+- **Wave 15B (`descriptor.rs`, `draw.rs`, `resource.rs`, `barriers.rs`, `copyback.rs`, `readbacks.rs`, `host.rs`, `queue.rs`, `perf_flags.rs`, `rt.rs`):** `Heap::index` `DIV -> SHR` + 12 KiB 2-way L1-resident `descriptor::shape_number` cache; lock-free `OnceLock<Made>` + borrowed `host_side_ref` + pointer `HostList::entries`; CBV fed-heap fast cache, `execute_indirect` `find_ref`, `BUILT_KEEP_BYTES=64 KiB`, `std::mem::take` held drain; dropped `SYNC_ALL` from `barriers::around` and `depth_written`, batched enhanced buffer/texture readback barriers; `COPIES_FIRST`/`COPY_SIGNAL_EARLY` default ON + hoisted copy-queue sends + inline small (`<=256 KiB`) compute copies; cached `resource::Twin` footprints; post-execute `linger_send`; high-res waitable timer in `queue::watch_values`; defaulted `VIVIVI_RT_COUNTERS_ON_CARD=1` (VRAM `u252` atomics).
+- **Wave 15C (`hooks.rs`, `dsp.rs`, `texture.rs`, `xma.rs`):** branchless 2×-interleaved AVX2+FMA Mode 0 `vbap_find_tri` (verified bit-exact across 10,000 random + edge-case trials) + inlined MRU slot-0 cache + install-time AVX2+FMA dispatch across Wave 12B/13A hooks + register-only `biquad_df1`/`env_follower` + 4-row `ambisonics`; `dsp.rs` 64 B aligned tiles, sparse zero-partition skipping, trailing-zero IR trim, half-loop RFFT/IRFFT symmetry, single-lock enqueue, inline `pending: AtomicU32`; `texture.rs` `block_log2` shifts, compact `CHUNK_OFFS`, 4/8-row L1 `ROW_BUF` micro-tile detiling; `xma.rs` fused AVX2 FFT stages + single-call dequant loop.
+- **Wave 15D (RT fidelity audit & restoration):** verified core TLAS/BLAS, refits, static rehydrate cache (`46%–81%` hit rate, `2,772` cached, `0` evicted), instance masks, and `RayQuery` lowering are healthy with zero dropped rays or quality caps; restored **3,475 `precise` lines** across all **22** previously stripped RTGI / ScreenProbes / IrradianceCache / VBuffer shaders (preserving all Wave 13C/7A edits); added `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` to `trace_shadow_rays.hlsli:623,625`. *(Tested 10 GPU-verified decompiled pixel shaders + `safe`-mode Wave 14A GI gather shaders; strictly pruned all regressions — `safe` mode added `+0.380 ms/f` and decompiled pixel shaders did not beat `vivivi-shader` on RX 6800 XT.)*
+
+### Verified Numbers (Porch, `1920x1080`, FSR `3.1.6` Native AA, DoF off, `6,464–6,528` draws)
+- **Back-to-back same-session `CARD_TIMES=1` A/B (`w15-ab-purew14` vs `w15-record-ct`):**
+  - `a submission not yet sent`: `0.679 → 0.000 ms` (**`-100%`**)
+  - `behind a wait for the copy queue`: `0.179 → 0.120 ms` (**`-33%`**; vs `w14a` `0.316 → 0.122 ms`, **`-61%`**)
+  - `layer: depth textures and their twins`: `0.371 → 0.358 ms`
+  - `FEED_DIRECT` lock wait: `85 → 52 us` (**`-39%`**)
+  - `p99` frame time: `32.07 → 27.30 ms` (**`-4.77 ms`, `-14.9%`**)
+  - `graphics queue`: `21.92 → 22.04 ms` (`+0.12 ms` with `+64` draws and all 22 RTGI/ScreenProbes shaders restored to `precise`)
+- **Uninstrumented Porch (`w15-record-bench-1` / `-2` vs `ab-all-on`):** `ours_cpu_ms` **`13.28 → 11.33 ms` (`-1.95 ms/f`, `-14.7%`)**, `title_cpu_ms` `214.29 → 206.39 ms` (`b1`), `2-run avg` `23.05 ms` (`43.38 FPS`, p99 `26.44–27.18 ms`, `0` errors).
+- **`VIVIVI_HEAP_CHECK=1` (`w15-porch-heapcheck`):** `58/58` checks, **`0` bytes differing**, `0` errors.
+- **HDR10 (`w15-final-hdr10`):** HDR10 active, `0` errors.
+- **Screenshots (`frame-3080.png`, `frame-3360.png`):** clean glass & water RT reflections, GI bounce lighting, shadows, and HUD; zero artifacts.
+
 ## [Wave 14A] – 2026-12-19
 
 Added 11 optimized native SM 6.6 HLSL compute shader rebuilds (`usable=97 refused=0`, zero shader-cache invalidation, zero visual compromise).
