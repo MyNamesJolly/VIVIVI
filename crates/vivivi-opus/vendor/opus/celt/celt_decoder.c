@@ -1443,6 +1443,25 @@ int opus_custom_decode(CELTDecoder * OPUS_RESTRICT st, const unsigned char *data
 #endif
 #endif /* CUSTOM_MODES */
 
+void celt_decoder_set_frame_params(CELTDecoder *st, int start_band, int end_band, int stream_channels)
+{
+   if (start_band >= 0)
+   {
+      celt_assert(start_band < st->mode->nbEBands);
+      st->start = start_band;
+   }
+   if (end_band >= 0)
+   {
+      celt_assert(end_band >= 1 && end_band <= st->mode->nbEBands);
+      st->end = end_band;
+   }
+   if (stream_channels >= 0)
+   {
+      celt_assert(stream_channels >= 1 && stream_channels <= 2);
+      st->stream_channels = stream_channels;
+   }
+}
+
 int opus_custom_decoder_ctl(CELTDecoder * OPUS_RESTRICT st, int request, ...)
 {
    va_list ap;

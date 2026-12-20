@@ -281,4 +281,65 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn multiframe_celt_bitrate_sweep_and_entdec_refill() {
+        unsafe extern "C" {
+            fn opus_encoder_ctl(st: *mut RawOpusEncoder, request: c_int, ...) -> c_int;
+        }
+        const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
+        const OPUS_SET_COMPLEXITY_REQUEST: c_int = 4010;
+
+        for ch in [1usize, 2usize] {
+            for frame_size in [120usize, 240, 480, 960, 1920, 2880] {
+                for bitrate in [24_000i32, 64_000, 128_000, 256_000] {
+                    let mut enc = OpusEncoder::new(48_000, ch, Application::RestrictedLowdelay).unwrap();
+                    let rc1 = unsafe { opus_encoder_ctl(enc.raw.as_ptr(), OPUS_SET_BITRATE_REQUEST, bitrate) };
+                    assert_eq!(rc1, OPUS_OK);
+                    let rc2 = unsafe { opus_encoder_ctl(enc.raw.as_ptr(), OPUS_SET_COMPLEXITY_REQUEST, 10i32) };
+                    assert_eq!(rc2, OPUS_OK);
+                    let mut dec = OpusDecoder::new(48_000, ch).unwrap();
+                    let mut pcm_in = vec![0.0f32; frame_size * ch];
+                    let mut pkt = vec![0u8; 4000];
+                    let mut pcm_out = vec![0.0f32; frame_size * ch];
+                    let mut total_energy = 0.0f64;
+
+                    for frame in 0..6usize {
+                        for i in 0..frame_size {
+                            let t = (frame * frame_size + i) as f32 / 48_000.0;
+                            let s0 = (t * std::f32::consts::TAU * 330.0).sin() * 0.4
+                                + (t * std::f32::consts::TAU * 990.0).sin() * 0.15
+                                + (t * std::f32::consts::TAU * 2400.0).sin() * 0.08;
+                            pcm_in[i * ch] = s0;
+                            if ch == 2 {
+                                let s1 = (t * std::f32::consts::TAU * 523.25).sin() * 0.35
+                                    + (t * std::f32::consts::TAU * 1569.75).sin() * 0.12
+                                    + (t * std::f32::consts::TAU * 3100.0).sin() * 0.08;
+                                pcm_in[i * ch + 1] = s1;
+                            }
+                        }
+                        let nbytes = enc.encode(&pcm_in, frame_size, &mut pkt).unwrap();
+                        assert!(nbytes > 0, "ch={ch} frame_size={frame_size} bitrate={bitrate} frame={frame}");
+                        let nsamples = dec.decode(&pkt[..nbytes], frame_size, &mut pcm_out).unwrap();
+                        assert_eq!(
+                            nsamples, frame_size,
+                            "ch={ch} frame_size={frame_size} bitrate={bitrate} frame={frame}"
+                        );
+                        for (idx, &s) in pcm_out.iter().enumerate() {
+                            assert!(
+                                s.is_finite() && s.abs() <= 1.5,
+                                "ch={ch} frame_size={frame_size} bitrate={bitrate} frame={frame} idx={idx} sample={s}"
+                            );
+                            total_energy += f64::from(s) * f64::from(s);
+                        }
+                    }
+                    let mean_energy = total_energy / (6 * frame_size * ch) as f64;
+                    assert!(
+                        mean_energy > 0.005,
+                        "ch={ch} frame_size={frame_size} bitrate={bitrate}: low energy {mean_energy}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -1997,6 +1997,48 @@ impl HostTexture {
         }
     }
 
+    /// Applies a consecutive slice of barrier entries targeting this texture
+    /// under a single `layouts` lock acquisition.
+    pub(crate) fn stated_batch(&self, entries: &[(*const HostTexture, [u32; 6], u32)]) {
+        let [mips, slices, planes] = self.shape;
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_layout = None;
+        for &(_, sub, layout) in entries {
+            last_layout = Some(layout);
+            if sub[1] == 0 && sub[0] == u32::MAX {
+                layouts.all = layout;
+                layouts.each.clear();
+                continue;
+            }
+            if layouts.each.is_empty() {
+                if layouts.all == layout {
+                    continue;
+                }
+                layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
+            }
+            if sub[1] == 0 {
+                if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+                    *l = layout;
+                }
+            } else {
+                for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+                    for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                        for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                            layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(layout) = last_layout
+            && !layouts.each.is_empty()
+            && layouts.each.iter().all(|&l| l == layout)
+        {
+            layouts.all = layout;
+            layouts.each.clear();
+        }
+    }
+
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape

@@ -717,6 +717,7 @@ impl Hosted {
         if self.entries.fetch_sub(1, Relaxed) <= 1 {
             self.entries.store(0, Relaxed);
             self.left.store(true, Relaxed);
+            bump_held_gen();
         }
     }
 
@@ -728,7 +729,9 @@ impl Hosted {
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
-        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        if self.sent.compare_exchange(0, number, Relaxed, Relaxed).is_ok() {
+            bump_held_gen();
+        }
         self.ready.store(true, Relaxed);
     }
 
@@ -2124,6 +2127,18 @@ impl Held {
 }
 
 static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
+/// Monotonic generation bumped whenever a `Held` entry is inserted/updated,
+/// a `Hosted` becomes `left`, or its first `sent` number is recorded, so
+/// [`due_paced`] skips scanning `HELD` when nothing changed since the last
+/// empty scan at the same `host::finished()`.
+static LAST_SENT_GEN: AtomicU64 = AtomicU64::new(1);
+static DUE_EMPTY_GEN: AtomicU64 = AtomicU64::new(0);
+static DUE_EMPTY_FINISHED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn bump_held_gen() {
+    LAST_SENT_GEN.fetch_add(1, Release);
+}
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -2472,6 +2487,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                 }
                 (h.key, h.hosted, h.due) = (key, new, false);
                 h.nothing &= class == SHOWED_NOTHING;
+                bump_held_gen();
             }
             None => {
                 held.insert(
@@ -2486,6 +2502,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                     },
                 );
                 HOLDING.fetch_add(1, Relaxed);
+                bump_held_gen();
                 exposed(class, early);
                 #[cfg(feature = "diagnostics")]
                 if early == Some(false) {
@@ -2571,6 +2588,11 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 pub(crate) fn due_paced(max_flips: usize) -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 && max_flips > 0 {
+        let sent_gen = LAST_SENT_GEN.load(Acquire);
+        let fin = crate::host::finished();
+        if sent_gen == DUE_EMPTY_GEN.load(Acquire) && fin == DUE_EMPTY_FINISHED.load(Acquire) {
+            return due;
+        }
         let mut held = held();
         for (&handle, h) in held.iter_mut() {
             if !h.due && (h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()) {
@@ -2580,6 +2602,10 @@ pub(crate) fn due_paced(max_flips: usize) -> Vec<u64> {
                     break;
                 }
             }
+        }
+        if due.is_empty() {
+            DUE_EMPTY_GEN.store(sent_gen, Release);
+            DUE_EMPTY_FINISHED.store(fin, Release);
         }
     }
     due
@@ -2722,6 +2748,7 @@ pub(crate) fn record_as_made(handle: u64) {
 /// After the drain made the due slot at `handle` again: one still due was
 /// not made (no shader-visible heap has the handle: every other making
 /// ends the hold), and the hold is given up.
+#[allow(dead_code)]
 pub(crate) fn tried(handle: u64) {
     let mut held = held();
     if held.get(&handle).is_some_and(|h| h.due)
@@ -2729,6 +2756,54 @@ pub(crate) fn tried(handle: u64) {
     {
         HOLDING.fetch_sub(1, Relaxed);
         h.given_up(GAVE_UP_NOT_MADE);
+    }
+}
+
+/// Batched [`tried`]: gives up all still-due holds in `handles` under a single
+/// `HELD` lock acquisition.
+pub(crate) fn tried_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut removed = Vec::new();
+    {
+        let mut held = held();
+        for &handle in handles {
+            if held.get(&handle).is_some_and(|h| h.due)
+                && let Some(h) = held.remove(&handle)
+            {
+                removed.push(h);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        HOLDING.fetch_sub(removed.len() as u64, Relaxed);
+        for h in removed {
+            h.given_up(GAVE_UP_NOT_MADE);
+        }
+    }
+}
+
+/// Reverts `due = false` on handles returned by [`due_paced`] that were skipped
+/// due to pacing budget so they remain eligible for the next submission.
+pub(crate) fn unmark_due(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    {
+        let mut held = held();
+        for &handle in handles {
+            if let Some(h) = held.get_mut(&handle)
+                && h.due
+            {
+                h.due = false;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        bump_held_gen();
     }
 }
 
@@ -4152,6 +4227,15 @@ fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mu
 }
 
 pub(crate) fn take() -> Option<Drained> {
+    take_paced(usize::MAX, true)
+}
+
+/// Paced [`take`]: outside loading screens (`allow_inline_read == false`),
+/// prefers already-`Bytes::Read` / `Bytes::Dropped` uploads without blocking on
+/// `Bytes::Reading` workers unless an upload has waited `>= 2` frames, caps
+/// taken uploads at `max_uploads`, and caps newly created unmade `Hosted`
+/// textures at 4 per call while preserving per-texture event order.
+pub(crate) fn take_paced(max_uploads: usize, allow_inline_read: bool) -> Option<Drained> {
     let _zone = vivivi_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -4168,52 +4252,184 @@ pub(crate) fn take() -> Option<Drained> {
     if !QUEUE_NONEMPTY.load(Acquire) {
         return None;
     }
-    // Every upload that waits has its bytes before it leaves the queue,
-    // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        if tex_workers() != 0 {
-            drain_unread_with(
-                &unread,
-                |late| matches!(*late.state(), Bytes::Waiting),
-                |late| read_late(late, true),
-            );
-            if !unread.is_empty() {
-                shrink_read_scratch();
+    let (pending, mirrors, unbind) = if !allow_inline_read {
+        let now_frame = crate::frame::current();
+        let fast = with_queue(|q| {
+            let mut has_stale = false;
+            let mut skipped_hosted: crate::host::FastSet<usize> = crate::host::FastSet::default();
+            let mut take_indices: Vec<usize> = Vec::new();
+            let mut unmade_taken = 0usize;
+            const MAX_UNMADE_PER_SUB: usize = 4;
+            for (idx, p) in q.uploads.iter().enumerate() {
+                let state = p.late.state();
+                let (is_ready, needs_make) = match *state {
+                    Bytes::Read(Some(_), _) => (true, p.late.hosted.made().is_none() && !p.late.hosted.unmade()),
+                    Bytes::Read(None, _) | Bytes::Dropped => (true, false),
+                    Bytes::Waiting | Bytes::Reading => {
+                        if now_frame.saturating_sub(p.frame) >= 2 {
+                            has_stale = true;
+                        }
+                        (false, false)
+                    }
+                };
+                drop(state);
+                let h_ptr = Arc::as_ptr(&p.late.hosted) as usize;
+                if is_ready
+                    && take_indices.len() < max_uploads
+                    && !skipped_hosted.contains(&h_ptr)
+                    && (!needs_make || unmade_taken < MAX_UNMADE_PER_SUB)
+                {
+                    take_indices.push(idx);
+                    if needs_make {
+                        unmade_taken += 1;
+                    }
+                } else {
+                    skipped_hosted.insert(h_ptr);
+                }
             }
-        } else {
-            for late in &unread {
-                read_late(late, true);
+            if has_stale {
+                return Err(());
             }
-        }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
+            if take_indices.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                QUEUE_NONEMPTY.store(!q.uploads.is_empty(), Release);
+                return Ok(None);
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                QUEUE_NONEMPTY.store(false, Release);
-                return Some(None);
-            }
-            q.bytes = 0;
-            let uploads = std::mem::take(&mut q.uploads);
+            let uploads = if take_indices.is_empty() {
+                Vec::new()
+            } else if take_indices.len() == q.uploads.len() {
+                q.bytes = 0;
+                q.uploads.drain(..).collect()
+            } else {
+                let mut taken = Vec::with_capacity(take_indices.len());
+                let mut kept = Vec::with_capacity(q.uploads.len() - take_indices.len());
+                let mut next_pick = 0usize;
+                for (idx, p) in q.uploads.drain(..).enumerate() {
+                    if take_indices.get(next_pick).copied() == Some(idx) {
+                        next_pick += 1;
+                        if let Bytes::Read(_, b) = *p.late.state() {
+                            q.bytes = q.bytes.saturating_sub(b);
+                        }
+                        taken.push(p);
+                    } else {
+                        kept.push(p);
+                    }
+                }
+                q.uploads = kept;
+                taken
+            };
             let unbind = std::mem::take(&mut q.unbind);
-            // Cap per-submission mirror drain at 1024 so huge bursts stay O(k) without
-            // allocating/requeueing giant Vecs every submission.
             let take_m = q.mirrors.len().min(1024);
             let mirrors: Vec<u64> = q.mirrors.drain(..take_m).collect();
             if q.mirrors.is_empty() && q.mirrors.capacity() > 16_384 {
                 q.mirrors.shrink_to(4_096);
             }
-            QUEUE_NONEMPTY.store(!q.mirrors.is_empty(), Release);
-            Some(Some((uploads, mirrors, unbind)))
+            QUEUE_NONEMPTY.store(
+                !q.uploads.is_empty() || !q.mirrors.is_empty() || !q.unbind.is_empty(),
+                Release,
+            );
+            Ok(Some((uploads, mirrors, unbind)))
         });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        match fast {
+            Ok(Some(triple)) => triple,
+            Ok(None) => return None,
+            Err(()) => {
+                // At least one upload has waited >= 2 frames: fall through to
+                // drain waiting/reading uploads so it cannot starve.
+                loop {
+                    let unread: Vec<Arc<Late>> = with_queue(|q| {
+                        let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+                        q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+                    });
+                    if tex_workers() != 0 {
+                        drain_unread_with(
+                            &unread,
+                            |late| matches!(*late.state(), Bytes::Waiting),
+                            |late| read_late(late, true),
+                        );
+                        if !unread.is_empty() {
+                            shrink_read_scratch();
+                        }
+                    } else {
+                        for late in &unread {
+                            read_late(late, true);
+                        }
+                    }
+                    let taken = with_queue(|q| {
+                        if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+                            return None;
+                        }
+                        if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                            QUEUE_NONEMPTY.store(false, Release);
+                            return Some(None);
+                        }
+                        q.bytes = 0;
+                        let uploads = std::mem::take(&mut q.uploads);
+                        let unbind = std::mem::take(&mut q.unbind);
+                        let take_m = q.mirrors.len().min(1024);
+                        let mirrors: Vec<u64> = q.mirrors.drain(..take_m).collect();
+                        if q.mirrors.is_empty() && q.mirrors.capacity() > 16_384 {
+                            q.mirrors.shrink_to(4_096);
+                        }
+                        QUEUE_NONEMPTY.store(!q.mirrors.is_empty(), Release);
+                        Some(Some((uploads, mirrors, unbind)))
+                    });
+                    match taken {
+                        Some(Some(triple)) => break triple,
+                        Some(None) => return None,
+                        None => continue,
+                    }
+                }
+            }
+        }
+    } else {
+        // Every upload that waits has its bytes before it leaves the queue,
+        // where a release of its memory still finds it: the drain reads those
+        // the texture thread has not reached, and waits for the one it is in.
+        loop {
+            let unread: Vec<Arc<Late>> = with_queue(|q| {
+                let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+                q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            });
+            if tex_workers() != 0 {
+                drain_unread_with(
+                    &unread,
+                    |late| matches!(*late.state(), Bytes::Waiting),
+                    |late| read_late(late, true),
+                );
+                if !unread.is_empty() {
+                    shrink_read_scratch();
+                }
+            } else {
+                for late in &unread {
+                    read_late(late, true);
+                }
+            }
+            let taken = with_queue(|q| {
+                if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+                    return None;
+                }
+                if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                    QUEUE_NONEMPTY.store(false, Release);
+                    return Some(None);
+                }
+                q.bytes = 0;
+                let uploads = std::mem::take(&mut q.uploads);
+                let unbind = std::mem::take(&mut q.unbind);
+                // Cap per-submission mirror drain at 1024 so huge bursts stay O(k) without
+                // allocating/requeueing giant Vecs every submission.
+                let take_m = q.mirrors.len().min(1024);
+                let mirrors: Vec<u64> = q.mirrors.drain(..take_m).collect();
+                if q.mirrors.is_empty() && q.mirrors.capacity() > 16_384 {
+                    q.mirrors.shrink_to(4_096);
+                }
+                QUEUE_NONEMPTY.store(!q.mirrors.is_empty(), Release);
+                Some(Some((uploads.into_iter().collect::<Vec<_>>(), mirrors, unbind)))
+            });
+            match taken {
+                Some(Some(triple)) => break triple,
+                Some(None) => return None,
+                None => continue,
+            }
         }
     };
     add(DRAINS, 1);

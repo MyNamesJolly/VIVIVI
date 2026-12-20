@@ -21,7 +21,7 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -32,11 +32,19 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+/// Bit 0 of `Pooled::leases_taken`: held in a thread's [`Taken`].
+const TAKEN_BIT: u32 = 1;
+/// Bits 1..32 of `Pooled::leases_taken`: active lease count increment.
+const LEASE_ONE: u32 = 2;
+
 /// One allocator and what it is used for.
 pub(crate) struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     needs_reset: AtomicBool,
+    /// Bit-packed `(leases << 1) | taken` so [`Lease::release_into`] and
+    /// `Lease::drop` release idle leases atomically without locking `state`.
+    leases_taken: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -49,14 +57,8 @@ unsafe impl Sync for Pooled {}
 
 #[derive(Default)]
 struct State {
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
     /// One of those lists is recording.
     recording: bool,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
 }
@@ -92,13 +94,12 @@ impl Lease {
             return;
         }
         self.released = true;
-        let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
-            state.recording = false;
+            lock(&self.pooled).recording = false;
         }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
+        // Only the single thread transitioning `leases_taken` from `LEASE_ONE`
+        // (1 lease, !taken) to `0` returns the allocator to `FREE`.
+        if self.pooled.leases_taken.fetch_sub(LEASE_ONE, AcqRel) == LEASE_ONE {
             self.pooled.needs_reset.store(true, Relaxed);
             freed[self.pooled.kind].push(self.pooled.clone());
         }
@@ -110,13 +111,10 @@ impl Drop for Lease {
         if self.released {
             return;
         }
-        let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
-            state.recording = false;
+            lock(&self.pooled).recording = false;
         }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
+        if self.pooled.leases_taken.fetch_sub(LEASE_ONE, AcqRel) == LEASE_ONE {
             free(self.pooled.clone());
         }
     }
@@ -162,10 +160,7 @@ impl Taken {
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
         for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
-            let mut state = lock(&pooled);
-            state.taken = false;
-            if state.leases == 0 {
-                drop(state);
+            if pooled.leases_taken.fetch_sub(TAKEN_BIT, AcqRel) == TAKEN_BIT {
                 free(pooled);
             }
         }
@@ -227,7 +222,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
         return false;
     }
     state.recording = true;
-    state.leases += 1;
+    pooled.leases_taken.fetch_add(LEASE_ONE, AcqRel);
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
@@ -259,10 +254,16 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::CommandAllocator); unsafe { host.device.CreateCommandAllocator(KINDS[kind]) } }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, needs_reset: AtomicBool::new(false), state: Mutex::default() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                needs_reset: AtomicBool::new(false),
+                leases_taken: AtomicU32::new(0),
+                state: Mutex::default(),
+            })
         }
     };
-    lock(&pooled).taken = taken;
+    pooled.leases_taken.store(if taken { TAKEN_BIT } else { 0 }, Release);
     Ok(pooled)
 }
 

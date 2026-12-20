@@ -25,6 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,10 +40,14 @@ use super::{
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
-/// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
-/// a snapshot is at most this much older than SDL's state when a poll
-/// reads it.
-const TICK: Duration = Duration::from_millis(1);
+/// The thread's period when at least one pad is open (250 Hz). XInput is
+/// read at each poll (`super::POLL`, 8 ms); a snapshot is at most this much
+/// older than SDL's state when a poll reads it.
+const TICK_ACTIVE: Duration = Duration::from_millis(4);
+/// The thread's period when no pads are open.
+const TICK_IDLE: Duration = Duration::from_millis(32);
+/// Win32 device change notification message.
+const WM_DEVICECHANGE: u32 = 0x0219;
 /// How often to enumerate pads with `SDL_GetGamepads` for newly connected devices.
 const PLUG_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the hub's start waits for SDL to start before it gives up on it.
@@ -222,6 +227,9 @@ struct Shared {
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    /// Set whenever a slot's pending rumble is updated so the thread skips
+    /// locking `rumble` on idle ticks.
+    rumble_dirty: AtomicBool,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -247,7 +255,11 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high| {
+            let mut guard = lock(&shared.rumble);
+            guard[slot] = Some((low, high));
+            shared.rumble_dirty.store(true, Ordering::Release);
+        })
     }
 }
 
@@ -257,6 +269,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
+        rumble_dirty: AtomicBool::new(false),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -426,21 +439,30 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         return;
     }
     loop {
-        std::thread::sleep(TICK);
+        let has_pads = thread.pads.iter().any(Option::is_some);
+        std::thread::sleep(if has_pads { TICK_ACTIVE } else { TICK_IDLE });
         thread.tick();
     }
 }
 
 impl Thread<'_> {
     fn tick(&mut self) {
-        pump();
+        let device_changed = pump();
+        let has_pads = self.pads.iter().any(Option::is_some);
+        if !has_pads {
+            if device_changed || self.last_plug.is_none_or(|t| t.elapsed() >= PLUG_INTERVAL) {
+                self.plug();
+                self.last_plug = Some(Instant::now());
+            }
+            return;
+        }
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
         let disconnected = self.pads.iter().flatten().any(|pad| {
             // SAFETY: an open gamepad.
             !unsafe { (self.api.gamepad_connected)(pad.gamepad) }
         });
-        if disconnected || self.last_plug.is_none_or(|t| t.elapsed() >= PLUG_INTERVAL) {
+        if device_changed || disconnected || self.last_plug.is_none_or(|t| t.elapsed() >= PLUG_INTERVAL) {
             self.plug();
             self.last_plug = Some(Instant::now());
         }
@@ -537,7 +559,22 @@ impl Thread<'_> {
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
-        let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let dirty = self.shared.rumble_dirty.load(Ordering::Acquire);
+        let resend_due = self
+            .pads
+            .iter()
+            .flatten()
+            .any(|pad| pad.rumble.is_some_and(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND));
+        if !dirty && !resend_due {
+            return;
+        }
+        let asked = if dirty {
+            let mut guard = lock(&self.shared.rumble);
+            self.shared.rumble_dirty.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        } else {
+            [None; PADS]
+        };
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -583,14 +620,20 @@ impl Thread<'_> {
 }
 
 /// The messages of this thread's windows: any window SDL made on it gets
-/// them here, as an app's event loop would give them.
-fn pump() {
+/// them here, as an app's event loop would give them. Returns whether a
+/// `WM_DEVICECHANGE` message was seen.
+fn pump() -> bool {
+    let mut device_changed = false;
     // SAFETY: room for a message; a message taken is handed on as is.
     unsafe {
         let mut message: MSG = std::mem::zeroed();
         while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            if message.message == WM_DEVICECHANGE {
+                device_changed = true;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
+    device_changed
 }

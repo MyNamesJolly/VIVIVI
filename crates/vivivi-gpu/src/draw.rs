@@ -419,6 +419,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Cached `crate::pipeline::flags(pipeline)` populated on `set_pipeline`/`reset`.
+    pipeline_flags: u8,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1398,6 +1400,8 @@ struct Built {
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
     bytes: Vec<TableSlot>,
+    /// Bit `i` is set iff `entries[i]` (`i < 64`) is a `stage::BYTES` fed-heap byte view.
+    bytes_mask: u64,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -1613,6 +1617,8 @@ struct CachedList {
     words: Vec<u32>,
     at: Vec<u16>,
     bytes: Vec<TableSlot>,
+    /// Bit `i` is set iff `entries[i]` (`i < 64`) is a `stage::BYTES` fed-heap byte view.
+    bytes_mask: u64,
     chunk: usize,
     offset: u64,
     counts: Counts,
@@ -1762,6 +1768,7 @@ impl TableCache {
         c.at.extend_from_slice(&built.at);
         c.bytes.clear();
         c.bytes.extend_from_slice(&built.bytes);
+        c.bytes_mask = built.bytes_mask;
         (c.chunk, c.offset, c.counts) = (built.chunk, built.offset, now);
         c.has_staged = has_staged;
         c.base_owed = base_owed;
@@ -1791,6 +1798,7 @@ impl Built {
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
         reuse_built_vec(&mut self.bytes);
+        self.bytes_mask = 0;
         self.records.reuse();
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
@@ -3263,7 +3271,7 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
-        self.pipeline = pipeline as usize;
+        self.set_pipeline(pipeline);
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -3288,6 +3296,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             pipeline,
+            pipeline_flags,
             heaps,
             graphics,
             compute,
@@ -3358,6 +3367,7 @@ impl State {
             None => crate::descriptor::release_dynamic_batch(dynamic),
         }
         *pipeline = 0;
+        *pipeline_flags = 0;
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -3514,6 +3524,14 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        let flags = crate::pipeline::flags(pipeline);
+        if (flags & crate::pipeline::FLAG_HEAT_HAZE_EARLY_COMPOSITE) != 0 {
+            static FIRST_EC: std::sync::Once = std::sync::Once::new();
+            FIRST_EC.call_once(|| {
+                tracing::info!("heat haze: observed PS_EarlyComposite_HeatHaze_* pipeline")
+            });
+        }
+        self.pipeline_flags = flags;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -4191,7 +4209,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if (self.pipeline_flags & crate::pipeline::FLAG_SKIPPED) != 0 {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -5438,31 +5456,33 @@ impl State {
         if x == 0 || y == 0 || z == 0 {
             return;
         }
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return;
-        }
-        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                tracing::info!("depth of field: off, DoF compute dispatches are skipped (depth_of_field)")
-            });
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        // The console's structure builder never runs (`crate::bvh`): reached only with its
-        // calls not hooked.
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_why_of(
-                self.pipeline as This,
-                "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
-            );
-            return;
+        if self.pipeline_flags != 0 {
+            if (self.pipeline_flags & crate::pipeline::FLAG_SKIPPED) != 0 {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_drop(self.pipeline as This);
+                return;
+            }
+            if (self.pipeline_flags & crate::pipeline::FLAG_DOF_SKIPPED) != 0 && crate::dof::is_off() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!("depth of field: off, DoF compute dispatches are skipped (depth_of_field)")
+                });
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // The console's structure builder never runs (`crate::bvh`): reached only with its
+            // calls not hooked.
+            if (self.pipeline_flags & crate::pipeline::FLAG_BUILDER) != 0 {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_why_of(
+                    self.pipeline as This,
+                    "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
+                );
+                return;
+            }
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
@@ -6903,109 +6923,121 @@ impl State {
                     tablefill::add(N::CarriesInPlace, 1);
                     return Some(());
                 }
-                // Incremental carry: update only the changed entries in place
-                // when `built.bytes` is empty (so `built.bytes` stays strictly
-                // in `entries` order without scanning/rebuilding). Any entry
-                // that becomes a bytes entry is pushed in ascending `i` order
-                // because `trailing_zeros()` visits set bits in order.
-                if built.bytes.is_empty() {
-                    let mut diff = diff_mask;
-                    let mut changed = false;
-                    let mut all_carryable = true;
-                    let mut new_owed = 0u32;
-                    let mut owed_words_ready = false;
-                    while diff != 0 {
-                        let i = diff.trailing_zeros() as usize;
-                        diff &= diff - 1;
-                        let e = built.entries[i];
-                        let k = e & tablefill::INDEX;
-                        let ku = k as usize;
-                        let slot = k as TableSlot;
-                        // SAFETY: `records_diff_mask` verified `k < in_heap`.
-                        let raw = unsafe { (handle(k) as *const [u64; 4]).read_unaligned() };
-                        let record = Some(raw);
-                        anew += 1;
-                        anew_read += u64::from(counted && reads.has(k));
-                        let staged = crate::descriptor::staged_record_from_raw(raw);
-                        let mut is_bytes_entry = false;
-                        let entry = match staged.as_ref() {
-                            Some(r) if r.carried[3] == crate::descriptor::stage::BYTES => {
-                                match self.bytes_word_of_cached(list, host, heap_key, r) {
-                                    Some(word) => {
-                                        is_bytes_entry = true;
-                                        built.bytes.push(slot);
-                                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
-                                    }
-                                    None => self.list_entry_of(
-                                        list,
-                                        Some(first + k),
-                                        staged,
-                                        host,
-                                        heap_key,
-                                        staged_here,
-                                        frame_now,
-                                        handle(k),
-                                        entry_kind(e),
-                                        reads.has(k),
-                                        None,
-                                    )?,
+                // Incremental carry: update only the changed entries in place,
+                // including in tables that contain static fed-heap `BYTES` views.
+                // When `(diff_mask & built.bytes_mask) == 0` and no changed slot
+                // becomes a `BYTES` view, `built.bytes` stays untouched; otherwise
+                // it is rebuilt in `entries` order from `new_bytes_mask`
+                // (`records_diff_mask` guarantees `entries.len() <= 64`).
+                let mut diff = diff_mask;
+                let mut bytes_dirty = (diff_mask & built.bytes_mask) != 0;
+                let mut new_bytes_mask = built.bytes_mask & !diff_mask;
+                let mut changed = false;
+                let mut all_carryable = true;
+                let mut new_owed = 0u32;
+                let mut owed_words_ready = false;
+                while diff != 0 {
+                    let i = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    let e = built.entries[i];
+                    let k = e & tablefill::INDEX;
+                    let ku = k as usize;
+                    // SAFETY: `records_diff_mask` verified `k < in_heap`.
+                    let raw = unsafe { (handle(k) as *const [u64; 4]).read_unaligned() };
+                    let record = Some(raw);
+                    anew += 1;
+                    anew_read += u64::from(counted && reads.has(k));
+                    let staged = crate::descriptor::staged_record_from_raw(raw);
+                    let mut is_bytes_entry = false;
+                    let entry = match staged.as_ref() {
+                        Some(r) if r.carried[3] == crate::descriptor::stage::BYTES => {
+                            match self.bytes_word_of_cached(list, host, heap_key, r) {
+                                Some(word) => {
+                                    is_bytes_entry = true;
+                                    new_bytes_mask |= 1u64 << i;
+                                    bytes_dirty = true;
+                                    Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                                 }
+                                None => self.list_entry_of(
+                                    list,
+                                    Some(first + k),
+                                    staged,
+                                    host,
+                                    heap_key,
+                                    staged_here,
+                                    frame_now,
+                                    handle(k),
+                                    entry_kind(e),
+                                    reads.has(k),
+                                    None,
+                                )?,
                             }
-                            _ => self.list_entry_of(
-                                list,
-                                Some(first + k),
-                                staged,
-                                host,
-                                heap_key,
-                                staged_here,
-                                frame_now,
-                                handle(k),
-                                entry_kind(e),
-                                reads.has(k),
-                                None,
-                            )?,
-                        };
-                        let entry_carryable = match entry.own {
-                            Own::None => true,
-                            Own::Place => is_bytes_entry || entry.word & vivivi_shader::emit::CONSTANTS_IN_HEAP != 0,
-                            Own::View | Own::Refused => false,
-                        };
-                        all_carryable &= entry_carryable;
-                        changed |= entry.word != built.words[ku];
-                        built.words[ku] = entry.word;
-                        built.at[ku] = i as u16 + 1;
-                        built.records.set(i, record);
-                        let new_e = walked(e, &entry);
-                        built.entries[i] = new_e;
-                        if new_e & OWED != 0 {
-                            if !owed_words_ready {
-                                built.owing.clear();
-                                built.owing.resize(built.words.len().div_ceil(64), 0);
-                                owed_words_ready = true;
-                            }
-                            built.owing[ku / 64] |= 1 << (ku % 64);
-                            new_owed += 1;
                         }
+                        _ => self.list_entry_of(
+                            list,
+                            Some(first + k),
+                            staged,
+                            host,
+                            heap_key,
+                            staged_here,
+                            frame_now,
+                            handle(k),
+                            entry_kind(e),
+                            reads.has(k),
+                            None,
+                        )?,
+                    };
+                    let entry_carryable = match entry.own {
+                        Own::None => true,
+                        Own::Place => is_bytes_entry || entry.word & vivivi_shader::emit::CONSTANTS_IN_HEAP != 0,
+                        Own::View | Own::Refused => false,
+                    };
+                    all_carryable &= entry_carryable;
+                    changed |= entry.word != built.words[ku];
+                    built.words[ku] = entry.word;
+                    built.at[ku] = i as u16 + 1;
+                    built.records.set(i, record);
+                    let new_e = walked(e, &entry);
+                    built.entries[i] = new_e;
+                    if new_e & OWED != 0 {
+                        if !owed_words_ready {
+                            built.owing.clear();
+                            built.owing.resize(built.words.len().div_ceil(64), 0);
+                            owed_words_ready = true;
+                        }
+                        built.owing[ku / 64] |= 1 << (ku % 64);
+                        new_owed += 1;
                     }
-                    built.all_carryable = all_carryable;
-                    built.owed = new_owed;
-                    if changed {
-                        (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
-                    }
-                    built.made = true;
-                    built.found.clear();
-                    tablefill::add(N::Carries, 1);
-                    tablefill::add(N::Carried, (built.entries.len() as u64).saturating_sub(anew));
-                    tablefill::add(N::Anew, anew);
-                    tablefill::add(N::AnewRead, anew_read);
-                    tablefill::add(N::CarriesInPlace, u64::from(!changed));
-                    tablefill::add(N::Entries, built.entries.len() as u64);
-                    tablefill::add(N::Bytes, built.bytes.len() as u64);
-                    return Some(());
                 }
+                if bytes_dirty {
+                    built.bytes_mask = new_bytes_mask;
+                    built.bytes.clear();
+                    let mut bm = new_bytes_mask;
+                    while bm != 0 {
+                        let i = bm.trailing_zeros() as usize;
+                        bm &= bm - 1;
+                        built.bytes.push((built.entries[i] & tablefill::INDEX) as TableSlot);
+                    }
+                }
+                built.all_carryable = all_carryable;
+                built.owed = new_owed;
+                if changed {
+                    (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                }
+                built.made = true;
+                built.found.clear();
+                tablefill::add(N::Carries, 1);
+                tablefill::add(N::Carried, (built.entries.len() as u64).saturating_sub(anew));
+                tablefill::add(N::Anew, anew);
+                tablefill::add(N::AnewRead, anew_read);
+                tablefill::add(N::CarriesInPlace, u64::from(!changed));
+                tablefill::add(N::Entries, built.entries.len() as u64);
+                tablefill::add(N::Bytes, built.bytes.len() as u64);
+                return Some(());
             }
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.bytes.clear();
+            built.bytes_mask = 0;
             let count = if same_layout {
                 built.count
             } else {
@@ -7049,6 +7081,7 @@ impl State {
                         built.at.extend_from_slice(&c.at);
                         built.bytes.clear();
                         built.bytes.extend_from_slice(&c.bytes);
+                        built.bytes_mask = c.bytes_mask;
                         built.records.copy_from(&c.records);
                         built.all_carryable = built.records.all_present();
                         (built.chunk, built.offset) = (c.chunk, c.offset);
@@ -7164,6 +7197,9 @@ impl State {
                         }
                         if was_bytes {
                             built.bytes.push(slot);
+                            if i < 64 {
+                                built.bytes_mask |= 1u64 << i;
+                            }
                         }
                         carried += 1;
                         continue;
@@ -7189,6 +7225,9 @@ impl State {
                             Some(word) => {
                                 is_bytes_entry = true;
                                 built.bytes.push(slot);
+                                if i < 64 {
+                                    built.bytes_mask |= 1u64 << i;
+                                }
                                 Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                             }
                             None => self.list_entry_of(
@@ -8152,25 +8191,21 @@ impl State {
         if vertices == 0 || instances == 0 || self.masked_out() {
             return;
         }
-        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                tracing::info!("depth of field: off, DoF pixel draws are skipped (depth_of_field)")
-            });
-            return;
-        }
-        if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                tracing::info!("heat haze: off, mask/dilate pixel draws are skipped (heat_haze)")
-            });
-            return;
-        }
-        if crate::pipeline::is_heat_haze_early_composite(self.pipeline as This) {
-            static FIRST_EC: std::sync::Once = std::sync::Once::new();
-            FIRST_EC.call_once(|| {
-                tracing::info!("heat haze: observed PS_EarlyComposite_HeatHaze_* draw")
-            });
+        if self.pipeline_flags != 0 {
+            if (self.pipeline_flags & crate::pipeline::FLAG_DOF_SKIPPED) != 0 && crate::dof::is_off() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!("depth of field: off, DoF pixel draws are skipped (depth_of_field)")
+                });
+                return;
+            }
+            if (self.pipeline_flags & crate::pipeline::FLAG_HEAT_HAZE_MASK) != 0 && crate::heathaze::is_off() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!("heat haze: off, mask/dilate pixel draws are skipped (heat_haze)")
+                });
+                return;
+            }
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -8353,25 +8388,21 @@ impl State {
         if indices == 0 || instances == 0 || self.masked_out() {
             return;
         }
-        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                tracing::info!("depth of field: off, DoF indexed draws are skipped (depth_of_field)")
-            });
-            return;
-        }
-        if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                tracing::info!("heat haze: off, mask/dilate indexed draws are skipped (heat_haze)")
-            });
-            return;
-        }
-        if crate::pipeline::is_heat_haze_early_composite(self.pipeline as This) {
-            static FIRST_EC: std::sync::Once = std::sync::Once::new();
-            FIRST_EC.call_once(|| {
-                tracing::info!("heat haze: observed PS_EarlyComposite_HeatHaze_* indexed draw")
-            });
+        if self.pipeline_flags != 0 {
+            if (self.pipeline_flags & crate::pipeline::FLAG_DOF_SKIPPED) != 0 && crate::dof::is_off() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!("depth of field: off, DoF indexed draws are skipped (depth_of_field)")
+                });
+                return;
+            }
+            if (self.pipeline_flags & crate::pipeline::FLAG_HEAT_HAZE_MASK) != 0 && crate::heathaze::is_off() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!("heat haze: off, mask/dilate indexed draws are skipped (heat_haze)")
+                });
+                return;
+            }
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -8438,27 +8469,29 @@ impl State {
             return true;
         }
         // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::dof::is_off() && crate::pipeline::is_dof_skipped(self.pipeline as This) {
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                tracing::info!("depth of field: off, DoF indirect draws/dispatches are skipped (depth_of_field)")
-            });
-            return true;
-        }
-        if crate::heathaze::is_off() && crate::pipeline::is_heat_haze_mask(self.pipeline as This) {
-            static FIRST_HH: std::sync::Once = std::sync::Once::new();
-            FIRST_HH.call_once(|| {
-                tracing::info!("heat haze: off, mask/dilate indirect draws are skipped (heat_haze)")
-            });
-            return true;
-        }
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+        if self.pipeline_flags != 0 {
+            if (self.pipeline_flags & crate::pipeline::FLAG_DOF_SKIPPED) != 0 && crate::dof::is_off() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!("depth of field: off, DoF indirect draws/dispatches are skipped (depth_of_field)")
+                });
+                return true;
+            }
+            if (self.pipeline_flags & crate::pipeline::FLAG_HEAT_HAZE_MASK) != 0 && crate::heathaze::is_off() {
+                static FIRST_HH: std::sync::Once = std::sync::Once::new();
+                FIRST_HH.call_once(|| {
+                    tracing::info!("heat haze: off, mask/dilate indirect draws are skipped (heat_haze)")
+                });
+                return true;
+            }
+            if (self.pipeline_flags & crate::pipeline::FLAG_SKIPPED) != 0 {
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_drop(self.pipeline as This);
+                return false;
+            }
+            if (self.pipeline_flags & crate::pipeline::FLAG_BUILDER) != 0 {
+                return false;
+            }
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;

@@ -28,7 +28,21 @@
 #if !defined(_entdec_H)
 # define _entdec_H (1)
 # include <limits.h>
+# include <string.h>
+# if defined(_MSC_VER)
+#  include <stdlib.h>
+# endif
 # include "entcode.h"
+# include "mfrngcod.h"
+
+/*Out-of-line slow path for range decoder normalization.*/
+void ec_dec_normalize_slow(ec_dec *_this);
+
+/*Normalizes the contents of val and rng so that rng lies entirely in the
+   high-order symbol.*/
+static OPUS_INLINE void ec_dec_normalize(ec_dec *_this){
+  if(_this->rng<=EC_CODE_BOT)ec_dec_normalize_slow(_this);
+}
 
 /*Initializes the decoder.
   _buf: The input buffer to use.
@@ -48,10 +62,20 @@ void ec_dec_init(ec_dec *_this,unsigned char *_buf,opus_uint32 _storage);
            was encoded was fl, and the cumulative frequency of all the symbols
            up to and including the one encoded is fh, then the returned value
            will fall in the range [fl,fh).*/
-unsigned ec_decode(ec_dec *_this,unsigned _ft);
+static OPUS_INLINE unsigned ec_decode(ec_dec *_this,unsigned _ft){
+  unsigned s;
+  _this->ext=celt_udiv(_this->rng,_ft);
+  s=(unsigned)(_this->val/_this->ext);
+  return _ft-EC_MINI(s+1,_ft);
+}
 
 /*Equivalent to ec_decode() with _ft==1<<_bits.*/
-unsigned ec_decode_bin(ec_dec *_this,unsigned _bits);
+static OPUS_INLINE unsigned ec_decode_bin(ec_dec *_this,unsigned _bits){
+  unsigned s;
+  _this->ext=_this->rng>>_bits;
+  s=(unsigned)(_this->val/_this->ext);
+  return (1U<<_bits)-EC_MINI(s+1U,1U<<_bits);
+}
 
 /*Advance the decoder past the next symbol using the frequency information the
    symbol was encoded with.
@@ -66,10 +90,29 @@ unsigned ec_decode_bin(ec_dec *_this,unsigned _bits);
   _ft:  The total frequency of the symbols in the alphabet the symbol decoded
          was encoded in.
         This must be the same as passed to the preceding call to ec_decode().*/
-void ec_dec_update(ec_dec *_this,unsigned _fl,unsigned _fh,unsigned _ft);
+static OPUS_INLINE void ec_dec_update(ec_dec *_this,unsigned _fl,unsigned _fh,unsigned _ft){
+  opus_uint32 s;
+  s=(opus_uint32)_this->ext*(opus_uint32)(_ft-_fh);
+  _this->val-=s;
+  _this->rng=_fl>0?(opus_uint32)_this->ext*(opus_uint32)(_fh-_fl):_this->rng-s;
+  ec_dec_normalize(_this);
+}
 
 /* Decode a bit that has a 1/(1<<_logp) probability of being a one */
-int ec_dec_bit_logp(ec_dec *_this,unsigned _logp);
+static OPUS_INLINE int ec_dec_bit_logp(ec_dec *_this,unsigned _logp){
+  opus_uint32 r;
+  opus_uint32 d;
+  opus_uint32 s;
+  int         ret;
+  r=_this->rng;
+  d=_this->val;
+  s=r>>_logp;
+  ret=d<s;
+  if(!ret)_this->val=d-s;
+  _this->rng=ret?s:r-s;
+  ec_dec_normalize(_this);
+  return ret;
+}
 
 /*Decodes a symbol given an "inverse" CDF table.
   No call to ec_dec_update() is necessary after this call.
@@ -79,7 +122,26 @@ int ec_dec_bit_logp(ec_dec *_this,unsigned _logp);
           must be 0.
   _ftb: The number of bits of precision in the cumulative distribution.
   Return: The decoded symbol s.*/
-int ec_dec_icdf(ec_dec *_this,const unsigned char *_icdf,unsigned _ftb);
+static OPUS_INLINE int ec_dec_icdf(ec_dec *_this,const unsigned char *_icdf,unsigned _ftb){
+  opus_uint32 r;
+  opus_uint32 d;
+  opus_uint32 s;
+  opus_uint32 t;
+  int         ret;
+  s=_this->rng;
+  d=_this->val;
+  r=s>>_ftb;
+  ret=-1;
+  do{
+    t=s;
+    s=r*(opus_uint32)_icdf[++ret];
+  }
+  while(d<s);
+  _this->val=d-s;
+  _this->rng=t-s;
+  ec_dec_normalize(_this);
+  return ret;
+}
 
 /*Decodes a symbol given an "inverse" CDF table.
   No call to ec_dec_update() is necessary after this call.
@@ -105,6 +167,47 @@ opus_uint32 ec_dec_uint(ec_dec *_this,opus_uint32 _ft);
   _ftb: The number of bits to extract.
         This must be between 0 and 25, inclusive.
   Return: The decoded bits.*/
-opus_uint32 ec_dec_bits(ec_dec *_this,unsigned _ftb);
+static OPUS_INLINE opus_uint32 ec_dec_bits(ec_dec *_this,unsigned _bits){
+  ec_window   window;
+  int         available;
+  opus_uint32 ret;
+  window=_this->end_window;
+  available=_this->nend_bits;
+  if((unsigned)available<_bits){
+#if defined(_MSC_VER) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__)
+    if(_this->storage-_this->end_offs>=4 && available<32){
+      opus_uint32 raw;
+      opus_uint32 b;
+      int nbytes=(EC_WINDOW_SIZE-available)>>3;
+      memcpy(&raw,_this->buf+_this->storage-_this->end_offs-4,4);
+# if defined(_MSC_VER)
+      b=_byteswap_ulong(raw);
+# else
+      b=((raw&0x000000FFU)<<24)|((raw&0x0000FF00U)<<8)|
+        ((raw&0x00FF0000U)>>8)|((raw&0xFF000000U)>>24);
+# endif
+      window|=(ec_window)(b<<available);
+      _this->end_offs+=(opus_uint32)nbytes;
+      available+=nbytes*EC_SYM_BITS;
+    } else
+#endif
+    {
+      do{
+        int byte=_this->end_offs<_this->storage?
+         _this->buf[_this->storage-++(_this->end_offs)]:0;
+        window|=(ec_window)byte<<available;
+        available+=EC_SYM_BITS;
+      }
+      while(available<=EC_WINDOW_SIZE-EC_SYM_BITS);
+    }
+  }
+  ret=(opus_uint32)window&(((opus_uint32)1<<_bits)-1U);
+  window>>=_bits;
+  available-=_bits;
+  _this->end_window=window;
+  _this->nend_bits=available;
+  _this->nbits_total+=_bits;
+  return ret;
+}
 
 #endif

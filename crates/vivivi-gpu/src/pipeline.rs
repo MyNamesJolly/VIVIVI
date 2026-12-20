@@ -496,15 +496,40 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(vivivi_shader::spill::is_spilled))
 }
 
-/// Whether the title's pipeline `this` is one of the structure builder's.
-pub(crate) fn is_builder(this: This) -> bool {
-    !this.is_null() && pipeline(this).builder
-}
+pub(crate) const FLAG_SKIPPED: u8 = 1 << 0;
+pub(crate) const FLAG_DOF_SKIPPED: u8 = 1 << 1;
+pub(crate) const FLAG_HEAT_HAZE_MASK: u8 = 1 << 2;
+pub(crate) const FLAG_HEAT_HAZE_EARLY_COMPOSITE: u8 = 1 << 3;
+pub(crate) const FLAG_BUILDER: u8 = 1 << 4;
 
-/// Whether the title's pipeline `this` is skipped when `depth_of_field = off`.
+/// Cached per-pipeline classification flags queried once in `draw::State::set_pipeline`
+/// (and `draw::State::reset`).
 #[inline]
-pub(crate) fn is_dof_skipped(this: This) -> bool {
-    !this.is_null() && crate::dof::is_skipped(pipeline(this).dof)
+pub(crate) fn flags(this: This) -> u8 {
+    if this.is_null() {
+        return 0;
+    }
+    #[cfg(test)]
+    if this as usize == 0xDEAD_BEEF {
+        return 0;
+    }
+    let p = pipeline(this);
+    let mut f = 0u8;
+    if p.skipped {
+        f |= FLAG_SKIPPED;
+    }
+    if crate::dof::is_skipped(p.dof) {
+        f |= FLAG_DOF_SKIPPED;
+    }
+    match p.heat_haze {
+        crate::heathaze::Kind::MaskPass => f |= FLAG_HEAT_HAZE_MASK,
+        crate::heathaze::Kind::EarlyComposite => f |= FLAG_HEAT_HAZE_EARLY_COMPOSITE,
+        _ => {}
+    }
+    if p.builder {
+        f |= FLAG_BUILDER;
+    }
+    f
 }
 
 fn of_dof(shaders: &[Arc<Shader>]) -> crate::dof::Kind {
@@ -513,19 +538,6 @@ fn of_dof(shaders: &[Arc<Shader>]) -> crate::dof::Kind {
         kind = kind.merge(crate::dof::classify_hash(&s.hash));
     }
     kind
-}
-
-/// Whether the title's pipeline `this` is a heat-haze mask generation pass
-/// (`PS_HeatHaze`, `PS_HeatHazeDilate`, `PS_HeatHazeUnderwater`).
-#[inline]
-pub(crate) fn is_heat_haze_mask(this: This) -> bool {
-    !this.is_null() && pipeline(this).heat_haze == crate::heathaze::Kind::MaskPass
-}
-
-/// Whether the title's pipeline `this` is an `PS_EarlyComposite_HeatHaze_*` pass.
-#[inline]
-pub(crate) fn is_heat_haze_early_composite(this: This) -> bool {
-    !this.is_null() && pipeline(this).heat_haze == crate::heathaze::Kind::EarlyComposite
 }
 
 fn of_heat_haze(shaders: &[Arc<Shader>]) -> crate::heathaze::Kind {
@@ -725,10 +737,6 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
-}
-
-pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && pipeline(this).skipped
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

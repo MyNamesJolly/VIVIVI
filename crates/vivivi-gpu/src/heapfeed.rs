@@ -1233,7 +1233,7 @@ impl PaddedStripeLock {
         if let Some(g) = self.try_lock() {
             return g;
         }
-        for _ in 0..32 {
+        for _ in 0..256 {
             std::hint::spin_loop();
             if self.0.load(Ordering::Relaxed) == 0
                 && self.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok()
@@ -1253,13 +1253,41 @@ impl PaddedStripeLock {
             wait_on_u32(&self.0, 2);
         }
     }
+
+    /// Passively wait until the lock is observed unlocked (`state == 0`),
+    /// without ever acquiring it. Small writers call this instead of locking
+    /// and immediately dropping a coarse lock, eliminating coarse-lock convoys.
+    #[cold]
+    fn wait_until_unlocked(&self) {
+        for _ in 0..512 {
+            if self.0.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        loop {
+            let s = self.0.load(Ordering::SeqCst);
+            if s == 0 {
+                return;
+            }
+            if s == 1
+                && self
+                    .0
+                    .compare_exchange(1, 2, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_err()
+            {
+                continue;
+            }
+            wait_on_u32(&self.0, 2);
+        }
+    }
 }
 
 impl Drop for StripeGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.0.swap(0, Ordering::Release) == 2 {
-            wake_one_u32(self.0);
+            wake_all_u32(self.0);
         }
     }
 }
@@ -1286,16 +1314,16 @@ fn wait_on_u32(_addr: &AtomicU32, _expected: u32) {
 
 #[cfg(windows)]
 #[inline]
-fn wake_one_u32(addr: &AtomicU32) {
+fn wake_all_u32(addr: &AtomicU32) {
     // SAFETY: `addr` is a valid address used with `WaitOnAddress`.
     unsafe {
-        windows_sys::Win32::System::Threading::WakeByAddressSingle(std::ptr::from_ref(addr).cast());
+        windows_sys::Win32::System::Threading::WakeByAddressAll(std::ptr::from_ref(addr).cast());
     }
 }
 
 #[cfg(not(windows))]
 #[inline]
-fn wake_one_u32(_addr: &AtomicU32) {}
+fn wake_all_u32(_addr: &AtomicU32) {}
 
 #[cfg(windows)]
 #[inline]
@@ -1492,23 +1520,26 @@ const STRIPE_SHIFT: u32 = 9;
 static STRIPES: [PaddedStripeLock; STRIPE_COUNT] = [const { PaddedStripeLock::new() }; STRIPE_COUNT];
 
 /// Hierarchical coarse locks covering `2^COARSE_SHIFT = 64` consecutive 512 B
-/// stripes (32 KiB per lock, 256 locks = 16 KiB static in L1D) for large (`> 8 KiB`)
-/// writes in [`written_direct`].
+/// stripes (32 KiB per lock, 2048 locks = 128 KiB static BSS, 64 MiB wrap) for
+/// large (`> 8 KiB`) writes in [`written_direct`].
 ///
 /// Protocol (Dekker exclusion with `SeqCst` ordering on both sides):
 /// - Small writes (`direct_write`) acquire their 512 B stripe lock(s) (`SeqCst`
-///   RMW) and then check the covering `COARSE_LOCKS[c]` with a plain `SeqCst`
+///   RMW) and then check the covering `COARSE_LOCKS[c]` (indexed by unwrapped
+///   global stripe `(g >> COARSE_SHIFT) % COARSE_COUNT`) with a plain `SeqCst`
 ///   load (just an L1 `mov` on x86-64: zero extra `LOCK`/`XCHG` instructions!).
-///   If non-zero, they release their stripe lock(s), sleep on `COARSE_LOCKS[c]`
-///   via `WaitOnAddress` (exact waiter-bit-`2` wakeup), and retry.
+///   If non-zero, they release their stripe lock(s), passively wait until
+///   `COARSE_LOCKS[c]` reads `0` via [`PaddedStripeLock::wait_until_unlocked`]
+///   (exact waiter-bit-`2` wakeup with `WakeByAddressAll`, never acquiring the
+///   coarse lock), and retry.
 /// - Large writes (`> 8 KiB`, 1 coarse 32 KiB block per chunk) acquire
 ///   `COARSE_LOCKS[c]`, wait until every covered `STRIPES[k]` reads `0`
 ///   (plain L1 `mov` loads, zero `LOCK CMPXCHG`/`XCHG`), perform the chunk copy
 ///   in one `take_installed`, and release the coarse lock (`XCHG` WC drain +
-///   exact wakeup).
+///   exact `WakeByAddressAll` wakeup).
 const COARSE_SHIFT: u32 = 6;
 const COARSE_STRIPES: usize = 1 << COARSE_SHIFT;
-const COARSE_COUNT: usize = STRIPE_COUNT >> COARSE_SHIFT;
+const COARSE_COUNT: usize = 2048;
 static COARSE_LOCKS: [PaddedStripeLock; COARSE_COUNT] = [const { PaddedStripeLock::new() }; COARSE_COUNT];
 
 #[cold]
@@ -1592,7 +1623,7 @@ fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, writ
     // Fast path (~99% of writes): 1 or 2 stripes.
     if first == last {
         let idx = first % STRIPE_COUNT;
-        let c = idx >> COARSE_SHIFT;
+        let c = (first >> COARSE_SHIFT) % COARSE_COUNT;
         let mut waited: Option<std::time::Instant> = None;
         let guard = loop {
             let guard = match STRIPES[idx].try_lock() {
@@ -1607,7 +1638,7 @@ fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, writ
             }
             drop(guard);
             waited.get_or_insert_with(std::time::Instant::now);
-            drop(COARSE_LOCKS[c].lock());
+            COARSE_LOCKS[c].wait_until_unlocked();
         };
         if count_write {
             direct_count_write();
@@ -1626,7 +1657,8 @@ fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, writ
         let i0 = first % STRIPE_COUNT;
         let i1 = last % STRIPE_COUNT;
         let (lo, hi) = if i0 < i1 { (i0, i1) } else { (i1, i0) };
-        let (c_lo, c_hi) = (lo >> COARSE_SHIFT, hi >> COARSE_SHIFT);
+        let c0 = (first >> COARSE_SHIFT) % COARSE_COUNT;
+        let c1 = (last >> COARSE_SHIFT) % COARSE_COUNT;
         let mut waited: Option<std::time::Instant> = None;
         let (g0, g1) = loop {
             let g0 = match STRIPES[lo].try_lock() {
@@ -1643,10 +1675,10 @@ fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, writ
                     STRIPES[hi].lock()
                 }
             };
-            let blocked = if COARSE_LOCKS[c_lo].0.load(Ordering::SeqCst) != 0 {
-                Some(c_lo)
-            } else if c_hi != c_lo && COARSE_LOCKS[c_hi].0.load(Ordering::SeqCst) != 0 {
-                Some(c_hi)
+            let blocked = if COARSE_LOCKS[c0].0.load(Ordering::SeqCst) != 0 {
+                Some(c0)
+            } else if c1 != c0 && COARSE_LOCKS[c1].0.load(Ordering::SeqCst) != 0 {
+                Some(c1)
             } else {
                 None
             };
@@ -1656,7 +1688,7 @@ fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, writ
                     drop(g1);
                     drop(g0);
                     waited.get_or_insert_with(std::time::Instant::now);
-                    drop(COARSE_LOCKS[c].lock());
+                    COARSE_LOCKS[c].wait_until_unlocked();
                 }
             }
         };
@@ -1713,21 +1745,22 @@ fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, writ
                 overflow.push(guard);
             }
         }
-        let mut prev_c = usize::MAX;
+        let c_first = first >> COARSE_SHIFT;
+        let c_last = last >> COARSE_SHIFT;
         let mut blocked = None;
-        'coarse: for r in [&r0, &r1] {
-            if r.is_empty() {
-                continue;
+        if c_last - c_first + 1 >= COARSE_COUNT {
+            for c in 0..COARSE_COUNT {
+                if COARSE_LOCKS[c].0.load(Ordering::SeqCst) != 0 {
+                    blocked = Some(c);
+                    break;
+                }
             }
-            let c_first = r.start >> COARSE_SHIFT;
-            let c_last = (r.end - 1) >> COARSE_SHIFT;
-            for c in c_first..=c_last {
-                if c != prev_c {
-                    prev_c = c;
-                    if COARSE_LOCKS[c].0.load(Ordering::SeqCst) != 0 {
-                        blocked = Some(c);
-                        break 'coarse;
-                    }
+        } else {
+            for cg in c_first..=c_last {
+                let c = cg % COARSE_COUNT;
+                if COARSE_LOCKS[c].0.load(Ordering::SeqCst) != 0 {
+                    blocked = Some(c);
+                    break;
                 }
             }
         }
@@ -1739,7 +1772,7 @@ fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, writ
                     drop(slot.take());
                 }
                 waited.get_or_insert_with(std::time::Instant::now);
-                drop(COARSE_LOCKS[c].lock());
+                COARSE_LOCKS[c].wait_until_unlocked();
             }
         }
     };
@@ -1808,7 +1841,7 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize, hs: usi
                 let last_g = (b - 1 - hs) >> STRIPE_SHIFT;
                 let span = last_g - first_g + 1;
                 let idx = first_g % STRIPE_COUNT;
-                let c = idx >> COARSE_SHIFT;
+                let c = (first_g >> COARSE_SHIFT) % COARSE_COUNT;
                 let in_coarse = idx & (COARSE_STRIPES - 1);
                 let count = span.min(COARSE_STRIPES - in_coarse);
                 let chunk_bytes = (count << STRIPE_SHIFT) - (off & ((1 << STRIPE_SHIFT) - 1));
@@ -3323,7 +3356,7 @@ mod tests {
                                 let first_g = pos >> STRIPE_SHIFT;
                                 let last_g = (b - 1) >> STRIPE_SHIFT;
                                 let idx = first_g % STRIPE_COUNT;
-                                let c = idx >> COARSE_SHIFT;
+                                let c = (first_g >> COARSE_SHIFT) % COARSE_COUNT;
                                 let in_coarse = idx & (COARSE_STRIPES - 1);
                                 let count = (last_g - first_g + 1).min(COARSE_STRIPES - in_coarse);
                                 let batch_bytes = (count << STRIPE_SHIFT) - (pos & ((1 << STRIPE_SHIFT) - 1));

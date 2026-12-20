@@ -1392,6 +1392,37 @@ pub struct Hooks {
     pub w13: Option<Wave13>,
     /// Wave 16D: 7 native game CPU detours (`VIVIVI_W16_HOOKS`, default on).
     pub w16: Option<Wave16>,
+    /// Wave 17D: 10 native game CPU detours & 2 byte patches (`VIVIVI_W17_HOOKS`, default on).
+    pub w17: Option<Wave17>,
+}
+
+/// Wave 17D native game CPU detours and in-place patches for the exact title build.
+#[derive(Debug, Clone, Copy)]
+pub struct Wave17 {
+    /// G1: EBU R128 loudness meter (`0x04E5_EB50`) — fused 256-sample K-weight biquad + zero-div AVX2 ring sum (`mode == 1`).
+    pub g1_ebu_r128: Function,
+    /// G2a: CRT `sinf` thunk (`0x05F4_07B0`) — SSE/FMA minimax fast path (`|x| < 2048`) + orig fallback.
+    pub g2a_sinf: Function,
+    /// G2b: CRT `exp2f` thunk (`0x05F4_0830`) — SSE/FMA minimax fast path + orig fallback.
+    pub g2b_exp2f: Function,
+    /// G2c: CRT `log2f` thunk (`0x05F4_08C0`) — SSE/FMA minimax fast path + orig fallback.
+    pub g2c_log2f: Function,
+    /// G3: Job-graph bitset scanner (`0x04E5_3760`) — `tzcnt` word scan + inlined `0x04E5_3880` non-zero decrement.
+    pub g3_bitset_scan: Function,
+    /// G4: AVX2 8-plane AABB frustum culler (`0x054A_48E0`) + hoisted sign masks + inlined `0x04EC_8110`.
+    pub g4_frustum_cull: Function,
+    /// G5: Locked SwissTable sparse sweep (`0x052D_DB60`) — SSE2 `pmovmskb` `0x80` check, zero `imul`.
+    pub g5_swisstable_sweep: Function,
+    /// G6: 7-plane bit-sliced 4352-counter updater (`0x04E5_3AD0`) — unaligned AVX2 + `vptest` zero-mask fast path.
+    pub g6_bitsliced_dec: Function,
+    /// G7: Register-resident 8-sample fractional-delay comb/allpass IIR (`0x055D_7930`).
+    pub g7_frac_comb: Function,
+    /// G8a: Vyukov MPMC release-store `xchg -> mov` (`0x04E5_9E4F`).
+    pub g8a_mpmc_store: Patch,
+    /// G8b: Vyukov MPMC release-store `xchg -> mov` (`0x04E5_9EBE`).
+    pub g8b_mpmc_store: Patch,
+    /// G9: Open-addressing power-of-2 `u32 -> u32` hash lookup (`0x0004_7DC0`) — 1st-slot + AVX2 4-way probe.
+    pub g9_hash_lookup: Function,
 }
 
 /// Wave 16D native game CPU detours for the exact title build.
@@ -2531,6 +2562,98 @@ const HOOKS: &[Hooks] = &[Hooks {
                 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
                 0x63, 0x79, 0x18, 0x48, 0x85, 0xFF,
             ],
+            rip_relative: &[],
+        },
+    }),
+    w17: Some(Wave17 {
+        // G1 `0x04E5_EB50`: push r15..rbx (12B)
+        g1_ebu_r128: Function {
+            rva: 0x04E5_EB50,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53,
+            ],
+            rip_relative: &[],
+        },
+        // G2a `0x05F4_07B0`: jmp qword ptr [rip + 0x853f42] -> api-ms-win-crt-math-l1-1-0.dll!sinf (6B)
+        g2a_sinf: Function {
+            rva: 0x05F4_07B0,
+            entry: &[0xFF, 0x25, 0x42, 0x3F, 0x85, 0x00],
+            rip_relative: &[2],
+        },
+        // G2b `0x05F4_0830`: jmp qword ptr [rip + 0x853e32] -> api-ms-win-crt-math-l1-1-0.dll!exp2f (6B)
+        g2b_exp2f: Function {
+            rva: 0x05F4_0830,
+            entry: &[0xFF, 0x25, 0x32, 0x3E, 0x85, 0x00],
+            rip_relative: &[2],
+        },
+        // G2c `0x05F4_08C0`: jmp qword ptr [rip + 0x853dda] -> api-ms-win-crt-math-l1-1-0.dll!log2f (6B)
+        g2c_log2f: Function {
+            rva: 0x05F4_08C0,
+            entry: &[0xFF, 0x25, 0xDA, 0x3D, 0x85, 0x00],
+            rip_relative: &[2],
+        },
+        // G3 `0x04E5_3760`: push r15, r14, r12, rsi, rdi, rbp, rbx; sub rsp, 20h (14B)
+        g3_bitset_scan: Function {
+            rva: 0x04E5_3760,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57,
+                0x55, 0x53, 0x48, 0x83, 0xEC, 0x20,
+            ],
+            rip_relative: &[],
+        },
+        // G4 `0x054A_48E0`: push r15..rbx (12B)
+        g4_frustum_cull: Function {
+            rva: 0x054A_48E0,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53,
+            ],
+            rip_relative: &[],
+        },
+        // G5 `0x052D_DB60`: push r15..rbx; sub rsp, 28h (16B)
+        g5_swisstable_sweep: Function {
+            rva: 0x052D_DB60,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28,
+            ],
+            rip_relative: &[],
+        },
+        // G6 `0x04E5_3AD0`: movsx rax, dx; mov rdx, -0x220 (11B)
+        g6_bitsliced_dec: Function {
+            rva: 0x04E5_3AD0,
+            entry: &[
+                0x48, 0x0F, 0xBF, 0xC2, 0x48, 0xC7, 0xC2, 0xE0,
+                0xFD, 0xFF, 0xFF,
+            ],
+            rip_relative: &[],
+        },
+        // G7 `0x055D_7930`: sub rsp, 28h; vcvtph2ps ymm0, [r9]; vmovups [rsp], ymm0 (14B)
+        g7_frac_comb: Function {
+            rva: 0x055D_7930,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x28, 0xC4, 0xC2, 0x7D, 0x13,
+                0x01, 0xC5, 0xFC, 0x11, 0x04, 0x24,
+            ],
+            rip_relative: &[],
+        },
+        // G8a `0x04E5_9E4F`: xchg [r11+rax*4], r8d -> mov [r11+rax*4], r8d
+        g8a_mpmc_store: Patch {
+            rva: 0x04E5_9E4F,
+            old: &[0x45, 0x87, 0x04, 0x83],
+            new: &[0x45, 0x89, 0x04, 0x83],
+        },
+        // G8b `0x04E5_9EBE`: xchg [rcx+rax*4], r9d -> mov [rcx+rax*4], r9d
+        g8b_mpmc_store: Patch {
+            rva: 0x04E5_9EBE,
+            old: &[0x44, 0x87, 0x0C, 0x81],
+            new: &[0x44, 0x89, 0x0C, 0x81],
+        },
+        // G9 `0x0004_7DC0`: push rsi; cmp dword ptr [rcx+1ch], 0 (5B)
+        g9_hash_lookup: Function {
+            rva: 0x0004_7DC0,
+            entry: &[0x56, 0x83, 0x79, 0x1C, 0x00],
             rip_relative: &[],
         },
     }),

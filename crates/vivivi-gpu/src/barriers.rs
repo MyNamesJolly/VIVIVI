@@ -665,6 +665,8 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// 1-entry last-hit cache `(Arc::as_ptr as usize, index)` into `copies`.
+    last_copy: (usize, usize),
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
@@ -701,6 +703,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.last_copy = (0, 0);
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
@@ -861,12 +864,19 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
-            }
+        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+        let at = if self.last_copy.0 == copy_ptr && self.last_copy.1 < self.copies.len() {
+            self.last_copy.1
+        } else {
+            let at = match self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) as usize == copy_ptr) {
+                Some(at) => at,
+                None => {
+                    self.copies.push(copy.clone());
+                    self.copies.len() - 1
+                }
+            };
+            self.last_copy = (copy_ptr, at);
+            at
         };
         let tex_idx = self.textures.len();
         if let Some(twin) = twin {

@@ -880,7 +880,6 @@ impl Lanes {
         if ahead::enabled()
             && !lane.reads.is_empty()
             && let Some((ref head_arch, head_rec)) = ahead_rec
-            && !head_arch.is_cached(&head_rec)
             && let Some(head_end) = head_rec.at.checked_add(u64::from(head_rec.stored_size))
         {
             let arch_id = head_arch.id();
@@ -897,7 +896,7 @@ impl Lanes {
                 let Some((ref next_arch, next_rec)) = next.4 else {
                     break;
                 };
-                if next_arch.id() != arch_id || next_arch.is_cached(&next_rec) {
+                if next_arch.id() != arch_id {
                     break;
                 }
                 let Some(next_end) = next_rec.at.checked_add(u64::from(next_rec.stored_size)) else {
@@ -1454,25 +1453,18 @@ fn execute_with_record(
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_write_begins` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        // Read directly into destination first; if a guarded page is re-armed
+        // between `kernel_write_begins` and `ReadFile` and the kernel fails with
+        // ERROR_INVALID_USER_BUFFER / ERROR_NOACCESS (runs amd-C and amd-C2),
+        // fall back to reading into `SOURCE` and copying from user mode so the
+        // write faults into the guard like the title's own writes.
+        let can_bounce = options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Title));
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if !bounce {
+                if !can_bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                with_buffer(&SOURCE, size, scratch, |data| {
-                    read_into(request, data)?;
-                    out.copy_from_slice(data);
-                    Ok(size)
-                })
+                read_into_or_bounce(request, out, scratch).map(|()| size)
             })
         })
         .map(|()| Served::Plain)
@@ -1564,7 +1556,10 @@ fn ahead_coalesce_candidate(request: &Request) -> Option<AheadEntry> {
     }
     let archive = file_ahead_arc(request)?;
     let rec = archive.find_record(request)?;
-    if rec.stored_size == 0 || u64::from(rec.stored_size) > ahead::COALESCE_MAX_SPAN {
+    if rec.stored_size == 0
+        || u64::from(rec.stored_size) > ahead::COALESCE_MAX_SPAN
+        || archive.is_cached(&rec)
+    {
         return None;
     }
     Some((archive, rec))
@@ -1804,6 +1799,55 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+/// Reads a plain file request directly into `out`, falling back to a `SOURCE`
+/// bounce copy only if the kernel rejects a guarded user page with
+/// `ERROR_INVALID_USER_BUFFER` (1784) or `ERROR_NOACCESS` (998).
+fn read_into_or_bounce(request: &Request, out: &mut [u8], scratch: bool) -> Result<(), HRESULT> {
+    const ERROR_NOACCESS: i32 = 998;
+    const ERROR_INVALID_USER_BUFFER: i32 = 1784;
+    if request.options & MEMORY_SOURCE != 0 {
+        return read_into(request, out);
+    }
+    // SAFETY: a file object we created; the title keeps it open until completion.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let reader = state.reader();
+    let file = reader.as_ref().unwrap_or(&state.file);
+    let mut done = 0;
+    let mut need_bounce = false;
+    let read = loop {
+        if done == out.len() {
+            break Ok(());
+        }
+        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+            Ok(0) => break Err(END_OF_FILE),
+            Ok(n) => done += n,
+            Err(error) => {
+                if matches!(error.raw_os_error(), Some(ERROR_INVALID_USER_BUFFER | ERROR_NOACCESS)) {
+                    need_bounce = true;
+                    break Ok(());
+                }
+                break Err(from_win32(&error));
+            }
+        }
+    };
+    if let Some(reader) = reader {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+    if !need_bounce {
+        return read;
+    }
+    let remaining = out.len() - done;
+    let bounce_req = Request {
+        offset: request.offset + done as u64,
+        ..*request
+    };
+    with_buffer(&SOURCE, remaining, scratch, |data| {
+        read_into(&bounce_req, data)?;
+        out[done..].copy_from_slice(data);
+        Ok(())
+    })
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how

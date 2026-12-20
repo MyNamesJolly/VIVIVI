@@ -501,6 +501,7 @@ fn recycle_flights(flights: impl IntoIterator<Item = (Vec<Detached>, Vec<usize>)
         // `stage::take_ready` so `ORDER` lock is never held at NORMAL priority);
         // offload all reaper submissions and `Ended` drops outside `floor::locks()`.
         let mut overflow_idle: Vec<Idle> = Vec::new();
+        let mut overflow_states: Vec<crate::draw::State> = Vec::new();
         let ready_ended;
         {
             let _raised = crate::floor::locks();
@@ -513,7 +514,7 @@ fn recycle_flights(flights: impl IntoIterator<Item = (Vec<Detached>, Vec<usize>)
                     if spare.len() < IDLE_MOST.0 {
                         spare.push(state);
                     } else {
-                        break;
+                        overflow_states.push(state);
                     }
                 }
             }
@@ -533,6 +534,9 @@ fn recycle_flights(flights: impl IntoIterator<Item = (Vec<Detached>, Vec<usize>)
         }
         crate::descriptor::stage::let_go_batch(ready_ended);
         batch.flush_reap();
+        if !overflow_states.is_empty() {
+            crate::host::reap_now(0, overflow_states);
+        }
         if !overflow_idle.is_empty() {
             crate::host::reap_now(0, overflow_idle);
         }

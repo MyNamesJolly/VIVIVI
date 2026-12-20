@@ -497,53 +497,55 @@ static int opus_decode_frame(OpusDecoder *st, const unsigned char *data,
    }
 
 
-   if (bandwidth)
    {
-      int endband=21;
-
-      switch(bandwidth)
+      int endband = -1;
+      if (bandwidth)
       {
-      case OPUS_BANDWIDTH_NARROWBAND:
-         endband = 13;
-         break;
-      case OPUS_BANDWIDTH_MEDIUMBAND:
-      case OPUS_BANDWIDTH_WIDEBAND:
-         endband = 17;
-         break;
-      case OPUS_BANDWIDTH_SUPERWIDEBAND:
-         endband = 19;
-         break;
-      case OPUS_BANDWIDTH_FULLBAND:
-         endband = 21;
-         break;
-      default:
-         celt_assert(0);
-         break;
+         switch(bandwidth)
+         {
+         case OPUS_BANDWIDTH_NARROWBAND:
+            endband = 13;
+            break;
+         case OPUS_BANDWIDTH_MEDIUMBAND:
+         case OPUS_BANDWIDTH_WIDEBAND:
+            endband = 17;
+            break;
+         case OPUS_BANDWIDTH_SUPERWIDEBAND:
+            endband = 19;
+            break;
+         case OPUS_BANDWIDTH_FULLBAND:
+            endband = 21;
+            break;
+         default:
+            celt_assert(0);
+            endband = 21;
+            break;
+         }
       }
-      MUST_SUCCEED(celt_decoder_ctl(celt_dec, CELT_SET_END_BAND(endband)));
+
+      /* Only allocation memory for redundancy if/when needed */
+      redundant_audio_size = redundancy ? F5*st->channels : ALLOC_NONE;
+      ALLOC(redundant_audio, redundant_audio_size, opus_val16);
+
+      /* 5 ms redundant frame for CELT->SILK*/
+      if (redundancy && celt_to_silk)
+      {
+         /* If the previous frame did not use CELT (the first redundancy frame in
+            a transition from SILK may have been lost) then the CELT decoder is
+            stale at this point and the redundancy audio is not useful, however
+            the final range is still needed (for testing), so the redundancy is
+            always decoded but the decoded audio may not be used */
+         celt_decoder_set_frame_params(celt_dec, 0, endband, st->stream_channels);
+         celt_decode_with_ec(celt_dec, data+len, redundancy_bytes,
+                             redundant_audio, F5, NULL, 0);
+         MUST_SUCCEED(celt_decoder_ctl(celt_dec, OPUS_GET_FINAL_RANGE(&redundant_rng)));
+         /* MUST be after PLC */
+         celt_decoder_set_frame_params(celt_dec, start_band, -1, -1);
+      } else {
+         /* MUST be after PLC */
+         celt_decoder_set_frame_params(celt_dec, start_band, endband, st->stream_channels);
+      }
    }
-   MUST_SUCCEED(celt_decoder_ctl(celt_dec, CELT_SET_CHANNELS(st->stream_channels)));
-
-   /* Only allocation memory for redundancy if/when needed */
-   redundant_audio_size = redundancy ? F5*st->channels : ALLOC_NONE;
-   ALLOC(redundant_audio, redundant_audio_size, opus_val16);
-
-   /* 5 ms redundant frame for CELT->SILK*/
-   if (redundancy && celt_to_silk)
-   {
-      /* If the previous frame did not use CELT (the first redundancy frame in
-         a transition from SILK may have been lost) then the CELT decoder is
-         stale at this point and the redundancy audio is not useful, however
-         the final range is still needed (for testing), so the redundancy is
-         always decoded but the decoded audio may not be used */
-      MUST_SUCCEED(celt_decoder_ctl(celt_dec, CELT_SET_START_BAND(0)));
-      celt_decode_with_ec(celt_dec, data+len, redundancy_bytes,
-                          redundant_audio, F5, NULL, 0);
-      MUST_SUCCEED(celt_decoder_ctl(celt_dec, OPUS_GET_FINAL_RANGE(&redundant_rng)));
-   }
-
-   /* MUST be after PLC */
-   MUST_SUCCEED(celt_decoder_ctl(celt_dec, CELT_SET_START_BAND(start_band)));
 
    if (mode != MODE_SILK_ONLY)
    {
@@ -585,6 +587,7 @@ static int opus_decode_frame(OpusDecoder *st, const unsigned char *data,
 #endif
    }
 
+   if (redundancy || transition)
    {
       const CELTMode *celt_mode;
       MUST_SUCCEED(celt_decoder_ctl(celt_dec, CELT_GET_MODE(&celt_mode)));

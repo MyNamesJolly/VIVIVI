@@ -270,7 +270,38 @@ void clt_mdct_backward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_sca
       kiss_fft_scalar * OPUS_RESTRICT yp = out+(overlap>>1);
       const kiss_twiddle_scalar * OPUS_RESTRICT t = &trig[0];
       const opus_int16 * OPUS_RESTRICT bitrev = l->kfft[shift]->bitrev;
-      for(i=0;i<N4;i++)
+      i = 0;
+#ifdef VIVIVI_MDCT_AVX2
+      if (stride == 1)
+      {
+         for (; i + 4 <= N4; i += 4)
+         {
+            __m256 p1 = _mm256_loadu_ps(xp1);
+            __m256 p2 = _mm256_loadu_ps(xp2 - 7);
+            __m128 p1_lo = _mm256_castps256_ps128(p1);
+            __m128 p1_hi = _mm256_extractf128_ps(p1, 1);
+            __m128 p2_lo = _mm256_castps256_ps128(p2);
+            __m128 p2_hi = _mm256_extractf128_ps(p2, 1);
+            __m128 v1 = _mm_shuffle_ps(p1_lo, p1_hi, 0x88);
+            __m128 v2 = _mm_shuffle_ps(p2_lo, p2_hi, 0xDD);
+            v2 = _mm_shuffle_ps(v2, v2, 0x1B);
+            __m128 t0 = _mm_loadu_ps(t + i);
+            __m128 t1 = _mm_loadu_ps(t + N4 + i);
+            __m128 yr = _mm_fmadd_ps(v2, t0, _mm_mul_ps(v1, t1));
+            __m128 yi = _mm_fmsub_ps(v1, t0, _mm_mul_ps(v2, t1));
+            __m128 c01 = _mm_unpacklo_ps(yi, yr);
+            __m128 c23 = _mm_unpackhi_ps(yi, yr);
+            _mm_storel_pi((__m64 *)(yp + 2 * bitrev[0]), c01);
+            _mm_storeh_pi((__m64 *)(yp + 2 * bitrev[1]), c01);
+            _mm_storel_pi((__m64 *)(yp + 2 * bitrev[2]), c23);
+            _mm_storeh_pi((__m64 *)(yp + 2 * bitrev[3]), c23);
+            bitrev += 4;
+            xp1 += 8;
+            xp2 -= 8;
+         }
+      }
+#endif
+      for(;i<N4;i++)
       {
          int rev;
          kiss_fft_scalar yr, yi;

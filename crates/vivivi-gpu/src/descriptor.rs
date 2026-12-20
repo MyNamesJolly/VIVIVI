@@ -1335,26 +1335,33 @@ pub(crate) fn make_waiting() {
         crate::resource::host_copy_stated(resource as This);
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
-            // Only if the slot still holds a view of that texture: the
-            // title may have written it since (and a view of another
-            // texture without a host copy must go on waiting).
-            // (Looked up first: the handle is read only while its heap is
-            // there.)
-            let Some((heap, index)) = shader_slot(handle) else {
-                continue;
-            };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
-                _ => false,
-            };
-            if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+    if !made.is_empty() {
+        let mut waiting_handles = Vec::new();
+        {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            for resource in made {
+                if let Some(handles) = waiting.remove(&resource) {
+                    waiting_handles.push((resource, handles));
+                }
+            }
+        }
+        for (resource, handles) in waiting_handles {
+            for handle in handles {
+                // Only if the slot still holds a view of that texture: the
+                // title may have written it since (and a view of another
+                // texture without a host copy must go on waiting).
+                // (Looked up first: the handle is read only while its heap is
+                // there.)
+                let Some((heap, index)) = shader_slot(handle) else {
+                    continue;
+                };
+                let same = match view(handle) {
+                    Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+                    _ => false,
+                };
+                if same && let Some(Some(host)) = heap.host.get() {
+                    host.mirror(index, handle, true);
+                }
             }
         }
     }

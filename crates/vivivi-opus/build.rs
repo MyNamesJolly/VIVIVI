@@ -23,11 +23,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=vendor/opus/celt/mathops.h");
     println!("cargo:rerun-if-changed=vendor/opus/celt/stack_alloc.h");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/entdec.h");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/entdec.c");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/celt.h");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/celt_decoder.c");
     println!("cargo:rerun-if-changed=vendor/opus/celt/kiss_fft.c");
     println!("cargo:rerun-if-changed=vendor/opus/celt/mdct.c");
+    println!("cargo:rerun-if-changed=vendor/opus/celt/vq.c");
     println!("cargo:rerun-if-changed=vendor/opus/celt/bands.c");
     println!("cargo:rerun-if-changed=vendor/opus/celt/celt.c");
     println!("cargo:rerun-if-changed=vendor/opus/celt/x86/pitch_sse.c");
+    println!("cargo:rerun-if-changed=vendor/opus/src/opus_decoder.c");
 
     let common_sources: &[&str] = &[
         // CELT core

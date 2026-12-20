@@ -286,7 +286,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
-    drop(freed_drops);
+    crate::host::reap_now(0, freed_drops);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;

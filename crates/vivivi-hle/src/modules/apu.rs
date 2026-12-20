@@ -751,6 +751,15 @@ impl Stream {
         // SAFETY: the title's input in its connection memory.
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
         let unconverted_before = converter.pending_frames();
+        let target = if command.target_pitch.is_finite() {
+            command.target_pitch.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            converter.pitch
+        };
+        let chunk = shared.chunk;
+        let deinterleaved = shared.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
+        let flush = command.id.options & FLUSH != 0;
+        let room = output_length as usize / 4;
         let added_frames = match &mut self.decoder {
             Some(decoder) => {
                 let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, pcm) else {
@@ -759,6 +768,45 @@ impl Stream {
                 };
                 let first = (command.first_frame as usize).min(decoded);
                 let count = (decoded - first).min(command.frame_count as usize);
+                if unconverted_before == 0
+                    && converter.output_len() == 0
+                    && converter.pitch == 1.0
+                    && target == 1.0
+                    && converter.pos == 0.0
+                    && count > 1
+                {
+                    let used_here = count - 1;
+                    let direct_src = &pcm[first * channels..(first + used_here) * channels];
+                    let carry_src = &pcm[(first + used_here) * channels..(first + count) * channels];
+                    converter.input.clear();
+                    converter.head = 0;
+                    converter.input.extend_from_slice(carry_src);
+                    let mut give = if used_here >= chunk { chunk } else if flush { used_here } else { 0 };
+                    give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
+                    let total_samples = give * channels;
+                    if give > 0 {
+                        // SAFETY: caller's output holds `output_length` bytes, clamped by `give`.
+                        unsafe {
+                            write_output_samples(&direct_src[..total_samples], output, chunk, give, deinterleaved);
+                        }
+                    }
+                    if total_samples < direct_src.len() {
+                        converter.output.extend_from_slice(&direct_src[total_samples..]);
+                    }
+                    let left = converter.output_len() / channels;
+                    result.frames = give as u32;
+                    result.output_length = match (give, deinterleaved) {
+                        (0, _) => 0,
+                        (_, true) => ((chunk + give) * 4) as u32,
+                        _ => (give * channels * 4) as u32,
+                    };
+                    result.pitch = converter.pitch;
+                    result.state = (u32::from(give > 0) * OUTPUT_READY)
+                        | if left >= chunk { MORE_OUTPUT_AVAILABLE } else { NEED_MORE_INPUT };
+                    let kept = converter.pending_frames() as u64;
+                    result.state_data = (left as u64).min(0xffff) | (used_here as u64).min(0xffff) << 16 | kept.min(0xffff) << 48;
+                    return;
+                }
                 converter.input.extend_from_slice(&pcm[first * channels..(first + count) * channels]);
                 count
             }
@@ -782,34 +830,16 @@ impl Stream {
         let used = converter.run(command.target_pitch, command.pitch_ramp);
         let used_here = used.min(unconverted_before + added_frames);
 
-        let chunk = shared.chunk;
-        let deinterleaved = shared.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output_len() / channels;
-        let flush = command.id.options & FLUSH != 0;
         let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
         // Room: a deinterleaved output has its second channel at `chunk`.
-        let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
         let total_samples = give * channels;
         if give > 0 {
             let src = &converter.output_slice()[..total_samples];
-            if deinterleaved {
-                // SAFETY: `output` holds at least `(chunk + give) * 4 <= output_length` bytes
-                // and `src` holds `give * 2` stereo f32 samples.
-                unsafe {
-                    deinterleave_stereo_to_bytes(src, output, output.add(chunk * 4), give);
-                }
-            } else if cfg!(target_endian = "little") {
-                // SAFETY: `src` is `total_samples * 4` bytes of little-endian f32 samples and
-                // `output` is a valid non-overlapping buffer of at least `total_samples * 4` bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), output, total_samples * 4);
-                }
-            } else {
-                for (i, &v) in src.iter().enumerate() {
-                    // SAFETY: inside `output_length`.
-                    unsafe { output.add(i * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-                }
+            // SAFETY: caller's output holds `output_length` bytes, clamped by `give`.
+            unsafe {
+                write_output_samples(src, output, chunk, give, deinterleaved);
             }
             converter.consume_output(total_samples);
         }
@@ -922,22 +952,99 @@ impl Converter {
             return used;
         }
         let ramp = ramp.abs();
-        while (self.pos as usize) + 1 < frames {
-            let i = self.pos as usize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..channels {
-                let (a, b) = (slice[i * channels + c], slice[(i + 1) * channels + c]);
-                self.output.push(a + (b - a) * t);
+        if self.pitch == target && (ramp == 0.0 || !ramp.is_nan()) {
+            if frames > 1 && (self.pos as usize) + 1 < frames {
+                let step = f64::from(self.pitch);
+                let mut est = (((frames - 1) as f64 - self.pos) / step).floor().max(0.0) as usize;
+                let mut end_pos = self.pos + (est as f64) * step;
+                while est > 0 && ((end_pos - step) as usize) + 1 >= frames {
+                    est -= 1;
+                    end_pos -= step;
+                }
+                while (end_pos as usize) + 1 < frames {
+                    est += 1;
+                    end_pos += step;
+                }
+                let out_samples = est * channels;
+                self.output.reserve(out_samples);
+                let mut pos = self.pos;
+                if channels == 1 {
+                    let dst = self.output.spare_capacity_mut();
+                    let mut written = 0usize;
+                    while (pos as usize) + 1 < frames && written < est {
+                        let i = pos as usize;
+                        let t = (pos - i as f64) as f32;
+                        let a = slice[i];
+                        let b = slice[i + 1];
+                        dst[written].write(a + (b - a) * t);
+                        written += 1;
+                        pos += step;
+                    }
+                    // SAFETY: `written <= est <= dst.len()` elements were initialized.
+                    unsafe { self.output.set_len(self.output.len() + written) };
+                } else if channels == 2 {
+                    let dst = self.output.spare_capacity_mut();
+                    let mut written = 0usize;
+                    while (pos as usize) + 1 < frames && written + 2 <= out_samples {
+                        let i = pos as usize;
+                        let t = (pos - i as f64) as f32;
+                        let idx = i * 2;
+                        let a0 = slice[idx];
+                        let a1 = slice[idx + 1];
+                        let b0 = slice[idx + 2];
+                        let b1 = slice[idx + 3];
+                        dst[written].write(a0 + (b0 - a0) * t);
+                        dst[written + 1].write(a1 + (b1 - a1) * t);
+                        written += 2;
+                        pos += step;
+                    }
+                    // SAFETY: `written <= out_samples <= dst.len()` elements were initialized.
+                    unsafe { self.output.set_len(self.output.len() + written) };
+                } else {
+                    for _ in 0..est {
+                        if (pos as usize) + 1 >= frames {
+                            break;
+                        }
+                        let i = pos as usize;
+                        let t = (pos - i as f64) as f32;
+                        let base = i * channels;
+                        for c in 0..channels {
+                            let (a, b) = (slice[base + c], slice[base + channels + c]);
+                            self.output.push(a + (b - a) * t);
+                        }
+                        pos += step;
+                    }
+                }
+                while (pos as usize) + 1 < frames {
+                    let i = pos as usize;
+                    let t = (pos - i as f64) as f32;
+                    let base = i * channels;
+                    for c in 0..channels {
+                        let (a, b) = (slice[base + c], slice[base + channels + c]);
+                        self.output.push(a + (b - a) * t);
+                    }
+                    pos += step;
+                }
+                self.pos = pos;
             }
-            self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
-            self.pitch = if ramp == 0.0 {
-                target
-            } else if self.pitch < target {
-                (self.pitch + ramp).min(target)
-            } else {
-                (self.pitch - ramp).max(target)
-            };
+        } else {
+            while (self.pos as usize) + 1 < frames {
+                let i = self.pos as usize;
+                let t = (self.pos - i as f64) as f32;
+                for c in 0..channels {
+                    let (a, b) = (slice[i * channels + c], slice[(i + 1) * channels + c]);
+                    self.output.push(a + (b - a) * t);
+                }
+                self.pos += f64::from(self.pitch);
+                // No ramp: straight to the target.
+                self.pitch = if ramp == 0.0 {
+                    target
+                } else if self.pitch < target {
+                    (self.pitch + ramp).min(target)
+                } else {
+                    (self.pitch - ramp).max(target)
+                };
+            }
         }
         let used = (self.pos as usize).min(frames);
         self.head += used * channels;
@@ -950,6 +1057,37 @@ impl Converter {
         }
         self.pos -= used as f64;
         used
+    }
+}
+
+/// Writes `src` (`give` frames) into `output`, deinterleaving stereo when requested.
+///
+/// # Safety
+/// `output` must be valid, writable, non-overlapping with `src`, and hold at least
+/// `(chunk + give) * 4` bytes when `deinterleaved` is true, or `src.len() * 4` bytes otherwise.
+#[inline]
+unsafe fn write_output_samples(
+    src: &[f32],
+    output: *mut u8,
+    chunk: usize,
+    give: usize,
+    deinterleaved: bool,
+) {
+    if deinterleaved {
+        // SAFETY: guaranteed by caller.
+        unsafe {
+            deinterleave_stereo_to_bytes(src, output, output.add(chunk * 4), give);
+        }
+    } else if cfg!(target_endian = "little") {
+        // SAFETY: guaranteed by caller.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), output, src.len() * 4);
+        }
+    } else {
+        for (i, &v) in src.iter().enumerate() {
+            // SAFETY: guaranteed by caller.
+            unsafe { output.add(i * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
+        }
     }
 }
 

@@ -39,6 +39,11 @@
 #include "rate.h"
 #include "pitch.h"
 
+#if defined(__AVX2__) && !defined(FIXED_POINT)
+#include <immintrin.h>
+#define VIVIVI_VQ_AVX2 1
+#endif
+
 #if defined(MIPSr1_ASM)
 #include "mips/vq_mipsr1.h"
 #endif
@@ -135,9 +140,19 @@ static void normalise_residual(int * OPUS_RESTRICT iy, celt_norm * OPUS_RESTRICT
    g = MULT16_16_P15(celt_rsqrt_norm(t),gain);
 
    i=0;
-   do
+#ifdef VIVIVI_VQ_AVX2
+   if (N >= 8)
+   {
+      const __m256 gv = _mm256_set1_ps(g);
+      for (; i + 8 <= N; i += 8)
+      {
+         __m256i iv = _mm256_loadu_si256((const __m256i *)(iy + i));
+         _mm256_storeu_ps(X + i, _mm256_mul_ps(gv, _mm256_cvtepi32_ps(iv)));
+      }
+   }
+#endif
+   for (; i < N; i++)
       X[i] = EXTRACT16(PSHR32(MULT16_16(g, iy[i]), k+1));
-   while (++i < N);
 }
 
 static unsigned extract_collapse_mask(int *iy, int N, int B)
@@ -397,8 +412,20 @@ void renormalise_vector(celt_norm *X, int N, opus_val16 gain, int arch)
    t = VSHR32(E, 2*(k-7));
    g = MULT16_16_P15(celt_rsqrt_norm(t),gain);
 
-   xptr = X;
-   for (i=0;i<N;i++)
+   i=0;
+#ifdef VIVIVI_VQ_AVX2
+   if (N >= 8)
+   {
+      const __m256 gv = _mm256_set1_ps(g);
+      for (; i + 8 <= N; i += 8)
+      {
+         __m256 xv = _mm256_loadu_ps(X + i);
+         _mm256_storeu_ps(X + i, _mm256_mul_ps(gv, xv));
+      }
+   }
+#endif
+   xptr = X + i;
+   for (; i < N; i++)
    {
       *xptr = EXTRACT16(PSHR32(MULT16_16(g, *xptr), k+1));
       xptr++;
