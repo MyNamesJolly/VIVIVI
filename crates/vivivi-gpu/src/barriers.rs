@@ -81,8 +81,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -362,7 +363,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         (SYNC_NONE, ACCESS_NO_ACCESS, SYNC_NONE, ACCESS_NO_ACCESS)
     } else {
         let (a_sync, a_access) = around_sync_access(layout);
-        (SYNC_ALL, ACCESS_COMMON, a_sync, a_access)
+        (a_sync, a_access, a_sync, a_access)
     };
     [
         Texture { sync: [before_sync, used], access: [before_access, access], layout: [layout, to], resource, sub, flags: 0 },
@@ -391,6 +392,55 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// A buffer barrier (`D3D12_BUFFER_BARRIER`'s layout).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Buffer {
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    pub(crate) resource: *mut core::ffi::c_void,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
+
+/// One `Barrier` call of buffer and texture barriers (no-op if both empty).
+pub(crate) fn record_buffers_and_textures(
+    list: &ID3D12GraphicsCommandList,
+    buffers: &[Buffer],
+    textures: &[Texture],
+) {
+    if buffers.is_empty() && textures.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => {
+            let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+            let mut count = 0;
+            if !buffers.is_empty() {
+                groups[count] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: buffers.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
+                };
+                count += 1;
+            }
+            if !textures.is_empty() {
+                groups[count] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: textures.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
+                };
+                count += 1;
+            }
+            // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout
+            // and `Texture` has `D3D12_TEXTURE_BARRIER`'s; resources outlive the call.
+            unsafe { list7.Barrier(&groups[..count]) };
+        }
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -434,7 +484,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture, after: Optio
     };
     [
         Texture {
-            sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
+            sync: [SYNC_DEPTH_STENCIL | SYNC_ALL_SHADING | SYNC_COPY, SYNC_DEPTH_STENCIL],
             access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [common, write],
             resource,
@@ -800,7 +850,7 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side_ref(resource)).flatten() else {
             self.refused += 1;
             return;
         };
@@ -811,7 +861,7 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
             Some(at) => at,
             None => {
                 self.copies.push(copy.clone());
@@ -839,13 +889,13 @@ impl Read {
                 && (r.flags & DISCARD) == 0
                 && colour_asked
             {
-                self.twins.push((true, at, tex_idx, twin, r.sub));
+                self.twins.push((true, at, tex_idx, twin.clone(), r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS
                 && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
                 && (r.flags & DISCARD) == 0
                 && (colour_asked || plane_asked)
             {
-                self.twins.push((false, at, tex_idx, twin, r.sub));
+                self.twins.push((false, at, tex_idx, twin.clone(), r.sub));
             }
         }
         self.textures.push(Texture {

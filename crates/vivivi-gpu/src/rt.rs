@@ -343,21 +343,19 @@ const fn counts_heap_for(diagnostics: bool, on_card: bool) -> CountsHeap {
     if diagnostics || !on_card { CountsHeap::CpuShared } else { CountsHeap::DeviceLocal }
 }
 
-/// `VIVIVI_RT_COUNTERS_ON_CARD=1`: the counts buffer in the card's memory
-/// in builds without diagnostics (default off: CPU-visible, as before).
+/// `VIVIVI_RT_COUNTERS_ON_CARD=0`: keep the counts buffer in CPU-visible
+/// memory in builds without diagnostics (default on: card memory; diagnostics
+/// builds always keep it shared because `report` reads `u252` on the CPU).
 fn counters_on_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VIVIVI_RT_COUNTERS_ON_CARD").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        });
-        if on {
-            tracing::info!(
-                diagnostics = cfg!(feature = "diagnostics"),
-                "host ray tracing: the counts buffer in the card's memory (VIVIVI_RT_COUNTERS_ON_CARD; diagnostics builds keep it shared)"
-            );
-        }
+        let on = std::env::var_os("VIVIVI_RT_COUNTERS_ON_CARD")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(
+            on,
+            diagnostics = cfg!(feature = "diagnostics"),
+            "host ray tracing: the counts buffer in the card's memory (VIVIVI_RT_COUNTERS_ON_CARD; diagnostics builds keep it shared)"
+        );
         on
     })
 }

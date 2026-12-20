@@ -62,6 +62,12 @@ pub(crate) struct Heap {
     desc: HeapDesc,
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
+    /// Cached descriptor stride, power-of-two shift (`u8::MAX` when non-pow2),
+    /// and handle past the last descriptor so [`Heap::index`] avoids 64-bit
+    /// hardware division on every table bind.
+    step: u64,
+    step_shift: u8,
+    end: u64,
     memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
@@ -114,10 +120,17 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
-        let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        if handle < self.start || handle >= self.end {
+            return None;
+        }
+        let at = handle - self.start;
+        let index = if self.step_shift != u8::MAX {
+            at >> self.step_shift
+        } else {
+            at / self.step
+        };
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -127,8 +140,9 @@ impl Heap {
     /// integers, floor((handle - start) / step) < count is
     /// handle - start < step * count. A run of handles from one that lies in
     /// the heap is so tested with no division.
+    #[inline]
     pub(crate) fn end(&self) -> u64 {
-        increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+        self.end
     }
 }
 
@@ -136,11 +150,23 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
+fn heap_stride_bounds(kind: u32, start: u64, count: u32) -> (u64, u8, u64) {
+    match increment(kind) {
+        Some(step) => {
+            let step = u64::from(step);
+            let step_shift = if step.is_power_of_two() { step.trailing_zeros() as u8 } else { u8::MAX };
+            (step, step_shift, start + step * u64::from(count))
+        }
+        None => (0, u8::MAX, start),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
+    let (step, step_shift, end) = heap_stride_bounds(VIEWS_KIND, 0, 32);
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, step, step_shift, end, memory: None, host: Default::default(), pending: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -670,13 +696,30 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. Uses parallel u64x2 lane folding to
+/// break the 28-multiply serial dependency chain.
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    let mut h0 = u64::from(shape.0) ^ K0;
+    let mut h1 = K2;
+    let a = &shape.1;
+    let b = &shape.2;
+    let mut i = 0;
+    while i < 14 {
+        let w0 = u64::from(a[i]) | (u64::from(a[i + 1]) << 32);
+        let w1 = u64::from(b[i]) | (u64::from(b[i + 1]) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K0);
+        h1 = (h1 ^ w1).wrapping_mul(K1);
+        i += 2;
     }
+    let mut h = h0 ^ h1.rotate_left(31);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^= h >> 31;
     h
 }
 
@@ -694,8 +737,20 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// 2-way set-associative thread-local shape cache: 256 × 2 × 24 B = 12 KiB.
+const SHAPE_CACHE_SETS: usize = 256;
+const SHAPE_CACHE_WAYS: usize = 2;
+
+#[derive(Clone, Copy)]
+struct ShapeCacheEntry {
+    hash: u64,
+    ptr: *const Shape,
+    n: u32,
+}
+
+impl ShapeCacheEntry {
+    const EMPTY: Self = Self { hash: 0, ptr: std::ptr::null(), n: 0 };
+}
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -714,30 +769,42 @@ pub(crate) fn shapes_line(frames: f64) {
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, each entry storing its
+    /// hash, number, and `'static` pointer into [`SHAPE_PAGES`]: a shape's
+    /// number never changes, so the title's creates of placed views mostly
+    /// find it here, with no lock.
+    static SHAPE_NUMBERS: std::cell::RefCell<[[ShapeCacheEntry; SHAPE_CACHE_WAYS]; SHAPE_CACHE_SETS]> =
+        const { std::cell::RefCell::new([[ShapeCacheEntry::EMPTY; SHAPE_CACHE_WAYS]; SHAPE_CACHE_SETS]) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
+fn shape_number(shape: &Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
+    let h = shape_hash(shape);
+    let set = (h as usize) & (SHAPE_CACHE_SETS - 1);
+    let known = SHAPE_NUMBERS.with_borrow_mut(|sets| {
+        let ways = &mut sets[set];
+        for w in 0..SHAPE_CACHE_WAYS {
+            let e = ways[w];
+            // SAFETY: `e.ptr` is null or points to a `'static` entry in `SHAPE_PAGES`.
+            if !e.ptr.is_null() && e.hash == h && unsafe { &*e.ptr == shape } {
+                if w == 1 {
+                    ways.swap(0, 1);
+                }
+                return Some(e.n);
+            }
+        }
+        None
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
         had(0);
         return known;
     }
-    let n = match shape_indexed(&shape, h) {
+    let n = match shape_indexed(shape, h) {
         Ok(n) => {
             #[cfg(feature = "diagnostics")]
             had(1);
@@ -746,15 +813,16 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(*shape, h)?
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
-        }
-        kept[at] = Some((shape, n));
-    });
+    if let Some(static_ref) = shape_at(n as usize) {
+        SHAPE_NUMBERS.with_borrow_mut(|sets| {
+            let ways = &mut sets[set];
+            ways[1] = ways[0];
+            ways[0] = ShapeCacheEntry { hash: h, ptr: static_ref, n };
+        });
+    }
     Some(n)
 }
 
@@ -1013,12 +1081,12 @@ fn words_for(view: View) -> [u32; 2] {
         View::Placed(unordered, resource, desc) => {
             let (shape, address) = shape_of(*unordered, resource, desc);
             if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(&shape)
             {
                 return mip_words(shape, address);
             }
             if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(&shape)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1036,12 +1104,12 @@ fn words_for(view: View) -> [u32; 2] {
 fn words_for_placed_normalized(unordered: bool, resource: [u32; 14], desc: [u32; 16]) -> [u32; 2] {
     let (shape, address) = shape_of_normalized(unordered, resource, desc);
     if crate::mips::is_handle(address)
-        && let Some(shape) = shape_number(shape)
+        && let Some(shape) = shape_number(&shape)
     {
         return mip_words(shape, address);
     }
     if address >> PLACED_ADDRESS_BITS == 0
-        && let Some(shape) = shape_number(shape)
+        && let Some(shape) = shape_number(&shape)
     {
         #[cfg(feature = "diagnostics")]
         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2029,10 +2097,14 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let (step, step_shift, end) = heap_stride_bounds(desc.kind, start, desc.count);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
         start,
+        step,
+        step_shift,
+        end,
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),

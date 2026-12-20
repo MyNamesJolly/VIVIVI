@@ -424,7 +424,32 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Deduplicated Enhanced Barriers transitioning each unique readback shadow
+/// buffer from shader UAV writes to copy source, batched into the same
+/// `list7.Barrier(...)` call as the texture readback transitions.
+pub(super) fn barriers(copies: &[Copy]) -> Vec<crate::barriers::Buffer> {
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(copies.len());
+    for c in copies {
+        let raw = c.shadow.buffer.as_raw();
+        if !out.iter().any(|b: &crate::barriers::Buffer| b.resource == raw) {
+            out.push(crate::barriers::Buffer {
+                sync: [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+                access: [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_SOURCE],
+                resource: raw,
+                offset: 0,
+                size: u64::MAX,
+            });
+        }
+    }
+    out
+}
+
+/// Records `copies` on `list`, behind what the submission's shaders wrote
+/// (their Enhanced Barriers were batched ahead of the copy batch in
+/// `copyback::behind`).
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
@@ -432,32 +457,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
-    // Emit targeted per-resource UAV barriers on the unique shadow buffers
-    // instead of a null-resource global UAV barrier that stalls every shader.
-    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
-    for c in copies {
-        let raw = c.shadow.buffer.as_raw();
-        let seen = barriers.iter().any(|b| unsafe {
-            b.Anonymous.UAV.pResource.as_ref().map(|r| r.as_raw()) == Some(raw)
-        });
-        if !seen {
-            barriers.push(D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(Some(c.shadow.buffer.clone())),
-                    }),
-                },
-            });
-        }
-    }
     unsafe {
-        list.ResourceBarrier(&barriers);
-        for b in &mut barriers {
-            let uav = &mut *b.Anonymous.UAV;
-            std::mem::ManuallyDrop::drop(&mut uav.pResource);
-        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

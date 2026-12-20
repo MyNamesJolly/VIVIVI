@@ -143,24 +143,67 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// (five runs, the first frame of the world at a cap of
 /// 60).
 fn watch_values() {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        WaitForSingleObject,
+    };
+    const VALUE_WATCH_SPIN: std::time::Duration = std::time::Duration::from_micros(50);
     crate::host::frame_thread();
+    // SAFETY: a high-resolution waitable timer owned by this watcher thread.
+    let timer = unsafe {
+        CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            0x001F_0003,
+        )
+    };
+    let due_100ns = -(VALUE_WATCH.as_nanos() as i64 / 100);
+    let check_met = || {
+        // Without a wait for a lock a looker holds: it looks itself.
+        WAITING.try_lock().is_ok_and(|waiting| {
+            waiting.iter().any(|&q| {
+                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+                let held = unsafe { &(*(q as *const Queue)).held };
+                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+            })
+        })
+    };
+    let mut just_woke = false;
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
             while !*stands {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
+                just_woke = true;
             }
         }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
-            })
-        });
+        let mut met = false;
+        if just_woke {
+            just_woke = false;
+            let spin_start = std::time::Instant::now();
+            while spin_start.elapsed() < VALUE_WATCH_SPIN {
+                if check_met() {
+                    met = true;
+                    break;
+                }
+                std::hint::spin_loop();
+                std::thread::yield_now();
+            }
+        }
+        if !met {
+            if timer.is_null() {
+                std::thread::sleep(VALUE_WATCH);
+            } else {
+                // SAFETY: the timer created above; a relative due time, no completion routine.
+                unsafe {
+                    SetWaitableTimer(timer, &due_100ns, 0, None, std::ptr::null(), 0);
+                    WaitForSingleObject(timer, INFINITE);
+                }
+            }
+            met = check_met();
+        }
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;

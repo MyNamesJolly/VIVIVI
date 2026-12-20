@@ -2276,6 +2276,12 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: ListCell<Scratch>,
+    /// The layouts the list's title barriers leave their textures in, in
+    /// recorded order: host copy pointer (kept alive by `named`), subresource
+    /// range, host layout. Applied to the textures when the list is submitted
+    /// ([`HostList::layouts_submitted`]). Declared BEFORE `named` so drop
+    /// order clears/drops `entries` before `named`.
+    entries: ListCell<Vec<(*const crate::resource::HostTexture, [u32; 6], u32)>>,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated`]). The list moves none of them itself
@@ -2284,11 +2290,6 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: ListCell<FastMap<usize, Named>>,
-    /// The layouts the list's title barriers leave their textures in, in
-    /// recorded order: host copy, subresource range, host layout. Applied
-    /// to the textures when the list is submitted
-    /// ([`HostList::layouts_submitted`]).
-    entries: ListCell<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -2860,24 +2861,12 @@ fn record_twin_copy(
     // into the buffer, laid out as the host lays the plane out for copies,
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
-    // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
+    // the depth plane's; the twin has the one plane. Footprints are cached on
+    // `twin` at creation.
+    let rows = &twin.rows;
+    let planes = twin.planes;
+    if rows.is_empty() {
+        return;
     }
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
@@ -6986,6 +6975,7 @@ impl Host {
     fn copy_send_inline(
         &self,
         number: u64,
+        inline_queue: usize,
         copies: &[CopyRef<'_>],
         pre: &mut Option<&mut Vec<Option<ID3D12CommandList>>>,
     ) -> bool {
@@ -7007,7 +6997,9 @@ impl Host {
         } else {
             None
         };
-        self.graphics_send(crate::queues::SEND_READBACK, |_| false);
+        if inline_queue == crate::queues::GRAPHICS {
+            self.graphics_send(crate::queues::SEND_READBACK, |_| false);
+        }
         crate::cardzones::layer(&list, true, "layer: small copies inline");
         let mut local = [0u64; 2 * COPY_CLASSES];
         let mut dsts: Vec<&ID3D12Resource> = Vec::new();
@@ -7080,7 +7072,7 @@ impl Host {
                     Ok(Some(list.cast()?))
                 } else {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.queues[inline_queue].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(None)
@@ -7094,7 +7086,7 @@ impl Host {
                 }
             }
             Ok(None) => {
-                self.card_sent(crate::queues::GRAPHICS);
+                self.card_sent(inline_queue);
             }
             Err(e) => {
                 fail(format_args!("inline small copies could not be sent on graphics ({e})"));
@@ -7117,7 +7109,7 @@ impl Host {
     fn small_and_heap_send(
         &self,
         number: u64,
-        allow_inline: bool,
+        inline_queue: Option<usize>,
         pre: &mut Option<&mut Vec<Option<ID3D12CommandList>>>,
     ) {
         let _zone = vivivi_tracy::zone!("small_and_heap_send");
@@ -7140,10 +7132,23 @@ impl Host {
             let total_bytes: u64 = pieces.iter().map(|c| c.len).sum::<u64>()
                 + up.iter().map(|s| s.len).sum::<u64>();
             const INLINE_COPY_MAX_BYTES: u64 = 4 << 20;
-            let inline = allow_inline
-                && heap.is_none()
-                && total_bytes <= INLINE_COPY_MAX_BYTES
-                && crate::perf_flags::inline_small_copies();
+            const COMPUTE_INLINE_COPY_MAX_BYTES: u64 = 256 << 10;
+            let inline = match inline_queue {
+                Some(crate::queues::GRAPHICS) => {
+                    heap.is_none()
+                        && total_bytes <= INLINE_COPY_MAX_BYTES
+                        && crate::perf_flags::inline_small_copies()
+                }
+                Some(crate::queues::COMPUTE) => {
+                    crate::queues::COMPUTE_TYPE == D3D12_COMMAND_LIST_TYPE_DIRECT
+                        && pieces.is_empty()
+                        && heap.is_none()
+                        && total_bytes <= COMPUTE_INLINE_COPY_MAX_BYTES
+                        && pre.is_some()
+                        && crate::perf_flags::inline_small_copies()
+                }
+                _ => false,
+            };
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 if !inline {
@@ -7183,7 +7188,7 @@ impl Host {
                     });
                 }
             }
-            if !inline || !self.copy_send_inline(number, &copies, pre) {
+            if !inline || !self.copy_send_inline(number, inline_queue.unwrap_or(crate::queues::GRAPHICS), &copies, pre) {
                 if inline && !pieces.is_empty() {
                     self.copies_behind_tiles();
                 }
@@ -7753,6 +7758,14 @@ impl Host {
                 crate::texevents::flips_took(elapsed);
             }
         }
+    }
+
+    /// Processes paced lingering texture unbinds outside the submission lock
+    /// and after `ExecuteCommandLists` so GPU submission is never delayed.
+    fn linger_send() {
+        use crate::slowframes::{time, Part};
+        let (budget_us, loading, _) = Self::texsend_budget();
+        let subs = TEXSEND_SUBS.load(Ordering::Relaxed);
         let max_linger = if loading {
             256
         } else if Self::texsend_frame_used() < budget_us {
@@ -9744,6 +9757,7 @@ impl Host {
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        Self::linger_send();
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10195,6 +10209,7 @@ impl Host {
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
         drop(submitted);
+        Self::linger_send();
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -10409,6 +10424,73 @@ impl Host {
         {
             let mut pre = merge_pre.then_some(&mut pre_storage);
             self.object_send(this_submission, &mut pre);
+        }
+        // `VIVIVI_COPIES_FIRST=0` disables hoisting copy-queue sends ahead of
+        // `ask_once`, `run_deferred`, and `texture_send`. Default ON: copy-queue
+        // sends and the copy fence signal kick off before submission prep so the
+        // copy engine overlaps with CPU work and texture uploads.
+        let copies_first = crate::perf_flags::copies_first();
+        let inline_queue = late.then_some(queue);
+        let copy_sends = |pre: &mut Option<&mut Vec<Option<ID3D12CommandList>>>| {
+            // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
+            // one while a write lock on it was open, against the lock now; and
+            // the check's sweep, once a frame.
+            // Each object goes up once a submission however many of its lists used it: every
+            // upload lands ahead of all of them and reads the same title memory.
+            let mut sent_objects: Option<std::collections::HashSet<*const crate::bufobj::Object>> = None;
+            for l in runs.iter() {
+                // Diagnostics: the list's uses of textures against the title's
+                // barriers, in the order of submission.
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                if !used.is_empty() {
+                    for object in used.iter().filter(|o| o.in_class()) {
+                        let set = sent_objects.get_or_insert_with(std::collections::HashSet::new);
+                        if !set.insert(std::sync::Arc::as_ptr(object)) {
+                            continue;
+                        }
+                        crate::bufobj::lock_event(object);
+                        if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                            crate::bufobj::sent_at_submission(object.len as u64);
+                        }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::bufobj::submitting(used);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::bufobj::check::sweep();
+            // Taken buffers' and buffer objects' bytes
+            // (`crate::shadow::owned_sends`): up ahead of everything.
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::perf_flags::opt_copy_batch() {
+                self.small_and_heap_send(this_submission, inline_queue, pre);
+            } else {
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission);
+                }
+                // The fed heap's copies (`crate::heapfeed`), whichever threads
+                // queued them: to the copy queue, and this submission's lists behind
+                // them where they are sent ([`Host::behind_copies`]).
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::send(self, this_submission);
+                }
+            }
+            // `VIVIVI_COPY_SIGNAL_EARLY=0` disables signalling the copy fence
+            // right behind this submission's uploads (default ON so the copy
+            // queue runs while the lists are still being prepared).
+            if copies_first || crate::perf_flags::copy_signal_early() {
+                self.signal_copies();
+            }
+        };
+        let mut pre_opt = (merge_pre || (queue == crate::queues::COMPUTE && late)).then_some(&mut pre_storage);
+        if copies_first {
+            if !crate::perf_flags::opt_copy_batch() {
+                crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+                self.pieces_send(this_submission);
+            }
+            copy_sends(&mut pre_opt);
         }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -10632,83 +10714,19 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if !crate::perf_flags::opt_copy_batch() {
+        if !copies_first && !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
-        }
-        // `VIVIVI_COPIES_FIRST=1` (stream-study.md, option F): the copy queue's sends, and its
-        // fence's signal, go ahead of the texture sends instead of behind them, so the copy
-        // queue runs them while the texture lists are recorded. The copy queue writes buffers
-        // (the fed heap, pieces, buffer objects) and the texture lists write textures; the
-        // title's lists go behind both either way.
-        let copies_first = crate::perf_flags::copies_first();
-        let allow_inline = queue == crate::queues::GRAPHICS && late;
-        let mut pre_opt = merge_pre.then_some(&mut pre_storage);
-        let copy_sends = |pre: &mut Option<&mut Vec<Option<ID3D12CommandList>>>| {
-            // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
-            // one while a write lock on it was open, against the lock now; and
-            // the check's sweep, once a frame.
-            // An object a list used under an open write lock: the title wrote
-            // the bytes the list reads before it recorded the use, and the
-            // close that would send them up has not come or comes later. Its
-            // bytes as they are now go up ahead of this submission, as the
-            // console's GPU reads them when the list runs.
-            // Each object goes up once a submission however many of its lists used it: every
-            // upload lands ahead of all of them and reads the same title memory.
-            let mut sent_objects: Option<std::collections::HashSet<*const crate::bufobj::Object>> = None;
-            for l in runs.iter() {
-                // Diagnostics: the list's uses of textures against the title's
-                // barriers, in the order of submission.
-                #[cfg(feature = "diagnostics")]
-                crate::barriers::submitted(l);
-                let used = l.take_open_uses();
-                if !used.is_empty() {
-                    for object in used.iter().filter(|o| o.in_class()) {
-                        let set = sent_objects.get_or_insert_with(std::collections::HashSet::new);
-                        if !set.insert(std::sync::Arc::as_ptr(object)) {
-                            continue;
-                        }
-                        crate::bufobj::lock_event(object);
-                        if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                            crate::bufobj::sent_at_submission(object.len as u64);
-                        }
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    crate::bufobj::submitting(used);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::bufobj::check::sweep();
-            // Taken buffers' and buffer objects' bytes
-            // (`crate::shadow::owned_sends`): up ahead of everything.
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            if crate::perf_flags::opt_copy_batch() {
-                self.small_and_heap_send(this_submission, allow_inline, pre);
-            } else {
-                if crate::shadow::owned_sends_waiting() {
-                    self.small_send(this_submission);
-                }
-                // The fed heap's copies (`crate::heapfeed`), whichever threads
-                // queued them: to the copy queue, and this submission's lists behind
-                // them where they are sent ([`Host::behind_copies`]).
-                if crate::heapfeed::queued() {
-                    crate::heapfeed::send(self, this_submission);
-                }
-            }
-            // `VIVIVI_COPY_SIGNAL_EARLY=1` (larp-amd #832, 8ae9593): the copy fence signalled
-            // right behind this submission's uploads, so the copy queue runs and signals them
-            // while the lists are still being prepared; else at the first queue put behind them.
-            if copies_first || crate::perf_flags::copy_signal_early() {
-                self.signal_copies();
-            }
-        };
-        if copies_first {
-            copy_sends(&mut pre_opt);
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, &mut pre_opt);
+        if merge_pre {
+            self.texture_send(this_submission, &mut pre_opt);
+        } else {
+            let mut no_pre = None;
+            self.texture_send(this_submission, &mut no_pre);
+        }
         if !copies_first {
             copy_sends(&mut pre_opt);
         }
@@ -10792,29 +10810,23 @@ impl Host {
             }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs: Vec<(usize, usize)> = Vec::new();
+            for l in runs {
+                for &(_, at, [row, rows, pitch]) in &l.deferred().backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+            }
             // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut writes = Vec::new();
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                for &(at, what, bytes) in &l.deferred().writes {
+                    writes.push((at, what, bytes, mark));
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -11491,9 +11503,10 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         // SAFETY: reset/clear runs with exclusive ownership of the list.
+        // Clear `entries` before `named` so raw pointers in `entries` never dangle.
         unsafe {
-            self.named.as_mut().clear();
             self.entries.as_mut().clear();
+            self.named.as_mut().clear();
         }
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -11534,13 +11547,13 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        let named = self.named.get_mut();
-        if !named.is_empty() {
-            named.clear();
-        }
         let entries = self.entries.get_mut();
         if !entries.is_empty() {
             entries.clear();
+        }
+        let named = self.named.get_mut();
+        if !named.is_empty() {
+            named.clear();
         }
         if *self.has_away.get_mut() {
             self.away.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11681,7 +11694,7 @@ impl HostList {
         unsafe {
             let named = self.named.as_mut();
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
-            self.entries.as_mut().push((copy.clone(), sub, layout));
+            self.entries.as_mut().push((std::sync::Arc::as_ptr(copy), sub, layout));
         }
     }
 
@@ -11689,9 +11702,10 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
-        // SAFETY: list is closed; single submitting thread reads `entries`.
-        for (copy, sub, layout) in unsafe { self.entries.as_ref() }.iter() {
-            copy.stated(*sub, *layout);
+        // SAFETY: list is closed; single submitting thread reads `entries`, and
+        // `self.named` keeps every `HostTexture` alive until `clear`/`Drop`.
+        for &(copy, sub, layout) in unsafe { self.entries.as_ref() }.iter() {
+            unsafe { (*copy).stated(sub, layout) };
         }
     }
 
@@ -11704,11 +11718,12 @@ impl HostList {
         if copy.shape() != [1, 1, 1] {
             return None;
         }
+        let target = std::sync::Arc::as_ptr(copy);
         let mut layout = copy.layouts().first()?.1;
         // SAFETY: single recording thread owns `entries` while list is open.
-        for (held, _sub, stated) in unsafe { self.entries.as_ref() }.iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
+        for &(held, _sub, stated) in unsafe { self.entries.as_ref() }.iter() {
+            if held == target {
+                layout = stated;
             }
         }
         Some(layout)

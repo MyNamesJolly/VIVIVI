@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -614,28 +614,197 @@ unsafe fn input_nonzero_avx2(input: &[f32]) -> bool {
     _mm256_testz_si256(any, any) == 0
 }
 
-/// Tile-major AVX2+FMA partitioned frequency-domain MAC on
-/// `[NUM_TILES][num_partitions][TILE_FLOATS]` arrays: each tile walks at most
-/// 2 strictly contiguous linear slices (splitting the circular ring around
-/// `head`), with zero `active_pairs` gather and zero software prefetches.
+/// 64-byte aligned tile holding one 32-bin tile partition (`TILE_FLOATS = 64` floats = 256 B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct AlignedTile([f32; TILE_FLOATS]);
+
+impl AlignedTile {
+    const ZERO: Self = Self([0.0; TILE_FLOATS]);
+}
+
+#[inline(always)]
+fn tiles_as_f32(t: &[AlignedTile]) -> &[f32] {
+    // SAFETY: `AlignedTile` is a `#[repr(C)]` wrapper around `[f32; TILE_FLOATS]`.
+    unsafe { std::slice::from_raw_parts(t.as_ptr().cast::<f32>(), t.len() * TILE_FLOATS) }
+}
+
+#[inline(always)]
+fn tiles_as_f32_mut(t: &mut [AlignedTile]) -> &mut [f32] {
+    // SAFETY: `AlignedTile` is a `#[repr(C)]` wrapper around `[f32; TILE_FLOATS]`.
+    unsafe { std::slice::from_raw_parts_mut(t.as_mut_ptr().cast::<f32>(), t.len() * TILE_FLOATS) }
+}
+
+/// Tile-major AVX2+FMA partitioned frequency-domain MAC on 64-byte-aligned
+/// `[NUM_TILES][num_partitions][TILE_FLOATS]` arrays. Uses the fast 2-slice
+/// linear path when all ring and IR partitions are active; otherwise walks a
+/// compact active `(slot, k)` pair list so stale or zero partitions are skipped.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn partition_mac_packed_avx2(
     num_partitions: usize,
     head: usize,
-    ring_packed: &[f32],
-    ir_packed: &[f32],
+    ring_packed: &[AlignedTile],
+    ir_packed: &[AlignedTile],
+    ring_nonzero: &[bool],
+    ir_nonzero: &[bool],
+    ring_active_count: usize,
+    ir_active_count: usize,
+    active_pairs: &mut Vec<(u32, u32)>,
     sum_re: &mut [f32; HALF_BINS],
     sum_im: &mut [f32; HALF_BINS],
 ) {
     use std::arch::x86_64::*;
-    let len1 = head + 1;
-    let len2 = num_partitions - len1;
+    let ring_f = tiles_as_f32(ring_packed);
+    let ir_f = tiles_as_f32(ir_packed);
     let tile_stride = num_partitions * TILE_FLOATS;
+
+    if ring_active_count == num_partitions && ir_active_count == num_partitions {
+        let len1 = head + 1;
+        let len2 = num_partitions - len1;
+        for tile in 0..NUM_TILES {
+            let tile_base = tile * tile_stride;
+            let ring_tile = unsafe { ring_f.as_ptr().add(tile_base) };
+            let ir_tile = unsafe { ir_f.as_ptr().add(tile_base) };
+            let mut ar0 = _mm256_setzero_ps();
+            let mut ar1 = _mm256_setzero_ps();
+            let mut ar2 = _mm256_setzero_ps();
+            let mut ar3 = _mm256_setzero_ps();
+            let mut ai0 = _mm256_setzero_ps();
+            let mut ai1 = _mm256_setzero_ps();
+            let mut ai2 = _mm256_setzero_ps();
+            let mut ai3 = _mm256_setzero_ps();
+
+            // Slice 1: k = 0..=head -> ir[tile][0..len1] forward, ring[tile][head..=0] backward.
+            for i in 0..len1 {
+                unsafe {
+                    let xp = ring_tile.add((head - i) * TILE_FLOATS);
+                    let hp = ir_tile.add(i * TILE_FLOATS);
+
+                    let xr0 = _mm256_load_ps(xp);
+                    let xi0 = _mm256_load_ps(xp.add(8));
+                    let hr0 = _mm256_load_ps(hp);
+                    let hi0 = _mm256_load_ps(hp.add(8));
+                    ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                    ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                    ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                    ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+                    let xr1 = _mm256_load_ps(xp.add(16));
+                    let xi1 = _mm256_load_ps(xp.add(24));
+                    let hr1 = _mm256_load_ps(hp.add(16));
+                    let hi1 = _mm256_load_ps(hp.add(24));
+                    ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+                    ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+                    ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+                    ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+                    let xr2 = _mm256_load_ps(xp.add(32));
+                    let xi2 = _mm256_load_ps(xp.add(40));
+                    let hr2 = _mm256_load_ps(hp.add(32));
+                    let hi2 = _mm256_load_ps(hp.add(40));
+                    ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
+                    ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
+                    ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
+                    ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
+
+                    let xr3 = _mm256_load_ps(xp.add(48));
+                    let xi3 = _mm256_load_ps(xp.add(56));
+                    let hr3 = _mm256_load_ps(hp.add(48));
+                    let hi3 = _mm256_load_ps(hp.add(56));
+                    ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
+                    ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
+                    ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
+                    ai3 = _mm256_fmadd_ps(xi3, hr3, ai3);
+                }
+            }
+
+            // Slice 2: k = head+1..num_partitions -> ir[tile][len1..P] forward, ring[tile][P-1..=len1] backward.
+            for i in 0..len2 {
+                unsafe {
+                    let xp = ring_tile.add((num_partitions - 1 - i) * TILE_FLOATS);
+                    let hp = ir_tile.add((len1 + i) * TILE_FLOATS);
+
+                    let xr0 = _mm256_load_ps(xp);
+                    let xi0 = _mm256_load_ps(xp.add(8));
+                    let hr0 = _mm256_load_ps(hp);
+                    let hi0 = _mm256_load_ps(hp.add(8));
+                    ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                    ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                    ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                    ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+                    let xr1 = _mm256_load_ps(xp.add(16));
+                    let xi1 = _mm256_load_ps(xp.add(24));
+                    let hr1 = _mm256_load_ps(hp.add(16));
+                    let hi1 = _mm256_load_ps(hp.add(24));
+                    ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+                    ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+                    ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+                    ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+                    let xr2 = _mm256_load_ps(xp.add(32));
+                    let xi2 = _mm256_load_ps(xp.add(40));
+                    let hr2 = _mm256_load_ps(hp.add(32));
+                    let hi2 = _mm256_load_ps(hp.add(40));
+                    ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
+                    ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
+                    ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
+                    ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
+
+                    let xr3 = _mm256_load_ps(xp.add(48));
+                    let xi3 = _mm256_load_ps(xp.add(56));
+                    let hr3 = _mm256_load_ps(hp.add(48));
+                    let hi3 = _mm256_load_ps(hp.add(56));
+                    ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
+                    ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
+                    ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
+                    ai3 = _mm256_fmadd_ps(xi3, hr3, ai3);
+                }
+            }
+
+            unsafe {
+                let b = tile * TILE_BINS;
+                let sr_p = sum_re.as_mut_ptr().add(b);
+                let si_p = sum_im.as_mut_ptr().add(b);
+                _mm256_storeu_ps(sr_p, ar0);
+                _mm256_storeu_ps(sr_p.add(8), ar1);
+                _mm256_storeu_ps(sr_p.add(16), ar2);
+                _mm256_storeu_ps(sr_p.add(24), ar3);
+                _mm256_storeu_ps(si_p, ai0);
+                _mm256_storeu_ps(si_p.add(8), ai1);
+                _mm256_storeu_ps(si_p.add(16), ai2);
+                _mm256_storeu_ps(si_p.add(24), ai3);
+            }
+        }
+        return;
+    }
+
+    // Sparse path: gather active `(slot, k)` pairs where both ring and IR are nonzero.
+    active_pairs.clear();
+    let len1 = head + 1;
+    for k in 0..len1 {
+        let slot = head - k;
+        if ir_nonzero[k] && ring_nonzero[slot] {
+            active_pairs.push((slot as u32, k as u32));
+        }
+    }
+    for k in len1..num_partitions {
+        let slot = num_partitions + head - k;
+        if ir_nonzero[k] && ring_nonzero[slot] {
+            active_pairs.push((slot as u32, k as u32));
+        }
+    }
+    if active_pairs.is_empty() {
+        sum_re.fill(0.0);
+        sum_im.fill(0.0);
+        return;
+    }
+
     for tile in 0..NUM_TILES {
         let tile_base = tile * tile_stride;
-        let ring_tile = unsafe { ring_packed.as_ptr().add(tile_base) };
-        let ir_tile = unsafe { ir_packed.as_ptr().add(tile_base) };
+        let ring_tile = unsafe { ring_f.as_ptr().add(tile_base) };
+        let ir_tile = unsafe { ir_f.as_ptr().add(tile_base) };
         let mut ar0 = _mm256_setzero_ps();
         let mut ar1 = _mm256_setzero_ps();
         let mut ar2 = _mm256_setzero_ps();
@@ -645,87 +814,42 @@ unsafe fn partition_mac_packed_avx2(
         let mut ai2 = _mm256_setzero_ps();
         let mut ai3 = _mm256_setzero_ps();
 
-        // Slice 1: k = 0..=head -> ir[tile][0..len1] forward, ring[tile][head..=0] backward.
-        for i in 0..len1 {
+        for &(slot, k) in active_pairs.iter() {
             unsafe {
-                let xp = ring_tile.add((head - i) * TILE_FLOATS);
-                let hp = ir_tile.add(i * TILE_FLOATS);
+                let xp = ring_tile.add((slot as usize) * TILE_FLOATS);
+                let hp = ir_tile.add((k as usize) * TILE_FLOATS);
 
-                let xr0 = _mm256_loadu_ps(xp);
-                let xi0 = _mm256_loadu_ps(xp.add(8));
-                let hr0 = _mm256_loadu_ps(hp);
-                let hi0 = _mm256_loadu_ps(hp.add(8));
+                let xr0 = _mm256_load_ps(xp);
+                let xi0 = _mm256_load_ps(xp.add(8));
+                let hr0 = _mm256_load_ps(hp);
+                let hi0 = _mm256_load_ps(hp.add(8));
                 ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
                 ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
                 ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
                 ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
 
-                let xr1 = _mm256_loadu_ps(xp.add(16));
-                let xi1 = _mm256_loadu_ps(xp.add(24));
-                let hr1 = _mm256_loadu_ps(hp.add(16));
-                let hi1 = _mm256_loadu_ps(hp.add(24));
+                let xr1 = _mm256_load_ps(xp.add(16));
+                let xi1 = _mm256_load_ps(xp.add(24));
+                let hr1 = _mm256_load_ps(hp.add(16));
+                let hi1 = _mm256_load_ps(hp.add(24));
                 ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
                 ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
                 ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
                 ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
 
-                let xr2 = _mm256_loadu_ps(xp.add(32));
-                let xi2 = _mm256_loadu_ps(xp.add(40));
-                let hr2 = _mm256_loadu_ps(hp.add(32));
-                let hi2 = _mm256_loadu_ps(hp.add(40));
+                let xr2 = _mm256_load_ps(xp.add(32));
+                let xi2 = _mm256_load_ps(xp.add(40));
+                let hr2 = _mm256_load_ps(hp.add(32));
+                let hi2 = _mm256_load_ps(hp.add(40));
                 ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
                 ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
                 ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
                 ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
 
-                let xr3 = _mm256_loadu_ps(xp.add(48));
-                let xi3 = _mm256_loadu_ps(xp.add(56));
-                let hr3 = _mm256_loadu_ps(hp.add(48));
-                let hi3 = _mm256_loadu_ps(hp.add(56));
-                ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
-                ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
-                ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
-                ai3 = _mm256_fmadd_ps(xi3, hr3, ai3);
-            }
-        }
-
-        // Slice 2: k = head+1..num_partitions -> ir[tile][len1..P] forward, ring[tile][P-1..=len1] backward.
-        for i in 0..len2 {
-            unsafe {
-                let xp = ring_tile.add((num_partitions - 1 - i) * TILE_FLOATS);
-                let hp = ir_tile.add((len1 + i) * TILE_FLOATS);
-
-                let xr0 = _mm256_loadu_ps(xp);
-                let xi0 = _mm256_loadu_ps(xp.add(8));
-                let hr0 = _mm256_loadu_ps(hp);
-                let hi0 = _mm256_loadu_ps(hp.add(8));
-                ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
-                ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
-                ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
-                ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
-
-                let xr1 = _mm256_loadu_ps(xp.add(16));
-                let xi1 = _mm256_loadu_ps(xp.add(24));
-                let hr1 = _mm256_loadu_ps(hp.add(16));
-                let hi1 = _mm256_loadu_ps(hp.add(24));
-                ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
-                ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
-                ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
-                ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
-
-                let xr2 = _mm256_loadu_ps(xp.add(32));
-                let xi2 = _mm256_loadu_ps(xp.add(40));
-                let hr2 = _mm256_loadu_ps(hp.add(32));
-                let hi2 = _mm256_loadu_ps(hp.add(40));
-                ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
-                ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
-                ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
-                ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
-
-                let xr3 = _mm256_loadu_ps(xp.add(48));
-                let xi3 = _mm256_loadu_ps(xp.add(56));
-                let hr3 = _mm256_loadu_ps(hp.add(48));
-                let hi3 = _mm256_loadu_ps(hp.add(56));
+                let xr3 = _mm256_load_ps(xp.add(48));
+                let xi3 = _mm256_load_ps(xp.add(56));
+                let hr3 = _mm256_load_ps(hp.add(48));
+                let hi3 = _mm256_load_ps(hp.add(56));
                 ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
                 ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
                 ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
@@ -749,8 +873,9 @@ unsafe fn partition_mac_packed_avx2(
     }
 }
 
-/// AVX2+FMA 2048-pt RFFT unpack writing directly into tile-major
-/// `[NUM_TILES][num_partitions][TILE_FLOATS]` slot `slot`.
+/// AVX2+FMA 2048-pt RFFT unpack writing directly into 64-byte-aligned tile-major
+/// `[NUM_TILES][num_partitions][TILE_FLOATS]` slot `slot`, using conjugate
+/// symmetry over `k = 8..512` (computing both `k` and `1024 - k` in one pass).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn rfft_unpack_packed_avx2(
@@ -758,14 +883,18 @@ unsafe fn rfft_unpack_packed_avx2(
     im: &[f32; HALF_BINS],
     cos: &[f32; HALF_BINS],
     sin: &[f32; HALF_BINS],
-    ring_packed: &mut [f32],
+    ring_packed: &mut [AlignedTile],
     slot: usize,
     num_partitions: usize,
 ) {
     use std::arch::x86_64::*;
-    let dst0 = &mut ring_packed[slot * TILE_FLOATS..slot * TILE_FLOATS + 16];
-    dst0[0] = re[0] + im[0];
-    dst0[8] = 0.0;
+    let ring_f = tiles_as_f32_mut(ring_packed);
+    let tile_stride = num_partitions * TILE_FLOATS;
+    let last_tile_off = (NUM_TILES - 1) * tile_stride + slot * TILE_FLOATS + 48;
+    // DC bin (k = 0).
+    ring_f[slot * TILE_FLOATS] = re[0] + im[0];
+    ring_f[slot * TILE_FLOATS + 8] = 0.0;
+    // Scalar edge bins k = 1..8 and their mirrors 1024 - k = 1017..=1023.
     for k in 1..8 {
         let rk = re[k];
         let ik = im[k];
@@ -777,14 +906,22 @@ unsafe fn rfft_unpack_packed_avx2(
         let o_im = 0.5 * (rnk - rk);
         let c = cos[k];
         let s = sin[k];
-        dst0[k] = e_re + (o_re * c + o_im * s);
-        dst0[8 + k] = e_im + (o_im * c - o_re * s);
+        let tr = o_re * c + o_im * s;
+        let ti = o_im * c - o_re * s;
+        let dst0 = slot * TILE_FLOATS;
+        ring_f[dst0 + k] = e_re + tr;
+        ring_f[dst0 + 8 + k] = e_im + ti;
+        let j_lane = 8 - k;
+        ring_f[last_tile_off + j_lane] = e_re - tr;
+        ring_f[last_tile_off + 8 + j_lane] = ti - e_im;
     }
+
     let half = _mm256_set1_ps(0.5);
     let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
-    let tile_stride = num_partitions * TILE_FLOATS;
+    let mut prev_re_j = _mm256_setzero_ps();
+    let mut prev_im_j = _mm256_setzero_ps();
     let mut k = 8usize;
-    while k < HALF_BINS {
+    while k < HALF_BINS / 2 {
         let rev_base = HALF_BINS - k - 7;
         let tile = k >> 5;
         let sub_off = (k & 31) * 2;
@@ -799,17 +936,69 @@ unsafe fn rfft_unpack_packed_avx2(
             let o_im = _mm256_mul_ps(half, _mm256_sub_ps(rnk, rk));
             let c = _mm256_loadu_ps(cos.as_ptr().add(k));
             let s = _mm256_loadu_ps(sin.as_ptr().add(k));
-            let out_re = _mm256_add_ps(e_re, _mm256_fmadd_ps(o_re, c, _mm256_mul_ps(o_im, s)));
-            let out_im = _mm256_add_ps(e_im, _mm256_fmsub_ps(o_im, c, _mm256_mul_ps(o_re, s)));
-            let dp = ring_packed.as_mut_ptr().add(tile * tile_stride + slot * TILE_FLOATS + sub_off);
-            _mm256_storeu_ps(dp, out_re);
-            _mm256_storeu_ps(dp.add(8), out_im);
+            let tr = _mm256_fmadd_ps(o_re, c, _mm256_mul_ps(o_im, s));
+            let ti = _mm256_fmsub_ps(o_im, c, _mm256_mul_ps(o_re, s));
+
+            let dp = ring_f.as_mut_ptr().add(tile * tile_stride + slot * TILE_FLOATS + sub_off);
+            _mm256_store_ps(dp, _mm256_add_ps(e_re, tr));
+            _mm256_store_ps(dp.add(8), _mm256_add_ps(e_im, ti));
+
+            // Mirror bins j = 1024 - k in ascending order: [1017-k ..= 1024-k].
+            let re_j = _mm256_permutevar8x32_ps(_mm256_sub_ps(e_re, tr), rev_idx);
+            let im_j = _mm256_permutevar8x32_ps(_mm256_sub_ps(ti, e_im), rev_idx);
+            if k == 8 {
+                // Lane 7 (bin 1016) finishes the last aligned 8-bin block `1016..1024`.
+                let hi_r = _mm256_extractf128_ps::<1>(re_j);
+                let hi_i = _mm256_extractf128_ps::<1>(im_j);
+                ring_f[last_tile_off] = _mm_cvtss_f32(_mm_shuffle_ps::<0xFF>(hi_r, hi_r));
+                ring_f[last_tile_off + 8] = _mm_cvtss_f32(_mm_shuffle_ps::<0xFF>(hi_i, hi_i));
+            } else {
+                // Combine `[curr[7], prev[0..7]]` into the aligned block at `1024 - k`.
+                let pair_r = _mm256_permute2f128_ps::<0x03>(prev_re_j, re_j);
+                let pair_i = _mm256_permute2f128_ps::<0x03>(prev_im_j, im_j);
+                let blk_r = _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+                    _mm256_castps_si256(prev_re_j),
+                    _mm256_castps_si256(pair_r),
+                ));
+                let blk_i = _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+                    _mm256_castps_si256(prev_im_j),
+                    _mm256_castps_si256(pair_i),
+                ));
+                let j_base = HALF_BINS - k;
+                let j_tile = j_base >> 5;
+                let j_sub = (j_base & 31) * 2;
+                let jp = ring_f.as_mut_ptr().add(j_tile * tile_stride + slot * TILE_FLOATS + j_sub);
+                _mm256_store_ps(jp, blk_r);
+                _mm256_store_ps(jp.add(8), blk_i);
+            }
+            prev_re_j = re_j;
+            prev_im_j = im_j;
         }
         k += 8;
     }
+    // Midpoint bin k = 512 completes aligned block `512..520` (tile 16, sub 0).
+    unsafe {
+        let re512 = _mm256_set1_ps(re[HALF_BINS / 2]);
+        let im512 = _mm256_set1_ps(-im[HALF_BINS / 2]);
+        let pair_r = _mm256_permute2f128_ps::<0x03>(prev_re_j, re512);
+        let pair_i = _mm256_permute2f128_ps::<0x03>(prev_im_j, im512);
+        let blk_r = _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+            _mm256_castps_si256(prev_re_j),
+            _mm256_castps_si256(pair_r),
+        ));
+        let blk_i = _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+            _mm256_castps_si256(prev_im_j),
+            _mm256_castps_si256(pair_i),
+        ));
+        let j_tile = (HALF_BINS / 2) >> 5;
+        let jp = ring_f.as_mut_ptr().add(j_tile * tile_stride + slot * TILE_FLOATS);
+        _mm256_store_ps(jp, blk_r);
+        _mm256_store_ps(jp.add(8), blk_i);
+    }
 }
 
-/// AVX2+FMA 2048-pt conjugate-symmetric pack for 1024-pt complex IFFT.
+/// AVX2+FMA 2048-pt conjugate-symmetric pack for 1024-pt complex IFFT over
+/// `k = 8..512`, writing both `k` and `1024 - k` in one pass.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn irfft_pack_avx2(
@@ -838,10 +1027,12 @@ unsafe fn irfft_pack_avx2(
         let t_im = diff_re * s + diff_im * c;
         re[k] = add_re - t_im;
         im[k] = add_im + t_re;
+        re[HALF_BINS - k] = add_re + t_im;
+        im[HALF_BINS - k] = t_re - add_im;
     }
     let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
     let mut k = 8usize;
-    while k < HALF_BINS {
+    while k < HALF_BINS / 2 {
         let rev_base = HALF_BINS - k - 7;
         unsafe {
             let yr = _mm256_loadu_ps(sum_re.as_ptr().add(k));
@@ -860,9 +1051,16 @@ unsafe fn irfft_pack_avx2(
             let t_im = _mm256_fmadd_ps(diff_re, s, _mm256_mul_ps(diff_im, c));
             _mm256_storeu_ps(re.as_mut_ptr().add(k), _mm256_sub_ps(add_re, t_im));
             _mm256_storeu_ps(im.as_mut_ptr().add(k), _mm256_add_ps(add_im, t_re));
+            let re_j = _mm256_permutevar8x32_ps(_mm256_add_ps(add_re, t_im), rev_idx);
+            let im_j = _mm256_permutevar8x32_ps(_mm256_sub_ps(t_re, add_im), rev_idx);
+            _mm256_storeu_ps(re.as_mut_ptr().add(rev_base), re_j);
+            _mm256_storeu_ps(im.as_mut_ptr().add(rev_base), im_j);
         }
         k += 8;
     }
+    // Midpoint bin k = 512 (cos = 0, sin = 1).
+    re[HALF_BINS / 2] = 2.0 * sum_re[HALF_BINS / 2];
+    im[HALF_BINS / 2] = -2.0 * sum_im[HALF_BINS / 2];
 }
 
 /// AVX2+FMA output scaling, linear gain ramp, and even/odd interleaving.
@@ -951,13 +1149,16 @@ fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
 /// 32 complex bins stored as 4 × 64-byte `[re0..7, im0..7]` blocks) so the MAC
 /// loop streams strictly contiguous slices per tile with zero DTLB thrashing.
 struct ConvolutionState {
-    ir_packed: Vec<f32>,
+    ir_packed: Vec<AlignedTile>,
+    ir_nonzero: Vec<bool>,
+    ir_active_count: usize,
     ir_any_nonzero: bool,
     num_partitions: usize,
-    ring_packed: Vec<f32>,
+    ring_packed: Vec<AlignedTile>,
     ring_nonzero: Vec<bool>,
     nonzero_count: usize,
     ring_head: usize,
+    active_pairs: Vec<(u32, u32)>,
     sum_re: Box<[f32; HALF_BINS]>,
     sum_im: Box<[f32; HALF_BINS]>,
     half_re: Box<[f32; HALF_BINS]>,
@@ -984,46 +1185,61 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
-        let tile_stride = num_partitions * TILE_FLOATS;
-        let mut ir_packed = vec![0.0f32; NUM_TILES * tile_stride];
-        let mut ir_any_nonzero = false;
+        // First pass: detect per-partition non-zero flags and trim trailing zero partitions.
+        let mut ir_nonzero = vec![false; num_partitions];
+        let mut last_nonzero: Option<usize> = None;
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
-            for b in 0..HALF_BINS {
-                let re_v = part[2 * b];
-                let im_v = part[2 * b + 1];
-                ir_any_nonzero |= re_v != 0.0 || im_v != 0.0;
-                let tile = b >> 5;
-                let in_tile = b & 31;
-                let sub_off = (in_tile & !7) * 2;
-                let lane = in_tile & 7;
-                let idx = tile * tile_stride + p * TILE_FLOATS + sub_off;
-                ir_packed[idx + lane] = re_v;
-                ir_packed[idx + 8 + lane] = im_v;
+            let nz = part[..HALF_BINS * 2].iter().any(|&v| v != 0.0);
+            ir_nonzero[p] = nz;
+            if nz {
+                last_nonzero = Some(p);
+            }
+        }
+        let ir_any_nonzero = last_nonzero.is_some();
+        let trimmed = last_nonzero.map_or(1, |last| last + 1);
+        ir_nonzero.truncate(trimmed);
+        let ir_active_count = ir_nonzero.iter().filter(|&&nz| nz).count();
+        num_partitions = trimmed;
+
+        let tile_stride = num_partitions * TILE_FLOATS;
+        let mut ir_packed = vec![AlignedTile::ZERO; NUM_TILES * num_partitions];
+        if ir_any_nonzero {
+            let ir_f = tiles_as_f32_mut(&mut ir_packed);
+            for p in 0..num_partitions {
+                if !ir_nonzero[p] {
+                    continue;
+                }
+                let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
+                for b in 0..HALF_BINS {
+                    let re_v = part[2 * b];
+                    let im_v = part[2 * b + 1];
+                    let tile = b >> 5;
+                    let in_tile = b & 31;
+                    let sub_off = (in_tile & !7) * 2;
+                    let lane = in_tile & 7;
+                    let idx = tile * tile_stride + p * TILE_FLOATS + sub_off;
+                    ir_f[idx + lane] = re_v;
+                    ir_f[idx + 8 + lane] = im_v;
+                }
             }
         }
         Some(Self {
             ir_packed,
+            ir_nonzero,
+            ir_active_count,
             ir_any_nonzero,
             num_partitions,
-            ring_packed: vec![0.0; NUM_TILES * tile_stride],
+            ring_packed: vec![AlignedTile::ZERO; NUM_TILES * num_partitions],
             ring_nonzero: vec![false; num_partitions],
             nonzero_count: 0,
             ring_head: 0,
+            active_pairs: Vec::with_capacity(num_partitions),
             sum_re: Box::new([0.0; HALF_BINS]),
             sum_im: Box::new([0.0; HALF_BINS]),
             half_re: Box::new([0.0; HALF_BINS]),
             half_im: Box::new([0.0; HALF_BINS]),
         })
-    }
-
-    #[inline]
-    fn zero_ring_slot(&mut self, slot: usize) {
-        let tile_stride = self.num_partitions * TILE_FLOATS;
-        for tile in 0..NUM_TILES {
-            let base = tile * tile_stride + slot * TILE_FLOATS;
-            self.ring_packed[base..base + TILE_FLOATS].fill(0.0);
-        }
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
@@ -1049,9 +1265,7 @@ impl ConvolutionState {
 
         if self.nonzero_count == 0 || !self.ir_any_nonzero {
             // All input partitions in the ring (or the entire IR) are silent: output is exact zero.
-            if was_nonzero && !input_nonzero {
-                self.zero_ring_slot(head);
-            }
+            // Sparse MAC skipping guarantees stale slots with `ring_nonzero[slot] == false` are never read.
             self.ring_head = (head + 1) % self.num_partitions;
             output[..BLOCK_SIZE].fill(0.0);
             return;
@@ -1085,8 +1299,9 @@ impl ConvolutionState {
                 }
             } else {
                 let tile_stride = self.num_partitions * TILE_FLOATS;
-                self.ring_packed[head * TILE_FLOATS] = re[0] + im[0];
-                self.ring_packed[head * TILE_FLOATS + 8] = 0.0;
+                let ring_f = tiles_as_f32_mut(&mut self.ring_packed);
+                ring_f[head * TILE_FLOATS] = re[0] + im[0];
+                ring_f[head * TILE_FLOATS + 8] = 0.0;
                 for k in 1..HALF_BINS {
                     let rk = re[k];
                     let ik = im[k];
@@ -1103,15 +1318,16 @@ impl ConvolutionState {
                     let sub_off = (in_tile & !7) * 2;
                     let lane = in_tile & 7;
                     let base = tile * tile_stride + head * TILE_FLOATS + sub_off;
-                    self.ring_packed[base + lane] = e_re + (o_re * c + o_im * s);
-                    self.ring_packed[base + 8 + lane] = e_im + (o_im * c - o_re * s);
+                    ring_f[base + lane] = e_re + (o_re * c + o_im * s);
+                    ring_f[base + 8 + lane] = e_im + (o_im * c - o_re * s);
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
             {
                 let tile_stride = self.num_partitions * TILE_FLOATS;
-                self.ring_packed[head * TILE_FLOATS] = re[0] + im[0];
-                self.ring_packed[head * TILE_FLOATS + 8] = 0.0;
+                let ring_f = tiles_as_f32_mut(&mut self.ring_packed);
+                ring_f[head * TILE_FLOATS] = re[0] + im[0];
+                ring_f[head * TILE_FLOATS + 8] = 0.0;
                 for k in 1..HALF_BINS {
                     let rk = re[k];
                     let ik = im[k];
@@ -1128,15 +1344,9 @@ impl ConvolutionState {
                     let sub_off = (in_tile & !7) * 2;
                     let lane = in_tile & 7;
                     let base = tile * tile_stride + head * TILE_FLOATS + sub_off;
-                    self.ring_packed[base + lane] = e_re + (o_re * c + o_im * s);
-                    self.ring_packed[base + 8 + lane] = e_im + (o_im * c - o_re * s);
+                    ring_f[base + lane] = e_re + (o_re * c + o_im * s);
+                    ring_f[base + 8 + lane] = e_im + (o_im * c - o_re * s);
                 }
-            }
-        } else if was_nonzero {
-            let tile_stride = self.num_partitions * TILE_FLOATS;
-            for tile in 0..NUM_TILES {
-                let base = tile * tile_stride + head * TILE_FLOATS;
-                self.ring_packed[base..base + TILE_FLOATS].fill(0.0);
             }
         }
 
@@ -1158,6 +1368,11 @@ impl ConvolutionState {
                     head,
                     &self.ring_packed,
                     &self.ir_packed,
+                    &self.ring_nonzero,
+                    &self.ir_nonzero,
+                    self.nonzero_count,
+                    self.ir_active_count,
+                    &mut self.active_pairs,
                     sum_re,
                     sum_im,
                 );
@@ -1172,16 +1387,18 @@ impl ConvolutionState {
             sum_re.fill(0.0);
             sum_im.fill(0.0);
             let tile_stride = self.num_partitions * TILE_FLOATS;
+            let ring_f = tiles_as_f32(&self.ring_packed);
+            let ir_f = tiles_as_f32(&self.ir_packed);
             for k in 0..self.num_partitions {
                 let slot = (head + self.num_partitions - k) % self.num_partitions;
-                if !self.ring_nonzero[slot] {
+                if !self.ir_nonzero[k] || !self.ring_nonzero[slot] {
                     continue;
                 }
                 for tile in 0..NUM_TILES {
                     let x_base = tile * tile_stride + slot * TILE_FLOATS;
                     let h_base = tile * tile_stride + k * TILE_FLOATS;
-                    let x = &self.ring_packed[x_base..x_base + TILE_FLOATS];
-                    let h = &self.ir_packed[h_base..h_base + TILE_FLOATS];
+                    let x = &ring_f[x_base..x_base + TILE_FLOATS];
+                    let h = &ir_f[h_base..h_base + TILE_FLOATS];
                     for in_tile in 0..TILE_BINS {
                         let sub_off = (in_tile & !7) * 2;
                         let lane = in_tile & 7;
@@ -1301,9 +1518,10 @@ pub struct Stream {
     channels: u32,
     status: Box<Status>,
     convolution: Option<ConvolutionState>,
-    /// In-flight async jobs referencing this stream; `XDspDeactivate` sets
-    /// `deactivating` and waits until `count` reaches 0 before freeing `Stream`.
-    pending: Arc<(AtomicU32, std::sync::atomic::AtomicBool, Mutex<()>, Condvar)>,
+    /// Count of in-flight async jobs referencing this stream. `XDspDeactivate`
+    /// waits until this reaches 0 (`Acquire`) before freeing `Stream`, and the
+    /// worker's final access to `stream` is `fetch_sub(1, Release)` (no `Arc` clone).
+    pending: AtomicU32,
 }
 
 struct AsyncJob {
@@ -1336,15 +1554,18 @@ impl DspWorker {
         })
     }
 
-    fn take_buf(&self) -> Box<[f32; BLOCK_SIZE]> {
+    fn enqueue_with_copy(&self, src: &[f32], stream: usize, output: usize, gains: [f32; 2], ticket: u32) {
         let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        g.1.pop().unwrap_or_else(|| Box::new([0.0f32; BLOCK_SIZE]))
-    }
-
-    fn enqueue(&self, job: AsyncJob) {
-        let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buf = g.1.pop().unwrap_or_else(|| Box::new([0.0f32; BLOCK_SIZE]));
+        buf.copy_from_slice(src);
         let should_wake = std::mem::replace(&mut g.2, false);
-        g.0.push_back(job);
+        g.0.push_back(AsyncJob {
+            stream,
+            output,
+            input: buf,
+            gains,
+            ticket,
+        });
         drop(g);
         if should_wake {
             self.wake.notify_one();
@@ -1391,19 +1612,14 @@ fn dsp_worker_loop() {
                 conv.process(&job.input[..], output, job.gains);
             }
             let status = &mut *stream.status;
-            // SAFETY: release fence ensures output samples are visible before `completed`.
+            // Release fence ensures output samples are visible before `completed`.
             unsafe {
                 std::ptr::write_volatile(&mut status.result, S_OK);
                 fence(Ordering::Release);
                 std::ptr::write_volatile(&mut status.completed, job.ticket);
             }
-            let pending = Arc::clone(&stream.pending);
-            if pending.0.fetch_sub(1, Ordering::AcqRel) == 1
-                && pending.1.load(Ordering::SeqCst)
-            {
-                let _lock = pending.2.lock().unwrap_or_else(|e| e.into_inner());
-                pending.3.notify_all();
-            }
+            // Final access to `stream` — synchronizes with `XDspDeactivate`'s Acquire wait.
+            stream.pending.fetch_sub(1, Ordering::Release);
             recycled.push(job.input);
         }
     }
@@ -1520,12 +1736,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolution: ConvolutionState::from_desc(desc),
-        pending: Arc::new((
-            AtomicU32::new(0),
-            std::sync::atomic::AtomicBool::new(false),
-            Mutex::new(()),
-            Condvar::new(),
-        )),
+        pending: AtomicU32::new(0),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -1543,12 +1754,14 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     // before freeing `Stream` and its `Status` block.
     {
         // SAFETY: valid stream from `XDspActivate` until we reclaim it below.
-        let pending = Arc::clone(&unsafe { &*stream }.pending);
-        pending.1.store(true, Ordering::SeqCst);
-        if pending.0.load(Ordering::SeqCst) != 0 {
-            let mut g = pending.2.lock().unwrap_or_else(|e| e.into_inner());
-            while pending.0.load(Ordering::Acquire) != 0 {
-                g = pending.3.wait(g).unwrap_or_else(|e| e.into_inner());
+        let pending = &unsafe { &*stream }.pending;
+        let mut spins = 0u32;
+        while pending.load(Ordering::Acquire) != 0 {
+            if spins < 64 {
+                std::thread::yield_now();
+                spins += 1;
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(50));
             }
         }
     }
@@ -1585,21 +1798,20 @@ pub extern "system" fn XDspSubmitCommand(
         && dsp_async_on()
     {
         let worker = DspWorker::get();
-        let mut buf = worker.take_buf();
         // SAFETY: title provides one `BLOCK_SIZE` input block.
         let src = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
-        buf.copy_from_slice(src);
         let gain = dsp_gain();
-        // SAFETY: publish `submitted` before enqueuing so `submitted >= completed`.
+        // SAFETY: publish `submitted` and bump `pending` before enqueuing so
+        // `submitted >= completed` and the worker holds a live reference.
         unsafe { std::ptr::write_volatile(&mut status.submitted, next) };
-        stream.pending.0.fetch_add(1, Ordering::AcqRel);
-        worker.enqueue(AsyncJob {
-            stream: stream_ptr,
-            output: command.output as usize,
-            input: buf,
-            gains: command.gains.map(|g| g * gain),
-            ticket: next,
-        });
+        stream.pending.fetch_add(1, Ordering::AcqRel);
+        worker.enqueue_with_copy(
+            src,
+            stream_ptr,
+            command.output as usize,
+            command.gains.map(|g| g * gain),
+            next,
+        );
         if !ticket.is_null() {
             // SAFETY: optional out parameter.
             unsafe { ticket.write(next) };

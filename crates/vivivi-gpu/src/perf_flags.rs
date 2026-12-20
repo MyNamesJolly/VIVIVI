@@ -26,21 +26,21 @@ pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool 
     })
 }
 
-/// `VIVIVI_COPY_SIGNAL_EARLY=1` (larp-amd #832, 8ae9593): the copy queue's fence is
+/// `VIVIVI_COPY_SIGNAL_EARLY=0` (larp-amd #832, 8ae9593): the copy queue's fence is
 /// signalled right behind a submission's uploads, not first where a queue goes behind
-/// them, so the copy queue runs them while the submission is still prepared. Off by default.
+/// them, so the copy queue runs them while the submission is still prepared. Default on.
 #[inline]
 pub(crate) fn copy_signal_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "VIVIVI_COPY_SIGNAL_EARLY", "copy fence signalled right behind a submission's uploads")
+    env_bool(&ON, "VIVIVI_COPY_SIGNAL_EARLY", "copy fence signalled right behind a submission's uploads")
 }
 
-/// `VIVIVI_COPIES_FIRST=1` (stream-study.md F, 11 Dec): a submission's copy-queue sends and
-/// the copy fence's signal go ahead of its texture sends, not behind them. Off by default.
+/// `VIVIVI_COPIES_FIRST=0` (stream-study.md F, 11 Dec): a submission's copy-queue sends and
+/// the copy fence's signal go ahead of its preparation and texture sends. Default on.
 #[inline]
 pub(crate) fn copies_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "VIVIVI_COPIES_FIRST", "copy-queue sends ahead of a submission's texture sends")
+    env_bool(&ON, "VIVIVI_COPIES_FIRST", "copy-queue sends ahead of a submission's texture sends")
 }
 
 /// `VIVIVI_FED_GPU_UPLOAD=1` (larp-amd #832, 559892e): the fed graphics heap

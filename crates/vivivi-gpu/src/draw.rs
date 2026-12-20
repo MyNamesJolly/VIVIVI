@@ -1480,7 +1480,7 @@ struct SlotTable {
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
-const BUILT_KEEP_BYTES: usize = 16 << 10;
+const BUILT_KEEP_BYTES: usize = 64 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
 
@@ -1780,9 +1780,15 @@ impl Built {
 impl SlotTable {
     fn forget(&mut self) {
         if self.table != 0 || self.built.made || self.built.prior {
+            let needs_reuse = self.built.made
+                || self.built.prior
+                || !self.built.entries.is_empty()
+                || !self.built.words.is_empty();
             self.table = 0;
             self.described = Described::None;
-            self.built.reuse();
+            if needs_reuse {
+                self.built.reuse();
+            }
         }
     }
 }
@@ -3268,9 +3274,8 @@ impl State {
         if !held.is_empty()
             && let Some(out) = reap_out
         {
-            // Offload COM `Release()` to `vivivi-reaper` while preserving
-            // `held`'s warm Vec backing capacity on the state.
-            out.push(Box::new(held.drain(..).collect::<Vec<_>>()));
+            // Offload COM `Release()` to `vivivi-reaper` without a drain+collect alloc.
+            out.push(Box::new(std::mem::take(held)));
         }
         held.reuse();
         match live_serials {
@@ -3298,7 +3303,9 @@ impl State {
         // (Its lists' words lie in the list's scratch memory.)
         table_cache.forget();
         *kept_list = 0;
-        kept_ptrs.clear();
+        if !kept_ptrs.is_empty() {
+            kept_ptrs.clear();
+        }
         if let Some(b) = lent.as_mut() {
             b.reuse();
         }
@@ -3306,7 +3313,9 @@ impl State {
         singles.1.reuse();
         list_views.reuse();
         *last_list_view = (0, 0, 0);
-        byte_view_slots.clear();
+        if !byte_view_slots.is_empty() {
+            byte_view_slots.clear();
+        }
         *byte_view_list = 0;
         *fed_held_list = 0;
         *fed_heap_key = 0;
@@ -4059,6 +4068,18 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
+        self.prepare_with_pipeline(list, p, indexed, mesh)
+    }
+
+    /// As [`State::prepare_for`], reusing an already-resolved pipeline handle
+    /// to avoid redundant `is_skipped` and `host_pipeline` lookups.
+    fn prepare_with_pipeline(
+        &mut self,
+        list: &HostList,
+        p: &'static HostPipeline,
+        indexed: bool,
+        mesh: bool,
+    ) -> bool {
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -6774,7 +6795,6 @@ impl State {
                 && built.all_carryable
                 && built.owed == 0
                 && built.writes == writes
-                && built.records.all_present()
                 && unsafe { records_match(table, in_heap, &built.entries, &built.records.data) }
             {
                 built.made = true;
@@ -7447,6 +7467,7 @@ impl State {
         }
         // Single-pass lookup: hashes `carried`/`carried_entry` and probes
         // `Table::made` ONCE instead of twice on first-seen views.
+        let mut known_texture: Option<bool> = None;
         let pre_got = if staged_here
             && let Some(r) = &record
         {
@@ -7463,6 +7484,7 @@ impl State {
                         let lasts = ready.unwrap_or(Lasts::Counts);
                         return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
                     }
+                    known_texture = Some(q.texture);
                     Some(stage::take(r, &self.live))
                 }
                 stage::QuickOrGot::Got(got) => Some(got),
@@ -7518,7 +7540,7 @@ impl State {
                             false
                         }
                     };
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = known_texture.unwrap_or_else(|| crate::descriptor::host::is_texture_view(taken.view()));
                     // Avoid duplicate `seen.ready()` checks: a newly named slot
                     // cannot already be marked ready, and after `made_ready` we
                     // derive `(owed, lasts)` directly from `steady`.
@@ -7615,7 +7637,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`vivivi_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match self.table_constants_cached(list, host, heap_key, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -8258,13 +8280,20 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            why("arguments outside title buffers");
-            return false;
+        let (args_ptr, offset) = {
+            let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
+                why("arguments outside title buffers");
+                return false;
+            };
+            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            (std::sync::Arc::as_ptr(args), args.offset(arguments))
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
+            Some(at) => match self.memo.find_ref(at, 4, Asker::Indirect) {
+                Some(s) => {
+                    s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
+                    Some((std::sync::Arc::as_ptr(s), s.offset(at)))
+                }
                 None => {
                     why("count outside title buffers");
                     return false;
@@ -8279,7 +8308,6 @@ impl State {
             why("no host signature");
             return false;
         };
-        let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -8295,11 +8323,11 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // SAFETY: `refresh` held both `Arc<Shadow>` instances on `list` for the
+        // rest of this command list's recording, so the heap-allocated `Shadow`
+        // objects remain valid even if `self.memo` reallocates during `prepare`.
+        let args = unsafe { &*args_ptr };
         let (bounded, at) = {
-            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-            if let Some((s, at)) = &counter {
-                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
-            }
             // The title's own record is executed where it is, in its host
             // copy: an indirect execution as the title made it. By the
             // title's ordering a record holds what its writer put there when
@@ -8356,8 +8384,8 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare_with_pipeline(list, p, kind == INDEXED, false),
+            MESH => self.prepare_with_pipeline(list, p, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -8409,8 +8437,8 @@ impl State {
                     max,
                     bounded.as_res(),
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    counter.map(|(s, _)| &(*s).buffer),
+                    counter.map_or(0, |(_, off)| off),
                 )
             }
         };
@@ -8680,6 +8708,42 @@ impl State {
             }
             Some(vivivi_shader::emit::BYTES_IN_HEAP | units)
         }
+    }
+
+    /// Cached [`table_constants`]: in non-diagnostics builds, once the fed
+    /// heap's permanent `Shadow` is held on `list`, subsequent CBV entries
+    /// within `self.fed_range` skip `heapfeed::holds`, `memo.find_ref`,
+    /// `shadow.fed()`, `shadow.refresh()`, and `list.hold_copy()`.
+    #[inline]
+    fn table_constants_cached(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        address: u64,
+        size: u32,
+    ) -> Option<Constants> {
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let list_id = list.id();
+            if self.fed_held_list == list_id && self.fed_heap_key == heap_key {
+                let (start, end) = self.fed_range;
+                if address >= start && address.saturating_add(u64::from(size)) <= end && (address - start).is_multiple_of(16) {
+                    count_constants_in_place();
+                    return Some(Constants::InHeap(((address - start) / 16) as u32));
+                }
+            }
+        }
+        let res = table_constants(list, host, &mut self.memo, address, size);
+        #[cfg(not(feature = "diagnostics"))]
+        if matches!(res, Some(Constants::InHeap(_)))
+            && let Some((start, end)) = host.heap_view_range()
+        {
+            self.fed_held_list = list.id();
+            self.fed_heap_key = heap_key;
+            self.fed_range = (start, end);
+        }
+        res
     }
 }
 
@@ -8995,10 +9059,11 @@ fn readable(
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
                     Some(twin) => list.holds_twin(twin),
-                    None => {
+                    None if !copy.casts().is_empty() => {
                         CAST_USE_DIRTY.set(true);
                         CAST_USE.with_borrow_mut(|c| c.wrote(*resource));
                     }
+                    None => {}
                 }
             }
         }
@@ -9458,7 +9523,7 @@ mod tests {
 
     #[test]
     fn slot_table_forget_guard_and_keep_bytes() {
-        assert_eq!(BUILT_KEEP_BYTES, 16 << 10);
+        assert_eq!(BUILT_KEEP_BYTES, 64 << 10);
         let mut st = SlotTable::default();
         st.built.entries.push(42);
         // Clean table (table == 0, !made, !prior) is skipped by dirty guard.

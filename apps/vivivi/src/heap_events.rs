@@ -110,6 +110,9 @@ struct Pool {
     /// Per page, the cursor its context had when it left the page for another
     /// ([`page_taking`]; 0: not left, or not known): the page's floor.
     floors: Box<[AtomicUsize]>,
+    /// Per page, the lowest byte offset (`0..=page`) already uploaded by
+    /// `Event::TransientRetired` in this page lifetime (`usize::MAX`: not retired).
+    retired_from: Box<[AtomicUsize]>,
 }
 
 impl Pool {
@@ -129,6 +132,16 @@ impl Pool {
             return None;
         }
         self.floors.get(offset / self.page)
+    }
+
+    /// The lowest offset already uploaded as `TransientRetired` for the page at
+    /// `memory`, if it is a page of the pool.
+    fn retired_from(&self, memory: usize) -> Option<&AtomicUsize> {
+        let offset = memory.wrapping_sub(self.base);
+        if offset % self.page != 0 {
+            return None;
+        }
+        self.retired_from.get(offset / self.page)
     }
 }
 
@@ -219,16 +232,21 @@ extern "system" fn closed_other(cmdbuf: usize) -> u64 {
 }
 
 /// `transient_page_take` returned page record `record`: a new lifetime of that page, with
-/// no floor yet.
+/// no floor and not retired.
 pub fn page_taken(record: usize) {
-    if !floors_on() || record == 0 {
+    if record == 0 {
         return;
     }
     let Some((t, image)) = TABLE.get() else { return };
     let Some(pool) = MARKS.pool(t, *image) else { return };
     // SAFETY: the page record the take returned.
     let memory: usize = unsafe { load(record + t.transient.page_memory_at) };
-    if let Some(floor) = pool.floor(memory) {
+    if let Some(retired) = pool.retired_from(memory) {
+        retired.store(usize::MAX, Ordering::Release);
+    }
+    if floors_on()
+        && let Some(floor) = pool.floor(memory)
+    {
         floor.store(0, Ordering::Release);
     }
 }
@@ -305,7 +323,8 @@ impl Marks {
         }
         let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
         let floors = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks, floors });
+        let retired_from = (0..count).map(|_| AtomicUsize::new(usize::MAX)).collect();
+        let _ = self.pool.set(Pool { base, page, marks, floors, retired_from });
         self.pool.get()
     }
 }
@@ -585,6 +604,9 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
                 let from = bottom(pool, memory, memory + page, false);
                 heapfeed::written(from, memory + page - from, Event::TransientRetired);
+                if let Some(retired) = pool.and_then(|p| p.retired_from(memory)) {
+                    retired.fetch_min(from - memory, Ordering::AcqRel);
+                }
             }
         });
     }
@@ -592,11 +614,16 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
         && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && !freed.contains(&memory)
+        && let Some(pool) = MARKS.pool(t, image)
+        && let Some(mark) = pool.mark(memory)
         && mark.load(Ordering::Acquire) == cursor
     {
-        let from = bottom(MARKS.pool(t, image), memory, cursor, false);
+        let from = bottom(Some(pool), memory, cursor, false);
         heapfeed::written(from, cursor - from, Event::TransientRetired);
+        if let Some(retired) = pool.retired_from(memory) {
+            retired.fetch_min(from - memory, Ordering::AcqRel);
+        }
     }
 }
 
@@ -614,6 +641,10 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             0
         }
     };
+    let retired = match pool.and_then(|p| p.retired_from(memory)) {
+        Some(r) => r.swap(usize::MAX, Ordering::AcqRel),
+        None => usize::MAX,
+    };
     let top = match mark {
         0 => end,
         m if (memory..=end).contains(&m) => m,
@@ -623,8 +654,13 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         }
     };
     let from = bottom(pool, memory, top, true);
-    if top > from {
-        heapfeed::written(from, top - from, Event::TransientRelease);
+    let upload_top = if retired != usize::MAX {
+        top.min(memory + retired)
+    } else {
+        top
+    };
+    if upload_top > from {
+        heapfeed::written(from, upload_top - from, Event::TransientRelease);
     }
 }
 
@@ -826,6 +862,9 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
                 // would keep it into a lifetime it says nothing of.)
                 if let Some(floor) = pool.and_then(|p| p.floor(memory)) {
                     floor.store(0, Ordering::Release);
+                }
+                if let Some(retired) = pool.and_then(|p| p.retired_from(memory)) {
+                    retired.store(usize::MAX, Ordering::Release);
                 }
             })
         };

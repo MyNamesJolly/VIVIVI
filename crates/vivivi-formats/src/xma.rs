@@ -739,68 +739,146 @@ fn imdct_half_with(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn dequant_stereo_ms_avx2(a: &mut [f32], b: &mut [f32], qa: f32, qb: f32) {
+unsafe fn dequant_bands_stereo_avx2(
+    a_coeffs: &mut [f32],
+    b_coeffs: &mut [f32],
+    a_sf: &[i32],
+    b_sf: &[i32],
+    a_quant_step: i32,
+    a_max_sf: i32,
+    a_sf_step: i32,
+    b_quant_step: i32,
+    b_max_sf: i32,
+    b_sf_step: i32,
+    sfb: &[usize],
+    transform_band: &[bool],
+    num_bands: usize,
+    subframe_len: usize,
+    quants: &[f32; QUANT_LEN],
+) {
     use std::arch::x86_64::*;
-    let len = a.len().min(b.len());
-    let ap = a.as_mut_ptr();
-    let bp = b.as_mut_ptr();
-    let vqa = _mm256_set1_ps(qa);
-    let vqb = _mm256_set1_ps(qb);
-    let mut i = 0usize;
-    while i + 8 <= len {
-        unsafe {
-            let l = _mm256_loadu_ps(ap.add(i));
-            let r = _mm256_loadu_ps(bp.add(i));
-            _mm256_storeu_ps(ap.add(i), _mm256_mul_ps(_mm256_sub_ps(l, r), vqa));
-            _mm256_storeu_ps(bp.add(i), _mm256_mul_ps(_mm256_add_ps(l, r), vqb));
+    const UNTRANSFORMED_SCALE: f32 = 181.0 / 128.0;
+    for band in 0..num_bands {
+        let start = sfb[band];
+        let end = sfb[band + 1].min(subframe_len);
+        let exp_a = a_quant_step - (a_max_sf - a_sf[band]) * a_sf_step;
+        let exp_b = b_quant_step - (b_max_sf - b_sf[band]) * b_sf_step;
+        let qa = quants
+            .get((exp_a - QUANT_MIN) as usize)
+            .copied()
+            .unwrap_or_else(|| 10f32.powf(exp_a as f32 / 20.0));
+        let qb = quants
+            .get((exp_b - QUANT_MIN) as usize)
+            .copied()
+            .unwrap_or_else(|| 10f32.powf(exp_b as f32 / 20.0));
+        let len = end - start;
+        let mut i = 0usize;
+        if transform_band[band] {
+            let ap = unsafe { a_coeffs.as_mut_ptr().add(start) };
+            let bp = unsafe { b_coeffs.as_mut_ptr().add(start) };
+            let vqa = _mm256_set1_ps(qa);
+            let vqb = _mm256_set1_ps(qb);
+            while i + 8 <= len {
+                unsafe {
+                    let l = _mm256_loadu_ps(ap.add(i));
+                    let r = _mm256_loadu_ps(bp.add(i));
+                    _mm256_storeu_ps(ap.add(i), _mm256_mul_ps(_mm256_sub_ps(l, r), vqa));
+                    _mm256_storeu_ps(bp.add(i), _mm256_mul_ps(_mm256_add_ps(l, r), vqb));
+                }
+                i += 8;
+            }
+            let sqa = _mm_set1_ps(qa);
+            let sqb = _mm_set1_ps(qb);
+            while i + 4 <= len {
+                unsafe {
+                    let l = _mm_loadu_ps(ap.add(i));
+                    let r = _mm_loadu_ps(bp.add(i));
+                    _mm_storeu_ps(ap.add(i), _mm_mul_ps(_mm_sub_ps(l, r), sqa));
+                    _mm_storeu_ps(bp.add(i), _mm_mul_ps(_mm_add_ps(l, r), sqb));
+                }
+                i += 4;
+            }
+            while i < len {
+                let (l, r) = (a_coeffs[start + i], b_coeffs[start + i]);
+                a_coeffs[start + i] = (l - r) * qa;
+                b_coeffs[start + i] = (l + r) * qb;
+                i += 1;
+            }
+        } else {
+            let qa = qa * UNTRANSFORMED_SCALE;
+            let qb = qb * UNTRANSFORMED_SCALE;
+            let ap = unsafe { a_coeffs.as_mut_ptr().add(start) };
+            let bp = unsafe { b_coeffs.as_mut_ptr().add(start) };
+            let vqa = _mm256_set1_ps(qa);
+            let vqb = _mm256_set1_ps(qb);
+            while i + 8 <= len {
+                unsafe {
+                    _mm256_storeu_ps(ap.add(i), _mm256_mul_ps(_mm256_loadu_ps(ap.add(i)), vqa));
+                    _mm256_storeu_ps(bp.add(i), _mm256_mul_ps(_mm256_loadu_ps(bp.add(i)), vqb));
+                }
+                i += 8;
+            }
+            let sqa = _mm_set1_ps(qa);
+            let sqb = _mm_set1_ps(qb);
+            while i + 4 <= len {
+                unsafe {
+                    _mm_storeu_ps(ap.add(i), _mm_mul_ps(_mm_loadu_ps(ap.add(i)), sqa));
+                    _mm_storeu_ps(bp.add(i), _mm_mul_ps(_mm_loadu_ps(bp.add(i)), sqb));
+                }
+                i += 4;
+            }
+            while i < len {
+                a_coeffs[start + i] *= qa;
+                b_coeffs[start + i] *= qb;
+                i += 1;
+            }
         }
-        i += 8;
-    }
-    let sqa = _mm_set1_ps(qa);
-    let sqb = _mm_set1_ps(qb);
-    while i + 4 <= len {
-        unsafe {
-            let l = _mm_loadu_ps(ap.add(i));
-            let r = _mm_loadu_ps(bp.add(i));
-            _mm_storeu_ps(ap.add(i), _mm_mul_ps(_mm_sub_ps(l, r), sqa));
-            _mm_storeu_ps(bp.add(i), _mm_mul_ps(_mm_add_ps(l, r), sqb));
-        }
-        i += 4;
-    }
-    while i < len {
-        let (l, r) = (a[i], b[i]);
-        a[i] = (l - r) * qa;
-        b[i] = (l + r) * qb;
-        i += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn dequant_scale_avx2(a: &mut [f32], q: f32) {
+unsafe fn dequant_bands_mono_avx2(
+    coeffs: &mut [f32],
+    sf: &[i32],
+    quant_step: i32,
+    max_sf: i32,
+    sf_step: i32,
+    sfb: &[usize],
+    num_bands: usize,
+    subframe_len: usize,
+    quants: &[f32; QUANT_LEN],
+) {
     use std::arch::x86_64::*;
-    let len = a.len();
-    let ap = a.as_mut_ptr();
-    let vq = _mm256_set1_ps(q);
-    let mut i = 0usize;
-    while i + 8 <= len {
-        unsafe {
-            let v = _mm256_loadu_ps(ap.add(i));
-            _mm256_storeu_ps(ap.add(i), _mm256_mul_ps(v, vq));
+    for band in 0..num_bands {
+        let start = sfb[band];
+        let end = sfb[band + 1].min(subframe_len);
+        let exp = quant_step - (max_sf - sf[band]) * sf_step;
+        let q = quants
+            .get((exp - QUANT_MIN) as usize)
+            .copied()
+            .unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0));
+        let len = end - start;
+        let ap = unsafe { coeffs.as_mut_ptr().add(start) };
+        let vq = _mm256_set1_ps(q);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            unsafe {
+                _mm256_storeu_ps(ap.add(i), _mm256_mul_ps(_mm256_loadu_ps(ap.add(i)), vq));
+            }
+            i += 8;
         }
-        i += 8;
-    }
-    let sq = _mm_set1_ps(q);
-    while i + 4 <= len {
-        unsafe {
-            let v = _mm_loadu_ps(ap.add(i));
-            _mm_storeu_ps(ap.add(i), _mm_mul_ps(v, sq));
+        let sq = _mm_set1_ps(q);
+        while i + 4 <= len {
+            unsafe {
+                _mm_storeu_ps(ap.add(i), _mm_mul_ps(_mm_loadu_ps(ap.add(i)), sq));
+            }
+            i += 4;
         }
-        i += 4;
-    }
-    while i < len {
-        a[i] *= q;
-        i += 1;
+        while i < len {
+            coeffs[start + i] *= q;
+            i += 1;
+        }
     }
 }
 
@@ -945,6 +1023,14 @@ impl Rotations {
         if m < 2 {
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if m >= 8 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 + FMA runtime-checked above; `m` is a power of 2 >= 8.
+            unsafe {
+                butterflies_fused_avx2(&mut re[..m], &mut im[..m], &self.twiddle_re, &self.twiddle_im);
+            }
+            return;
+        }
         // Stage len=2: twiddle is (1, 0), no multiplies needed.
         for (r, i) in re[..m].chunks_exact_mut(2).zip(im[..m].chunks_exact_mut(2)) {
             let (r0, r1) = (r[0], r[1]);
@@ -990,14 +1076,6 @@ impl Rotations {
                 }
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        if m >= 16 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2 + FMA runtime-checked above; `m` is a power of 2 >= 16.
-            unsafe {
-                butterflies_from_16_avx2(&mut re[..m], &mut im[..m], &self.twiddle_re, &self.twiddle_im);
-            }
-            return;
-        }
         let mut len = 16;
         while len <= m {
             let half = len / 2;
@@ -1016,14 +1094,138 @@ impl Rotations {
     }
 }
 
+/// Fused AVX2+FMA forward DFT stages 0+1+2 in registers, followed by fused
+/// radix-4 stage pairs `(q, 2q)` and any remaining single radix-2 final stage.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn butterflies_from_16_avx2(re: &mut [f32], im: &mut [f32], twiddle_re: &[f32], twiddle_im: &[f32]) {
+unsafe fn butterflies_fused_avx2(re: &mut [f32], im: &mut [f32], twiddle_re: &[f32], twiddle_im: &[f32]) {
     use std::arch::x86_64::*;
     let m = re.len();
-    let mut len = 16usize;
-    while len <= m {
-        let half = len / 2;
+    let sign_odd = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
+    let sign_tr = _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0);
+    let sign_ti = _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0);
+    let sign_hi = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0);
+    let (w2_r, w2_i) = unsafe {
+        let lo_r = _mm_loadu_ps(twiddle_re.as_ptr().add(3));
+        let lo_i = _mm_loadu_ps(twiddle_im.as_ptr().add(3));
+        (
+            _mm256_xor_ps(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_r), lo_r), sign_hi),
+            _mm256_xor_ps(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo_i), lo_i), sign_hi),
+        )
+    };
+    let mut i = 0usize;
+    while i < m {
+        unsafe {
+            let rp = re.as_mut_ptr().add(i);
+            let ip = im.as_mut_ptr().add(i);
+            let mut r = _mm256_loadu_ps(rp);
+            let mut imv = _mm256_loadu_ps(ip);
+
+            // Stage 0 (half = 1, len = 2)
+            r = _mm256_add_ps(_mm256_moveldup_ps(r), _mm256_xor_ps(_mm256_movehdup_ps(r), sign_odd));
+            imv = _mm256_add_ps(_mm256_moveldup_ps(imv), _mm256_xor_ps(_mm256_movehdup_ps(imv), sign_odd));
+
+            // Stage 1 (half = 2, len = 4)
+            let ur1 = _mm256_shuffle_ps::<0x44>(r, r);
+            let ui1 = _mm256_shuffle_ps::<0x44>(imv, imv);
+            let vr1 = _mm256_shuffle_ps::<0xEE>(r, r);
+            let vi1 = _mm256_shuffle_ps::<0xEE>(imv, imv);
+            let vr_m = _mm256_blend_ps::<0xAA>(vr1, vi1);
+            let vi_m = _mm256_blend_ps::<0xAA>(vi1, vr1);
+            r = _mm256_add_ps(ur1, _mm256_xor_ps(vr_m, sign_tr));
+            imv = _mm256_add_ps(ui1, _mm256_xor_ps(vi_m, sign_ti));
+
+            // Stage 2 (half = 4, len = 8)
+            let ur2 = _mm256_permute2f128_ps::<0x00>(r, r);
+            let ui2 = _mm256_permute2f128_ps::<0x00>(imv, imv);
+            let hr2 = _mm256_permute2f128_ps::<0x11>(r, r);
+            let hi2 = _mm256_permute2f128_ps::<0x11>(imv, imv);
+            let tr2 = _mm256_fmsub_ps(hr2, w2_r, _mm256_mul_ps(hi2, w2_i));
+            let ti2 = _mm256_fmadd_ps(hr2, w2_i, _mm256_mul_ps(hi2, w2_r));
+            _mm256_storeu_ps(rp, _mm256_add_ps(ur2, tr2));
+            _mm256_storeu_ps(ip, _mm256_add_ps(ui2, ti2));
+        }
+        i += 8;
+    }
+
+    // Fused radix-4 pairs: (q, 2*q) starting at q = 8 (len = 16, 32), then (32, 64), ...
+    let mut q = 8usize;
+    while q * 4 <= m {
+        let q2 = q << 1;
+        let q3 = q2 + q;
+        let step = q << 2;
+        let w0_re = unsafe { twiddle_re.as_ptr().add(q - 1) };
+        let w0_im = unsafe { twiddle_im.as_ptr().add(q - 1) };
+        let w1_re = unsafe { twiddle_re.as_ptr().add(q2 - 1) };
+        let w1_im = unsafe { twiddle_im.as_ptr().add(q2 - 1) };
+        let mut base = 0usize;
+        while base < m {
+            let mut k = 0usize;
+            while k < q {
+                unsafe {
+                    let ar_p = re.as_mut_ptr().add(base + k);
+                    let ai_p = im.as_mut_ptr().add(base + k);
+                    let br_p = ar_p.add(q);
+                    let bi_p = ai_p.add(q);
+                    let cr_p = ar_p.add(q2);
+                    let ci_p = ai_p.add(q2);
+                    let dr_p = ar_p.add(q3);
+                    let di_p = ai_p.add(q3);
+
+                    let w0r = _mm256_loadu_ps(w0_re.add(k));
+                    let w0i = _mm256_loadu_ps(w0_im.add(k));
+
+                    let ar = _mm256_loadu_ps(ar_p);
+                    let ai = _mm256_loadu_ps(ai_p);
+                    let br = _mm256_loadu_ps(br_p);
+                    let bi = _mm256_loadu_ps(bi_p);
+                    let t0r = _mm256_fmsub_ps(br, w0r, _mm256_mul_ps(bi, w0i));
+                    let t0i = _mm256_fmadd_ps(br, w0i, _mm256_mul_ps(bi, w0r));
+                    let a1r = _mm256_add_ps(ar, t0r);
+                    let a1i = _mm256_add_ps(ai, t0i);
+                    let b1r = _mm256_sub_ps(ar, t0r);
+                    let b1i = _mm256_sub_ps(ai, t0i);
+
+                    let cr = _mm256_loadu_ps(cr_p);
+                    let ci = _mm256_loadu_ps(ci_p);
+                    let dr = _mm256_loadu_ps(dr_p);
+                    let di = _mm256_loadu_ps(di_p);
+                    let t1r = _mm256_fmsub_ps(dr, w0r, _mm256_mul_ps(di, w0i));
+                    let t1i = _mm256_fmadd_ps(dr, w0i, _mm256_mul_ps(di, w0r));
+                    let c1r = _mm256_add_ps(cr, t1r);
+                    let c1i = _mm256_add_ps(ci, t1i);
+                    let d1r = _mm256_sub_ps(cr, t1r);
+                    let d1i = _mm256_sub_ps(ci, t1i);
+
+                    let w1ar = _mm256_loadu_ps(w1_re.add(k));
+                    let w1ai = _mm256_loadu_ps(w1_im.add(k));
+                    let t2r = _mm256_fmsub_ps(c1r, w1ar, _mm256_mul_ps(c1i, w1ai));
+                    let t2i = _mm256_fmadd_ps(c1r, w1ai, _mm256_mul_ps(c1i, w1ar));
+                    _mm256_storeu_ps(ar_p, _mm256_add_ps(a1r, t2r));
+                    _mm256_storeu_ps(ai_p, _mm256_add_ps(a1i, t2i));
+                    _mm256_storeu_ps(cr_p, _mm256_sub_ps(a1r, t2r));
+                    _mm256_storeu_ps(ci_p, _mm256_sub_ps(a1i, t2i));
+
+                    let w1br = _mm256_loadu_ps(w1_re.add(k + q));
+                    let w1bi = _mm256_loadu_ps(w1_im.add(k + q));
+                    let t3r = _mm256_fmsub_ps(d1r, w1br, _mm256_mul_ps(d1i, w1bi));
+                    let t3i = _mm256_fmadd_ps(d1r, w1bi, _mm256_mul_ps(d1i, w1br));
+                    _mm256_storeu_ps(br_p, _mm256_add_ps(b1r, t3r));
+                    _mm256_storeu_ps(bi_p, _mm256_add_ps(b1i, t3i));
+                    _mm256_storeu_ps(dr_p, _mm256_sub_ps(b1r, t3r));
+                    _mm256_storeu_ps(di_p, _mm256_sub_ps(b1i, t3i));
+                }
+                k += 8;
+            }
+            base += step;
+        }
+        q <<= 2;
+    }
+
+    // Remaining single radix-2 final stage (when log2(m) is odd, e.g. m = 16, 64, 256).
+    if q < m {
+        let half = q;
+        let len = half << 1;
         let wr_ptr = unsafe { twiddle_re.as_ptr().add(half - 1) };
         let wi_ptr = unsafe { twiddle_im.as_ptr().add(half - 1) };
         let mut base = 0usize;
@@ -1033,8 +1235,8 @@ unsafe fn butterflies_from_16_avx2(re: &mut [f32], im: &mut [f32], twiddle_re: &
                 unsafe {
                     let ar_p = re.as_mut_ptr().add(base + k);
                     let ai_p = im.as_mut_ptr().add(base + k);
-                    let br_p = re.as_mut_ptr().add(base + k + half);
-                    let bi_p = im.as_mut_ptr().add(base + k + half);
+                    let br_p = ar_p.add(half);
+                    let bi_p = ai_p.add(half);
                     let cr = _mm256_loadu_ps(wr_ptr.add(k));
                     let ci = _mm256_loadu_ps(wi_ptr.add(k));
                     let br = _mm256_loadu_ps(br_p);
@@ -1052,7 +1254,6 @@ unsafe fn butterflies_from_16_avx2(re: &mut [f32], im: &mut [f32], twiddle_re: &
             }
             base += len;
         }
-        len <<= 1;
     }
 }
 
@@ -1581,9 +1782,9 @@ impl Decoder {
                 }
                 cur += 1;
             }
-            if b.overread() {
-                return Err(Error("vector coefficients"));
-            }
+        }
+        if b.overread() {
+            return Err(Error("vector coefficients"));
         }
         if cur < subframe_len {
             ch.coeffs[cur..subframe_len].fill(0.0);
@@ -1616,10 +1817,10 @@ impl Decoder {
                     let negative = !b.bit();
                     ch.coeffs[offset & mask] = if negative { -value } else { value } as f32;
                 }
-                if b.overread() {
-                    return Err(Error("run level coefficients"));
-                }
                 offset += 1;
+            }
+            if b.overread() {
+                return Err(Error("run level coefficients"));
             }
         }
         Ok(())
@@ -1629,13 +1830,14 @@ impl Decoder {
         let codes = codes();
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            let sf_offsets = self.sf_offsets[self.table_idx][self.ch[c].table_idx];
+            let sf_offsets = &self.sf_offsets[self.table_idx][self.ch[c].table_idx];
             let ch = &mut self.ch[c];
             let target = 1 - ch.scale_factor_idx;
             ch.scale_factors = target;
             if ch.reuse_sf {
-                let from = ch.saved_scale_factors[ch.scale_factor_idx];
-                for (sf, &offset) in ch.saved_scale_factors[target].iter_mut().zip(&sf_offsets).take(self.num_bands) {
+                let [sf0, sf1] = &mut ch.saved_scale_factors;
+                let (from, to) = if target == 1 { (&*sf0, sf1) } else { (&*sf1, sf0) };
+                for (sf, &offset) in to.iter_mut().zip(sf_offsets).take(self.num_bands) {
                     *sf = from[offset];
                 }
             }
@@ -1803,7 +2005,7 @@ impl Decoder {
         if transmit_coeffs {
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
-            let sfb = self.sfb_offsets[self.table_idx];
+            let sfb = &self.sfb_offsets[self.table_idx];
             let quants = quant_table();
             let band_quant = |ch: &Channel, band: usize| -> f32 {
                 let sf = ch.saved_scale_factors[ch.scale_factors][band];
@@ -1816,41 +2018,54 @@ impl Decoder {
             if self.transform && self.channels_for_cur_subframe == 2 {
                 // Fused stereo inverse channel transform + band dequantization in one pass.
                 const UNTRANSFORMED_SCALE: f32 = 181.0 / 128.0;
-                #[cfg(target_arch = "x86_64")]
-                let has_avx2 = is_x86_feature_detected!("avx2");
                 let [a, b] = &mut self.ch;
-                for band in 0..self.num_bands {
-                    let start = sfb[band];
-                    let end = sfb[band + 1].min(subframe_len);
-                    let qa = band_quant(a, band);
-                    let qb = band_quant(b, band);
-                    if self.transform_band[band] {
-                        #[cfg(target_arch = "x86_64")]
-                        if has_avx2 {
-                            // SAFETY: AVX2 checked above; `start..end` within `coeffs`.
-                            unsafe { dequant_stereo_ms_avx2(&mut a.coeffs[start..end], &mut b.coeffs[start..end], qa, qb) };
-                            continue;
-                        }
-                        for y in start..end {
-                            let (l, r) = (a.coeffs[y], b.coeffs[y]);
-                            a.coeffs[y] = (l - r) * qa;
-                            b.coeffs[y] = (l + r) * qb;
-                        }
-                    } else {
-                        let qa = qa * UNTRANSFORMED_SCALE;
-                        let qb = qb * UNTRANSFORMED_SCALE;
-                        #[cfg(target_arch = "x86_64")]
-                        if has_avx2 {
-                            // SAFETY: AVX2 checked above; `start..end` within `coeffs`.
-                            unsafe {
-                                dequant_scale_avx2(&mut a.coeffs[start..end], qa);
-                                dequant_scale_avx2(&mut b.coeffs[start..end], qb);
+                #[cfg(target_arch = "x86_64")]
+                let used_avx2 = if is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 checked once outside the band loop (single vzeroupper).
+                    unsafe {
+                        dequant_bands_stereo_avx2(
+                            &mut a.coeffs,
+                            &mut b.coeffs,
+                            &a.saved_scale_factors[a.scale_factors],
+                            &b.saved_scale_factors[b.scale_factors],
+                            a.quant_step,
+                            a.max_scale_factor,
+                            a.scale_factor_step,
+                            b.quant_step,
+                            b.max_scale_factor,
+                            b.scale_factor_step,
+                            sfb,
+                            &self.transform_band,
+                            self.num_bands,
+                            subframe_len,
+                            quants,
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let used_avx2 = false;
+                if !used_avx2 {
+                    for band in 0..self.num_bands {
+                        let start = sfb[band];
+                        let end = sfb[band + 1].min(subframe_len);
+                        let qa = band_quant(a, band);
+                        let qb = band_quant(b, band);
+                        if self.transform_band[band] {
+                            for y in start..end {
+                                let (l, r) = (a.coeffs[y], b.coeffs[y]);
+                                a.coeffs[y] = (l - r) * qa;
+                                b.coeffs[y] = (l + r) * qb;
                             }
-                            continue;
-                        }
-                        for y in start..end {
-                            a.coeffs[y] *= qa;
-                            b.coeffs[y] *= qb;
+                        } else {
+                            let qa = qa * UNTRANSFORMED_SCALE;
+                            let qb = qb * UNTRANSFORMED_SCALE;
+                            for y in start..end {
+                                a.coeffs[y] *= qa;
+                                b.coeffs[y] *= qb;
+                            }
                         }
                     }
                 }
@@ -1861,18 +2076,36 @@ impl Decoder {
                 let has_avx2 = is_x86_feature_detected!("avx2");
                 for i in 0..self.channels_for_cur_subframe {
                     let ch = &mut self.ch[self.channel_indexes[i]];
-                    for band in 0..self.num_bands {
-                        let start = sfb[band];
-                        let end = sfb[band + 1].min(subframe_len);
-                        let quant = band_quant(ch, band);
-                        #[cfg(target_arch = "x86_64")]
-                        if has_avx2 {
-                            // SAFETY: AVX2 checked above; `start..end` within `coeffs`.
-                            unsafe { dequant_scale_avx2(&mut ch.coeffs[start..end], quant) };
-                            continue;
+                    #[cfg(target_arch = "x86_64")]
+                    let used_avx2 = if has_avx2 {
+                        // SAFETY: AVX2 checked once outside the band loop (single vzeroupper).
+                        unsafe {
+                            dequant_bands_mono_avx2(
+                                &mut ch.coeffs,
+                                &ch.saved_scale_factors[ch.scale_factors],
+                                ch.quant_step,
+                                ch.max_scale_factor,
+                                ch.scale_factor_step,
+                                sfb,
+                                self.num_bands,
+                                subframe_len,
+                                quants,
+                            );
                         }
-                        for c in &mut ch.coeffs[start..end] {
-                            *c *= quant;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let used_avx2 = false;
+                    if !used_avx2 {
+                        for band in 0..self.num_bands {
+                            let start = sfb[band];
+                            let end = sfb[band + 1].min(subframe_len);
+                            let quant = band_quant(ch, band);
+                            for c in &mut ch.coeffs[start..end] {
+                                *c *= quant;
+                            }
                         }
                     }
                     imdct_half(&ch.coeffs[..subframe_len], &mut ch.out[at..at + subframe_len], scale);

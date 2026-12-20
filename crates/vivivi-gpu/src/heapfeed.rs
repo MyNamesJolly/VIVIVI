@@ -357,45 +357,87 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+struct TlsCounts {
+    vals: [u64; 2 * EVENTS + 6],
+    direct_writes: u64,
+    pending: u32,
+}
+
+impl TlsCounts {
+    #[inline]
+    fn flush(&mut self) {
+        for (i, v) in self.vals.iter_mut().enumerate() {
+            if *v != 0 {
+                COUNTS[i].fetch_add(*v, Ordering::Relaxed);
+                *v = 0;
+            }
+        }
+        if self.direct_writes != 0 {
+            DIRECT_COUNTS[0].fetch_add(self.direct_writes, Ordering::Relaxed);
+            self.direct_writes = 0;
+        }
+        self.pending = 0;
+    }
+}
+
+impl Drop for TlsCounts {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static TLS_COUNTS: std::cell::RefCell<TlsCounts> = const {
+        std::cell::RefCell::new(TlsCounts { vals: [0; 2 * EVENTS + 6], direct_writes: 0, pending: 0 })
+    };
+}
+
 #[inline]
 fn count(at: usize, n: u64) {
     if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
         return;
     }
     // Batch per-thread counter increments in TLS and flush every 512 calls to avoid
-    // cross-core atomic cache-line bounces on `COUNTS`.
-    use std::cell::RefCell;
-    struct TlsCounts {
-        vals: [u64; 2 * EVENTS + 6],
-        pending: u32,
-    }
-    impl Drop for TlsCounts {
-        fn drop(&mut self) {
-            for (i, v) in self.vals.iter_mut().enumerate() {
-                if *v != 0 {
-                    COUNTS[i].fetch_add(*v, Ordering::Relaxed);
-                    *v = 0;
-                }
-            }
-        }
-    }
-    thread_local! {
-        static TLS: RefCell<TlsCounts> = const {
-            RefCell::new(TlsCounts { vals: [0; 2 * EVENTS + 6], pending: 0 })
-        };
-    }
-    TLS.with(|cell| {
+    // cross-core atomic cache-line bounces on `COUNTS` and `DIRECT_COUNTS[0]`.
+    TLS_COUNTS.with(|cell| {
         let mut tls = cell.borrow_mut();
         tls.vals[at] += n;
         tls.pending += 1;
         if tls.pending >= 512 {
-            tls.pending = 0;
-            for (i, v) in tls.vals.iter_mut().enumerate() {
-                if *v != 0 {
-                    COUNTS[i].fetch_add(*v, Ordering::Relaxed);
-                    *v = 0;
-                }
-            }
+            tls.flush();
+        }
+    });
+}
+
+#[inline]
+fn count_event(event: Event, bytes: usize) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        return;
+    }
+    TLS_COUNTS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        tls.vals[2 * event as usize] += 1;
+        tls.vals[2 * event as usize + 1] += bytes as u64;
+        tls.pending += 1;
+        if tls.pending >= 512 {
+            tls.flush();
+        }
+    });
+}
+
+#[inline]
+fn count_direct_event(event: Event, bytes: usize) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        return;
+    }
+    TLS_COUNTS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        tls.vals[2 * event as usize] += 1;
+        tls.vals[2 * event as usize + 1] += bytes as u64;
+        tls.direct_writes += 1;
+        tls.pending += 1;
+        if tls.pending >= 512 {
+            tls.flush();
         }
     });
 }
@@ -984,7 +1026,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     // `VIVIVI_FEED_DIRECT`: into the mapping, without the feed's lock.
     if let Some(base) = direct() {
-        written_direct(address, end, event, base);
+        let (hs, he) = if stop != 0 {
+            (start, stop)
+        } else {
+            (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize)
+        };
+        written_direct(address, end, event, base, hs, he);
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -1001,7 +1048,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         if let Some(base) = direct() {
             drop(feed);
             drop(made);
-            written_direct(at, end, event, base);
+            let (hs, he) = if stop != 0 {
+                (start, stop)
+            } else {
+                (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize)
+            };
+            written_direct(at, end, event, base, hs, he);
             return;
         }
         let held = std::time::Instant::now();
@@ -1433,15 +1485,14 @@ impl std::ops::Deref for ShardedOwnGuard<'_> {
 static CARDS_OWN: ShardedCardsOwn = ShardedCardsOwn::new();
 
 /// The heap's bytes in stripes of 512 B from its start, stripe `i` locked by
-/// `STRIPES[i % STRIPE_COUNT]`, each padded to a 64-byte cache line (512 KiB
-/// static). Finer 512 B stripes avoid false collisions between small 48-92 B
-/// concurrent records.
-const STRIPE_COUNT: usize = 8192;
+/// `STRIPES[i % STRIPE_COUNT]`, each padded to a 64-byte cache line (1 MiB
+/// static, 8 MiB wrap).
+const STRIPE_COUNT: usize = 16384;
 const STRIPE_SHIFT: u32 = 9;
 static STRIPES: [PaddedStripeLock; STRIPE_COUNT] = [const { PaddedStripeLock::new() }; STRIPE_COUNT];
 
 /// Hierarchical coarse locks covering `2^COARSE_SHIFT = 64` consecutive 512 B
-/// stripes (32 KiB per lock, 128 locks = 8 KiB static in L1D) for large (`> 8 KiB`)
+/// stripes (32 KiB per lock, 256 locks = 16 KiB static in L1D) for large (`> 8 KiB`)
 /// writes in [`written_direct`].
 ///
 /// Protocol (Dekker exclusion with `SeqCst` ordering on both sides):
@@ -1450,11 +1501,11 @@ static STRIPES: [PaddedStripeLock; STRIPE_COUNT] = [const { PaddedStripeLock::ne
 ///   load (just an L1 `mov` on x86-64: zero extra `LOCK`/`XCHG` instructions!).
 ///   If non-zero, they release their stripe lock(s), sleep on `COARSE_LOCKS[c]`
 ///   via `WaitOnAddress` (exact waiter-bit-`2` wakeup), and retry.
-/// - Large writes (`> 8 KiB`, clamped to one 32 KiB coarse block) acquire a
-///   single `COARSE_LOCKS[c]` (`1 LOCK CMPXCHG`), wait until every covered
-///   `STRIPES[k]` reads `0` (plain L1 `mov` loads, zero `LOCK CMPXCHG`/`XCHG`),
-///   perform the entire chunk copy in one contiguous burst, and release
-///   `COARSE_LOCKS[c]` (`1 XCHG` WC drain + exact wakeup).
+/// - Large writes (`> 8 KiB`, 1 coarse 32 KiB block per chunk) acquire
+///   `COARSE_LOCKS[c]`, wait until every covered `STRIPES[k]` reads `0`
+///   (plain L1 `mov` loads, zero `LOCK CMPXCHG`/`XCHG`), perform the chunk copy
+///   in one `take_installed`, and release the coarse lock (`XCHG` WC drain +
+///   exact wakeup).
 const COARSE_SHIFT: u32 = 6;
 const COARSE_STRIPES: usize = 1 << COARSE_SHIFT;
 const COARSE_COUNT: usize = STRIPE_COUNT >> COARSE_SHIFT;
@@ -1478,6 +1529,7 @@ fn wait_stripe_zero(addr: &AtomicU32, total_held: &mut u64, total_wait_us: &mut 
 
 /// The locks of the stripes covering heap offsets `[a, b)` (`a < b`), as a set
 /// of [`STRIPE_COUNT`] bits: all of them for a range of that many stripes.
+#[cfg(test)]
 fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
     let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
     if last - first + 1 >= STRIPE_COUNT {
@@ -1492,6 +1544,7 @@ fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
 }
 
 /// The locks of a set from [`stripes`], in ascending order.
+#[cfg(test)]
 fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
     set.into_iter().enumerate().flat_map(|(w, mut bits)| {
         std::iter::from_fn(move || {
@@ -1509,32 +1562,18 @@ fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
 /// microseconds they waited for it.
 static DIRECT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// TLS-batched increment for `DIRECT_COUNTS[0]` (flushes every 512 calls and on thread exit),
-/// gated behind diagnostics / `VIVIVI_CARD_TIMES` so normal gameplay pays zero TLS/atomic cost.
+/// TLS-batched increment for `DIRECT_COUNTS[0]` (fused with `COUNTS` in `TLS_COUNTS`).
 #[inline]
 fn direct_count_write() {
     if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
         return;
     }
-    use std::cell::RefCell;
-    struct TlsDirectCount(u64);
-    impl Drop for TlsDirectCount {
-        fn drop(&mut self) {
-            if self.0 != 0 {
-                DIRECT_COUNTS[0].fetch_add(self.0, Ordering::Relaxed);
-                self.0 = 0;
-            }
-        }
-    }
-    thread_local! {
-        static TLS: RefCell<TlsDirectCount> = const { RefCell::new(TlsDirectCount(0)) };
-    }
-    TLS.with(|cell| {
+    TLS_COUNTS.with(|cell| {
         let mut tls = cell.borrow_mut();
-        tls.0 += 1;
-        if tls.0 >= 512 {
-            DIRECT_COUNTS[0].fetch_add(tls.0, Ordering::Relaxed);
-            tls.0 = 0;
+        tls.direct_writes += 1;
+        tls.pending += 1;
+        if tls.pending >= 512 {
+            tls.flush();
         }
     });
 }
@@ -1545,9 +1584,12 @@ fn direct_count_write() {
 /// `XCHG` unlock on x86-64, explicitly elsewhere), so the next writer of those
 /// bytes and every submission after the announcement find them whole.
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    direct_write_counted(base, a, b, true, write);
+}
+
+fn direct_write_counted(base: usize, a: usize, b: usize, count_write: bool, write: impl FnOnce(*mut u8)) {
     let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
-    // Fast path (~99% of writes): 1 or 2 stripes — avoids zeroing and scanning a
-    // 1024-byte `[u64; 128]` bitset and `[Option<StripeGuard>; 16]` on every write.
+    // Fast path (~99% of writes): 1 or 2 stripes.
     if first == last {
         let idx = first % STRIPE_COUNT;
         let c = idx >> COARSE_SHIFT;
@@ -1567,7 +1609,9 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
             waited.get_or_insert_with(std::time::Instant::now);
             drop(COARSE_LOCKS[c].lock());
         };
-        direct_count_write();
+        if count_write {
+            direct_count_write();
+        }
         if let Some(began) = waited {
             DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1616,7 +1660,9 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
                 }
             }
         };
-        direct_count_write();
+        if count_write {
+            direct_count_write();
+        }
         if let Some(began) = waited {
             DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1628,8 +1674,21 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
         drop(g0);
         return;
     }
-    let set = stripes(a, b);
-    let count: usize = set.iter().map(|w| w.count_ones() as usize).sum();
+    // Contiguous stripe range as 1 slice (or 2 disjoint ascending slices on wraparound)
+    // — avoids zeroing and scanning a 1 KiB `[u64; 128]` stack bitset.
+    let span = last - first + 1;
+    let (r0, r1) = if span >= STRIPE_COUNT {
+        (0..STRIPE_COUNT, 0..0)
+    } else {
+        let start_idx = first % STRIPE_COUNT;
+        let end_idx = last % STRIPE_COUNT;
+        if start_idx <= end_idx {
+            (start_idx..end_idx + 1, 0..0)
+        } else {
+            (0..end_idx + 1, start_idx..STRIPE_COUNT)
+        }
+    };
+    let count = r0.len() + r1.len();
     let mut inline: [Option<StripeGuard<'static>>; 16] = [const { None }; 16];
     let mut overflow: Vec<StripeGuard<'static>> = if count > inline.len() {
         Vec::with_capacity(count - inline.len())
@@ -1639,7 +1698,7 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let mut waited: Option<std::time::Instant> = None;
     let (inline, overflow) = loop {
         let mut inline_len = 0usize;
-        for i in stripe_order(set) {
+        for i in r0.clone().chain(r1.clone()) {
             let guard = match STRIPES[i].try_lock() {
                 Some(guard) => guard,
                 None => {
@@ -1656,13 +1715,19 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
         }
         let mut prev_c = usize::MAX;
         let mut blocked = None;
-        for i in stripe_order(set) {
-            let c = i >> COARSE_SHIFT;
-            if c != prev_c {
-                prev_c = c;
-                if COARSE_LOCKS[c].0.load(Ordering::SeqCst) != 0 {
-                    blocked = Some(c);
-                    break;
+        'coarse: for r in [&r0, &r1] {
+            if r.is_empty() {
+                continue;
+            }
+            let c_first = r.start >> COARSE_SHIFT;
+            let c_last = (r.end - 1) >> COARSE_SHIFT;
+            for c in c_first..=c_last {
+                if c != prev_c {
+                    prev_c = c;
+                    if COARSE_LOCKS[c].0.load(Ordering::SeqCst) != 0 {
+                        blocked = Some(c);
+                        break 'coarse;
+                    }
                 }
             }
         }
@@ -1678,7 +1743,9 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
             }
         }
     };
-    direct_count_write();
+    if count_write {
+        direct_count_write();
+    }
     if let Some(began) = waited {
         DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         DIRECT_COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1691,13 +1758,13 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
 }
 
 /// [`written`] with `VIVIVI_FEED_DIRECT`: title memory `[address, end)`, cut to
-/// the heap's range and without the card's own ranges, is written into the
-/// mapping at `base` under the stripes' locks, not the feed's; refused bytes
-/// are counted as there. With the check (diagnostics, `VIVIVI_HEAP_CHECK=1`)
-/// the feed's lock is taken all the same, for the model: the bytes go into the
-/// model and from there into the mapping, as [`Feed::write_mapped`] does.
-fn written_direct(address: usize, end: usize, event: Event, base: usize) {
-    let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+/// the heap's range `[hs, he)` and without the card's own ranges, is written
+/// into the mapping at `base` under the stripes' locks, not the feed's;
+/// refused bytes are counted as there. With the check (diagnostics,
+/// `VIVIVI_HEAP_CHECK=1`) the feed's lock is taken all the same, for the model:
+/// the bytes go into the model and from there into the mapping, as
+/// [`Feed::write_mapped`] does.
+fn written_direct(address: usize, end: usize, event: Event, base: usize, hs: usize, he: usize) {
     let (from, to) = (address.max(hs), end.min(he));
     if from >= to {
         return;
@@ -1708,28 +1775,28 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
     let mut kept = 0;
     for_each_outside(from, to, &own, |a, b| {
         kept += b - a;
-        count(2 * event as usize, 1);
-        count(2 * event as usize + 1, (b - a) as u64);
         #[cfg(feature = "diagnostics")]
         if let Some(Feed { model: Some(model), follow, flying, .. }) = checked.as_deref_mut() {
+            count_direct_event(event, b - a);
             let mut now = vec![0u8; b - a];
             take(a, now.as_mut_ptr(), b - a);
             let beside = &mut model[a - hs..b - hs];
             flying.met(a, beside, &now, event);
             beside.copy_from_slice(&now);
             // SAFETY: `[a, b)` lies in `[hs, he)`, inside the mapping, apart from `now`.
-            direct_write(base, a - hs, b - hs, |dst| unsafe { std::ptr::copy_nonoverlapping(now.as_ptr(), dst, b - a) });
+            direct_write_counted(base, a - hs, b - hs, false, |dst| unsafe { std::ptr::copy_nonoverlapping(now.as_ptr(), dst, b - a) });
             follow.stated(a, b, event, model, hs);
             return true;
         }
         #[cfg(feature = "diagnostics")]
         if verify_on() {
+            count_event(event, b - a);
             direct_verified(base, hs, a, b);
             return true;
         }
-        // Batch large writes (>8 KiB) under one hierarchical 32 KiB coarse lock
-        // per chunk: a 128 KiB page write does 4 `LOCK CMPXCHG` + 4 `XCHG` WC drains
-        // (instead of 256 of each) while keeping 512 B stripe granularity for small writes.
+        count_direct_event(event, b - a);
+        // Chunk large writes (>8 KiB) under 1 covering 32 KiB coarse lock per chunk
+        // while keeping 512 B stripe granularity for small writes.
         const CHUNK_THRESHOLD: usize = 8192;
         if b - a > CHUNK_THRESHOLD {
             let mut pos = a;
@@ -1739,14 +1806,13 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
                 let off = pos - hs;
                 let first_g = off >> STRIPE_SHIFT;
                 let last_g = (b - 1 - hs) >> STRIPE_SHIFT;
+                let span = last_g - first_g + 1;
                 let idx = first_g % STRIPE_COUNT;
                 let c = idx >> COARSE_SHIFT;
                 let in_coarse = idx & (COARSE_STRIPES - 1);
-                // Clamp so `idx..idx+count` stays strictly within one coarse block
-                // `[c * COARSE_STRIPES, (c + 1) * COARSE_STRIPES)` -> single lock, deadlock-free.
-                let count = (last_g - first_g + 1).min(COARSE_STRIPES - in_coarse);
-                let batch_bytes = (count << STRIPE_SHIFT) - (off & ((1 << STRIPE_SHIFT) - 1));
-                let chunk_end = pos.saturating_add(batch_bytes).min(b);
+                let count = span.min(COARSE_STRIPES - in_coarse);
+                let chunk_bytes = (count << STRIPE_SHIFT) - (off & ((1 << STRIPE_SHIFT) - 1));
+                let chunk_end = pos.saturating_add(chunk_bytes).min(b);
                 let coarse_guard = match COARSE_LOCKS[c].try_lock() {
                     Some(g) => g,
                     None => {
@@ -1769,14 +1835,13 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
                 drop(coarse_guard);
                 pos = chunk_end;
             }
-            direct_count_write();
             if total_held > 0 {
                 DIRECT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 DIRECT_COUNTS[2].fetch_add(total_wait_us, Ordering::Relaxed);
             }
         } else {
             // SAFETY: `fill()` installed the VEH handler before storing non-zero `DIRECT`.
-            direct_write(base, a - hs, b - hs, |dst| unsafe { take_installed(a, dst, b - a) });
+            direct_write_counted(base, a - hs, b - hs, false, |dst| unsafe { take_installed(a, dst, b - a) });
         }
         true
     });

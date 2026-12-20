@@ -254,9 +254,10 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let buf_barriers = readbacks::barriers(&buffer_copies);
     let list = last.record_behind(|list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
+        // The textures and readback shadow buffers are live (the runs and the work hold them).
+        crate::barriers::record_buffers_and_textures(list, &buf_barriers, &to);
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
