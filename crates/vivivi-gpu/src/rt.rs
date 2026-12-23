@@ -109,6 +109,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod opt;
+
 /// The pool's size, `VIVIVI_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -1116,6 +1118,9 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
+    if let Some(live) = opt::live_lean() {
+        return live;
+    }
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let (at, table, offsets, mut buffers, leases, spans, ranges) = {
         let m = map();
@@ -1697,6 +1702,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
+    if let Some((block, span)) = opt::kept_place(dest, need) {
+        return Some((block, span));
+    }
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         Some((_, range, _)) if need > range => {
@@ -2034,6 +2042,7 @@ pub(crate) fn decided() -> bool {
 
 /// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
 pub(crate) fn pool() -> Option<u64> {
+    opt::pool_asked();
     Some(made()?.copies.gpu)
 }
 
@@ -2046,6 +2055,9 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    if opt::said_here(opt::SAID_BOUND, hash) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2060,6 +2072,9 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
+    if !cfg!(feature = "diagnostics") && opt::said_here(opt::SAID_UNBUILT, hash) {
+        return;
+    }
     {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -2091,6 +2106,9 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
+    }
+    if let Some(v) = opt::windowed(at) {
+        return Some(v);
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
@@ -3210,6 +3228,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         l.noted_barrier();
+        l.note_rt_write();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier()]);
@@ -3411,8 +3430,11 @@ fn size_job(ready: &Ready, job: &mut Job) {
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    if !opt::prebuild_known(&inputs, &geometries, &mut job.info) {
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        opt::prebuild_asked(&job.info);
+    }
 }
 
 thread_local! {
@@ -3466,6 +3488,7 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    let _window = opt::window(at, 24);
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
     else {
@@ -3506,6 +3529,7 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    let _window = opt::window(g, 56);
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
@@ -3618,8 +3642,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        if !opt::prebuild_known(&inputs, &geometries, &mut info) {
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            opt::prebuild_asked(&info);
+        }
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -4241,6 +4268,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (job.array.clone(), false)
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
+                let triangles = opt::copied_triangles(triangles);
                 let own = (!want_cache)
                     .then(|| {
                         m.get(&job.dest)
@@ -4477,6 +4505,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
+    }
+    if !descs.is_empty() {
+        l.note_rt_write();
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -5891,6 +5922,13 @@ pub(crate) fn report(frames: f64) {
         lp(L_NO_GEOMETRY),
         lp(L_UNREADABLE),
         lp(L_TAKEN),
+    );
+    let [memo_answered, memo_missed, memo_evicted] = opt::memo_counts();
+    tracing::debug!(
+        memo_answered,
+        memo_missed,
+        memo_evicted,
+        "  host ray tracing: prebuild memo counts (VIVIVI_OPT_RT_PREBUILD_MEMO)"
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();

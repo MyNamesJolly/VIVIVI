@@ -18,6 +18,7 @@ mod model_times;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod occlusion;
 mod pieces;
 mod poolfix;
 mod poolfull;

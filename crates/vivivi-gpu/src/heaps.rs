@@ -101,6 +101,24 @@ fn spare_secs() -> u64 {
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+/// Idle hold TTL for standing PC-memory copy slab pools: 30s on <= 24 GiB RAM
+/// systems, 60s otherwise.
+pub(crate) fn idle_pool_ttl() -> std::time::Duration {
+    static TTL: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *TTL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let total = if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 {
+            memory.ullTotalPhys
+        } else {
+            0
+        };
+        let low_ram = (1..=(24u64 << 30)).contains(&total);
+        std::time::Duration::from_secs(if low_ram { 30 } else { 60 })
+    })
+}
+
 /// One take at a time makes a heap of a kind; the others short of room wait
 /// for it and cut from it (`VIVIVI_HEAP_ONE_MAKER=0`: each makes a heap of
 /// its own, as before). Measured on the boat's scene change, 9 Dec: loads

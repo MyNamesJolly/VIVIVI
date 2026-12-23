@@ -141,14 +141,38 @@ enum Key {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
+mod bounded_loops;
 mod loop_guard_break;
 
-struct Tree {
-    order: Vec<usize>,
-    idom: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) idom: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
+}
+
+impl Tree {
+    pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
+        dominates(&self.idom, a, b)
+    }
+}
+
+/// Whether block `a` dominates block `b` in the dominator tree `idom`.
+pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    if a == usize::MAX || b == usize::MAX || idom.get(b).copied().unwrap_or(usize::MAX) == usize::MAX {
+        return false;
+    }
+    loop {
+        if b == a {
+            return true;
+        }
+        let up = idom[b];
+        if up == usize::MAX || up == b {
+            return false;
+        }
+        b = up;
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -184,7 +208,7 @@ struct Learned {
     compares: Vec<(u8, V, V)>,
 }
 
-fn mask(bits: u32) -> u64 {
+pub(super) fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
 
@@ -693,6 +717,11 @@ impl Module {
         };
         let bits = self.int_bits(*ty)?;
         Some((bits, *x as u64 & mask(bits)))
+    }
+
+    /// The value of a 32-bit float constant, given directly or as a bitcast of an `i32` constant.
+    pub(super) fn float_k(&self, v: V) -> Option<f32> {
+        self.float_bits(v).map(f32::from_bits)
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -1654,7 +1683,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    pub(crate) fn drop_dead(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];

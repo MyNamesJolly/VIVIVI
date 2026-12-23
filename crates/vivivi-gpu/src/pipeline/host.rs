@@ -598,6 +598,107 @@ pub(crate) struct HostPipeline {
     /// [`Self::name`] as the lists that hold the pipeline share it
     /// (`crate::host::HostList::used_pipeline`), made at the first hold.
     pub(crate) shared_name: std::sync::OnceLock<std::sync::Arc<str>>,
+    /// Root parameter indices whose RS 1.1 data volatility is static-while-set
+    /// (or data-static), derived from the final root signature layout.
+    pub(crate) static_data_params: u64,
+    /// Root parameter indices bound to ray-tracing acceleration structure SRVs.
+    pub(crate) rtas_params: u64,
+}
+
+#[derive(Default)]
+struct ParamMasks {
+    data: u64,
+    rtas: u64,
+}
+
+impl ParamMasks {
+    fn mark(&mut self, param: u32, rtas: bool) {
+        let Some(bit) = 1u64.checked_shl(param) else { return };
+        self.data |= bit;
+        if rtas {
+            self.rtas |= bit;
+        }
+    }
+
+    fn mark_rtas(&mut self, param: u32) {
+        let Some(bit) = 1u64.checked_shl(param) else { return };
+        self.rtas |= bit;
+    }
+
+    fn root_descriptor(&mut self, param: u32, kind: D3D12_ROOT_PARAMETER_TYPE, flags: D3D12_ROOT_DESCRIPTOR_FLAGS) {
+        let static_data = match kind {
+            D3D12_ROOT_PARAMETER_TYPE_CBV | D3D12_ROOT_PARAMETER_TYPE_SRV => {
+                flags & D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE == D3D12_ROOT_DESCRIPTOR_FLAG_NONE
+            }
+            D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                let explicit = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC
+                    | D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                flags & explicit != D3D12_ROOT_DESCRIPTOR_FLAG_NONE
+            }
+            _ => false,
+        };
+        if static_data {
+            self.mark(param, false);
+        }
+    }
+
+    fn table(&mut self, param: u32, kind: D3D12_DESCRIPTOR_RANGE_TYPE, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) {
+        let static_data = match kind {
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV | D3D12_DESCRIPTOR_RANGE_TYPE_CBV => {
+                flags & D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE == D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+            }
+            D3D12_DESCRIPTOR_RANGE_TYPE_UAV => {
+                let explicit = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                flags & explicit != D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+            }
+            _ => false,
+        };
+        if static_data {
+            self.mark(param, false);
+        }
+    }
+}
+
+fn mark_stage_rtas(masks: &mut ParamMasks, stages: &[Stage]) {
+    for s in stages {
+        for &(slot, param) in &s.root_srvs {
+            if vivivi_shader::emit::sites::is_rtas_slot(slot) {
+                masks.mark_rtas(param);
+            }
+        }
+    }
+}
+
+fn derive_static_param_masks(stages: &[Stage], params: &[D3D12_ROOT_PARAMETER1]) -> (u64, u64) {
+    let mut masks = ParamMasks::default();
+    for (idx, p) in params.iter().enumerate() {
+        let param = idx as u32;
+        match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_CBV
+            | D3D12_ROOT_PARAMETER_TYPE_SRV
+            | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                // SAFETY: union arm matches ParameterType.
+                let flags = unsafe { p.Anonymous.Descriptor.Flags };
+                masks.root_descriptor(param, p.ParameterType, flags);
+            }
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                // SAFETY: union arm matches ParameterType and descriptor range slice is live.
+                let dt = unsafe { p.Anonymous.DescriptorTable };
+                if !dt.pDescriptorRanges.is_null() && dt.NumDescriptorRanges > 0 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(dt.pDescriptorRanges, dt.NumDescriptorRanges as usize)
+                    };
+                    for r in slice {
+                        masks.table(param, r.RangeType, r.Flags);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    mark_stage_rtas(&mut masks, stages);
+    (masks.data, masks.rtas)
 }
 
 impl HostPipeline {
@@ -826,6 +927,7 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
+        let (static_data_params, rtas_params) = derive_static_param_masks(&bound, &params);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
@@ -890,6 +992,8 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: std::sync::OnceLock::new(),
                 shared_name: std::sync::OnceLock::new(),
+                static_data_params,
+                rtas_params,
             });
         }
         let Some(g) = g else {
@@ -955,6 +1059,8 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: std::sync::OnceLock::new(),
                 shared_name: std::sync::OnceLock::new(),
+                static_data_params,
+                rtas_params,
             });
         }
 
@@ -1088,6 +1194,8 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
                 group_base: std::sync::OnceLock::new(),
                 shared_name: std::sync::OnceLock::new(),
+                static_data_params,
+                rtas_params,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

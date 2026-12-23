@@ -8,13 +8,8 @@
 
 use std::collections::HashSet;
 
+use super::bounded_loops::BoundedLoop;
 use super::*;
-
-struct NaturalLoop {
-    header: usize,
-    in_loop: Vec<bool>,
-    size: usize,
-}
 
 #[derive(Clone, Copy)]
 struct GuardEdge {
@@ -82,20 +77,8 @@ fn immediate_dominators(order: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
     }
 }
 
-fn idom_dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
-    if a == usize::MAX || b == usize::MAX || idom.get(b).copied().unwrap_or(usize::MAX) == usize::MAX {
-        return false;
-    }
-    loop {
-        if b == a {
-            return true;
-        }
-        let up = idom[b];
-        if up == usize::MAX || up == b {
-            return false;
-        }
-        b = up;
-    }
+fn idom_dominates(idom: &[usize], a: usize, b: usize) -> bool {
+    dominates(idom, a, b)
 }
 
 impl Module {
@@ -144,93 +127,6 @@ impl Module {
         changed
     }
 
-    fn is_reducible_cfg(&self, tree: &Tree) -> bool {
-        let n = self.blocks.len();
-        let mut color = vec![0u8; n];
-        let mut stack: Vec<(usize, usize)> = Vec::new();
-        for &start in &tree.order {
-            if color[start] != 0 {
-                continue;
-            }
-            color[start] = 1;
-            stack.push((start, 0));
-            while let Some((b, idx)) = stack.last_mut() {
-                let u = *b;
-                let succs = successors(self.blocks[u].term);
-                if *idx < succs.len() {
-                    let v = succs[*idx];
-                    *idx += 1;
-                    if idom_dominates(&tree.idom, v, u) {
-                        continue;
-                    }
-                    match color[v] {
-                        0 => {
-                            color[v] = 1;
-                            stack.push((v, 0));
-                        }
-                        1 => return false,
-                        _ => {}
-                    }
-                } else {
-                    color[u] = 2;
-                    stack.pop();
-                }
-            }
-        }
-        true
-    }
-
-    fn build_def_block(&self) -> Vec<usize> {
-        let mut def_block = vec![usize::MAX; self.insts.len()];
-        for (b, blk) in self.blocks.iter().enumerate() {
-            for &id in blk.phis.iter().chain(&blk.body) {
-                def_block[id as usize] = b;
-            }
-        }
-        def_block
-    }
-
-    fn collect_natural_loops(&self, tree: &Tree) -> Vec<NaturalLoop> {
-        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &b in &tree.order {
-            for &s in successors(self.blocks[b].term).iter() {
-                if idom_dominates(&tree.idom, s, b) {
-                    let v = latches_by_header.entry(s).or_default();
-                    if !v.contains(&b) {
-                        v.push(b);
-                    }
-                }
-            }
-        }
-        let n_blocks = self.blocks.len();
-        let mut loops: Vec<NaturalLoop> = Vec::with_capacity(latches_by_header.len());
-        let mut headers: Vec<usize> = latches_by_header.keys().copied().collect();
-        headers.sort_unstable();
-        for header in headers {
-            let latches = latches_by_header.remove(&header).unwrap();
-            let mut in_loop = vec![false; n_blocks];
-            in_loop[header] = true;
-            let mut work = Vec::new();
-            for &latch in &latches {
-                if !in_loop[latch] {
-                    in_loop[latch] = true;
-                    work.push(latch);
-                }
-            }
-            while let Some(b) = work.pop() {
-                for &p in &tree.preds[b] {
-                    if !in_loop[p] {
-                        in_loop[p] = true;
-                        work.push(p);
-                    }
-                }
-            }
-            let size = in_loop.iter().filter(|&&x| x).count();
-            loops.push(NaturalLoop { header, in_loop, size });
-        }
-        loops
-    }
-
     fn call_args(&self, v: V, name: &str) -> Option<&[V]> {
         let V::Inst(id) = v else {
             return None;
@@ -272,8 +168,8 @@ impl Module {
     fn break_guarded_loop(
         &mut self,
         tree: &Tree,
-        loops: &[NaturalLoop],
-        lp: &NaturalLoop,
+        loops: &[BoundedLoop],
+        lp: &BoundedLoop,
         owned: &[GuardEdge],
         cut: &HashSet<(usize, usize)>,
         abort: &[bool],
@@ -470,7 +366,7 @@ impl Module {
     fn exit_fallback(
         &self,
         pid: u32,
-        lp: &NaturalLoop,
+        lp: &BoundedLoop,
         exits: &[usize],
         after: &Tree,
         def_block: &[usize],

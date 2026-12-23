@@ -209,6 +209,7 @@ pub fn run(
         vivivi_hle::water_order::install(&hash, image.base(), img_size);
     }
     crate::title_opt::install(&hash, image.base(), image.info());
+    crate::occlusion::install(&hash, image.base(), image.info());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());

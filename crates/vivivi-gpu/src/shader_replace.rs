@@ -218,6 +218,14 @@ pub(crate) fn digest() -> String {
     hash.finalize().to_hex()[..32].to_owned()
 }
 
+/// `VIVIVI_SHADER_REPLACE=0` (or `off`/`false`/`no`): whether shader
+/// replacements were explicitly disabled by the environment.
+pub(crate) fn switched_off() -> bool {
+    std::env::var("VIVIVI_SHADER_REPLACE").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// The replacements' folder: `VIVIVI_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.

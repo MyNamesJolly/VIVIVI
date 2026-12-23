@@ -142,6 +142,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Standing PC-memory slab piece (`crate::copyslab`), returned on drop.
+    slab: Option<crate::copyslab::Slab>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1477,6 +1479,9 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(slab) = self.slab.take() {
+            crate::copyslab::give_back(slab);
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -1729,6 +1734,15 @@ pub(crate) fn memory_line() {
     tracing::info!(
         "  placed views' shapes {shapes} of {shapes_most}; views table {entries} entries ({} MB of room for {room},          {free} free for reuse), {ownerless} of them views without a resource (at most {cap}, VIVIVI_OWNERLESS_VIEWS)",
         (room * entry_bytes) >> 20,
+    );
+    let (slab_heaps, slab_bytes, slab_bound_bytes, slab_live_or_pending, slab_released) = crate::copyslab::summary();
+    tracing::info!(
+        slab_heaps,
+        slab_mb = slab_bytes >> 20,
+        slab_bound_mb = slab_bound_bytes >> 20,
+        slab_live_or_pending,
+        slab_released,
+        "  copy slabs: standing PC heaps"
     );
 }
 
@@ -2010,6 +2024,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -2283,6 +2298,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        if self.offset_in(address).is_some() {
+            list.note_root_data_write(self.gpu(address), len);
+        }
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
@@ -4649,6 +4667,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        // `VIVIVI_ONE_MAKER`: deduplicate concurrent copy creation for the same
+        // buffer across recording threads (`Plan::Fed` has its own lock).
+        let _maker = if matches!(plan, Plan::Fed(..)) {
+            None
+        } else {
+            let object = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+            match crate::copyslab::turn(key.0, seen.end, object, seen.in_class) {
+                crate::copyslab::Turn::Make(guard) => guard,
+                crate::copyslab::Turn::Waited => continue 'ask,
+            }
+        };
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
@@ -4795,6 +4824,11 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
+    if size < CARD_LEAST
+        && let Some(slab) = crate::copyslab::take(size)
+    {
+        return Some(slab_copy(start, len, slab));
+    }
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
@@ -4826,6 +4860,18 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     shadow.card = card;
     Some(shadow)
+}
+
+fn slab_copy(start: u64, len: u64, slab: crate::copyslab::Slab) -> Shadow {
+    let buffer = slab.resource().clone();
+    let data = slab.data();
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
+    // SAFETY: a live placed buffer from our standing slab heap.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    SMALL[0].fetch_add(1, Ordering::Relaxed);
+    shadow.slab = Some(slab);
+    shadow
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the

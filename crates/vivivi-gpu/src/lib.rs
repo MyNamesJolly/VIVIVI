@@ -69,6 +69,7 @@ pub mod capture;
 pub mod console;
 pub mod antilag;
 pub mod copyback;
+mod copyslab;
 mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod constcheck;

@@ -787,6 +787,7 @@ fn sweep() {
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
     crate::rt::trim_cache();
+    crate::copyslab::warm();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2358,6 +2359,13 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
+    /// Bumped when this list records a ray-tracing structure write (`note_rt_write`),
+    /// so v2 bind dedup re-emits RTAS root SRV parameters without losing non-RT state.
+    rt_write_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic log id + written GPU VA ranges for in-list root CBV invalidation.
+    root_data_log: std::sync::atomic::AtomicU64,
+    root_data_len: std::sync::atomic::AtomicU64,
+    root_data_writes: Mutex<Vec<(u64, u64)>>,
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
@@ -6844,6 +6852,10 @@ impl Host {
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                rt_write_epoch: std::sync::atomic::AtomicU64::new(0),
+                root_data_log: std::sync::atomic::AtomicU64::new(HostList::next_root_data_log()),
+                root_data_len: std::sync::atomic::AtomicU64::new(0),
+                root_data_writes: Mutex::default(),
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
@@ -11666,6 +11678,7 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.forget_root_data_writes();
         {
             // SAFETY: reset/clear runs with exclusive ownership of the list.
             let scratch = unsafe { self.scratch.as_mut() };
@@ -11741,6 +11754,7 @@ impl HostList {
         if !notes.is_empty() {
             notes.clear();
         }
+        self.forget_root_data_writes();
         let scratch = self.scratch.get_mut();
         (scratch.current, scratch.used) = (0, 0);
         if !scratch.chunks.is_empty() {
@@ -11829,6 +11843,44 @@ impl HostList {
     /// (`crate::draw`'s `Seen`).
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
+    }
+
+    /// Notes that this list recorded a ray-tracing acceleration structure write.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write_epoch.fetch_add(1, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn rt_write_epoch(&self) -> u64 {
+        self.rt_write_epoch.load(Ordering::Relaxed)
+    }
+
+    fn next_root_data_log() -> u64 {
+        static LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        LOGS.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn note_root_data_write(&self, from: u64, len: u64) {
+        let mut writes = self.root_data_writes.lock().unwrap_or_else(|e| e.into_inner());
+        writes.push((from, len));
+        self.root_data_len.store(writes.len() as u64, Ordering::Release);
+    }
+
+    pub(crate) fn root_data_epoch(&self) -> (u64, u64) {
+        (self.root_data_log.load(Ordering::Acquire), self.root_data_len.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn with_root_data_writes<R>(&self, f: impl FnOnce(u64, &[(u64, u64)]) -> R) -> R {
+        let writes = self.root_data_writes.lock().unwrap_or_else(|e| e.into_inner());
+        f(self.root_data_log.load(Ordering::Acquire), &writes)
+    }
+
+    fn forget_root_data_writes(&self) {
+        let mut writes = self.root_data_writes.lock().unwrap_or_else(|e| e.into_inner());
+        writes.clear();
+        self.root_data_len.store(0, Ordering::Release);
+        self.root_data_log.store(Self::next_root_data_log(), Ordering::Release);
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:

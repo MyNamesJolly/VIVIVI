@@ -377,6 +377,7 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        m.pixel = pixel;
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -837,6 +838,38 @@ impl Shader {
         }
         if passes != 0 {
             self.m.optimise(passes);
+            if super::bounded_loops_on()
+                && passes & (super::bitcode::opt::FOLD | super::bitcode::opt::DEAD)
+                    == (super::bitcode::opt::FOLD | super::bitcode::opt::DEAD)
+                && !super::LIMIT_KEPT.contains(&super::by_hash::current_hash())
+            {
+                self.m.allow_byte_loop = self.mesh.is_some() && super::lower::mesh_counts_exact();
+                let stripped = self.m.strip_bounded_loop_guards();
+                self.m.allow_byte_loop = false;
+                if stripped {
+                    self.m.optimise(passes);
+                }
+            }
+            if super::shader_structural_on() {
+                if self.m.sink_t253_shifts() > 0 && passes & super::bitcode::opt::DEAD != 0 {
+                    self.m.drop_dead();
+                }
+                if passes & super::bitcode::opt::DEAD != 0
+                    && self.mesh.is_none()
+                    && !self.pixel
+                    && self.geometry.is_none()
+                    && self.threads.is_some()
+                    && self.lds_dwords > 0
+                {
+                    let new_lds = self.m.strip_dead_lds(self.lds_dwords);
+                    if new_lds != self.lds_dwords {
+                        self.lds_dwords = new_lds;
+                        if new_lds == 0 {
+                            self.lds = None;
+                        }
+                    }
+                }
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

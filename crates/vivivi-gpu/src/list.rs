@@ -3113,6 +3113,7 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+pub(crate) mod v2_bind;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`VIVIVI_DEFER_LISTS=1`/`auto`).

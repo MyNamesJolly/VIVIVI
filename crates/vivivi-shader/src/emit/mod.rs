@@ -140,6 +140,31 @@ pub fn loop_guard_break_on() -> bool {
     })
 }
 
+/// `VIVIVI_BOUNDED_LOOPS` (default ON unless `0`/`off`/`false`): strips
+/// synthetic per-loop `LOOP_LIMIT` guards from provably bounded single-latch
+/// natural loops (`bitcode::opt::bounded_loops`). Skipped for [`LIMIT_KEPT`]
+/// hashes so RDNA 2 does not duplicate loops.
+pub fn bounded_loops_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_BOUNDED_LOOPS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// `VIVIVI_SHADER_STRUCTURAL` (default ON unless `0`/`off`/`false`): enables
+/// zero-CPU-tax structural DXIL bitcode passes (`sink_t253_shifts` and
+/// `strip_dead_lds` in `bitcode::structural`).
+pub fn shader_structural_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_SHADER_STRUCTURAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};

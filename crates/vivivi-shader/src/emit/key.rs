@@ -62,6 +62,10 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("tile_balance_clamp", 1),
     // `VIVIVI_LOOP_GUARD_BREAK`.
     ("loop_guard_break", 1),
+    // `VIVIVI_BOUNDED_LOOPS`.
+    ("bounded_loops", 1),
+    // `VIVIVI_SHADER_STRUCTURAL`.
+    ("shader_structural", 1),
     // `VIVIVI_ROUNDED_POINT_SAMPLES`.
     ("rounded_point_samples", 1),
     // `VIVIVI_CUBE_ARRAYS`.
@@ -85,6 +89,8 @@ fn takes(name: &str) -> bool {
         "interp_high_half" => super::interphigh::interp_high_half() == super::interphigh::InterpHigh::Live,
         "tile_balance_clamp" => super::tile_balance::clamp_on(),
         "loop_guard_break" => super::loop_guard_break_on(),
+        "bounded_loops" => super::bounded_loops_on(),
+        "shader_structural" => super::shader_structural_on(),
         "rounded_point_samples" => super::by_hash::rounded_point_samples_key(),
         "cube_arrays" => super::by_hash::cube_arrays_key(),
         "shadow_atlas_layout" => super::by_hash::shadow_atlas_layout_key(),

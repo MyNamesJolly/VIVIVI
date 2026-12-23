@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 pub mod opt;
 mod pairs;
+mod structural;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -224,8 +225,12 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// Abort blocks no lane reaches (`lower`'s `never_block`): see `opt`'s `limit_leaves`.
     pub(crate) never_taken: Vec<usize>,
-    /// `LOOP_LIMIT` guard comparisons (`count_iteration`), consumed by `break_loop_guard_aborts`.
+    /// `LOOP_LIMIT` guard comparisons (`count_iteration`), consumed by `bounded_loops` and `break_loop_guard_aborts`.
     pub(crate) loop_limit_guards: Vec<u32>,
+    /// True for pixel shaders (used by `bounded_loops` to exclude helper-lane `WaveReadLaneFirst` waterfalls).
+    pub(crate) pixel: bool,
+    /// True when byte-bounded mesh-count loops may strip `LOOP_LIMIT` guards (`bounded_loops`).
+    pub(crate) allow_byte_loop: bool,
 }
 
 impl Module {
@@ -546,6 +551,27 @@ impl Module {
     pub(crate) fn mark_loop_limit_guard(&mut self, cond: V) {
         if let V::Inst(i) = cond {
             self.loop_limit_guards.push(i);
+        }
+    }
+
+    /// Replaces every use of `old` across all instructions, phis, and terminators.
+    pub(crate) fn replace_uses(&mut self, old: V, new: V) {
+        if old == new {
+            return;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| {
+                if *v == old {
+                    *v = new;
+                }
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(cond, _, _)) = &mut blk.term
+                && *cond == old
+            {
+                *cond = new;
+            }
         }
     }
 
