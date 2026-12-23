@@ -86,6 +86,10 @@ pub(crate) struct Pending {
     /// Its place among the listed graphics pipelines in the title's order
     /// of creation ([`LISTED_ORDER`]), `usize::MAX` if none.
     listed_at: AtomicUsize,
+    /// Part of the title's culling chain (`crate::cullfirst::of_container`).
+    cull: bool,
+    /// Draws the title's shadows (`crate::cullfirst::shadow_container`).
+    shadow: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -106,6 +110,8 @@ impl Pending {
 
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let cull = shaders.iter().any(|s| crate::cullfirst::of_container(s.stage, &s.container));
+        let shadow = shaders.iter().any(|s| crate::cullfirst::shadow_container(&s.container));
         Pending {
             shaders,
             graphics,
@@ -124,6 +130,8 @@ impl Pending {
             fill: AtomicBool::new(false),
             filled: AtomicBool::new(false),
             listed_at: AtomicUsize::new(usize::MAX),
+            cull,
+            shadow,
         }
     }
 
@@ -149,6 +157,8 @@ impl Pending {
             fill: AtomicBool::new(false),
             filled: AtomicBool::new(false),
             listed_at: AtomicUsize::new(usize::MAX),
+            cull: base.cull,
+            shadow: base.shadow,
         }
     }
 
@@ -306,11 +316,15 @@ impl Pending {
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
-    /// results are read by later passes and frames, and the title's
-    /// decoration bake draws its characters' skin once, while it loads.
+    /// results are read by later passes and frames, the title's
+    /// decoration bake draws its characters' skin once, while it loads,
+    /// its culling chain feeds indirect draws (`crate::cullfirst::on`),
+    /// and shadow draws feed cached cascades (`crate::cullfirst::shadow_wait`).
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || (self.cull && crate::cullfirst::on())
+            || (self.shadow && crate::cullfirst::shadow_wait())
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -1266,7 +1280,8 @@ fn queue(p: &Arc<Pending>) {
     if p.deferred.load(Ordering::Relaxed) && p.base.is_none() {
         return;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+    let skip = super::skipped_shader(&p.shaders).is_some() && !(p.cull && crate::cullfirst::on());
+    if !skip && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
 }
@@ -1541,7 +1556,11 @@ fn listed() {
 /// Whether the programs of a listed pipeline with `shaders` are translated
 /// first ([`listed`]): not those of one skipped or left out, never made.
 fn translated_first(shaders: &[Arc<Shader>]) -> bool {
-    !shaders.is_empty() && super::skipped_shader(shaders).is_none() && left_out(shaders).is_none()
+    let cull = crate::cullfirst::on()
+        && shaders.iter().any(|s| crate::cullfirst::of_container(s.stage, &s.container));
+    !shaders.is_empty()
+        && (super::skipped_shader(shaders).is_none() || cull)
+        && left_out(shaders).is_none()
 }
 
 /// Translations in the queue's lane and not made yet, and when the first

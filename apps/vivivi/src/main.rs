@@ -11,6 +11,7 @@ mod discord;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod jobpool;
 mod joinwake;
 mod mips;
 mod model_times;
@@ -18,9 +19,12 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod poolfix;
+mod poolfull;
 mod run;
 mod shader;
 mod subrender;
+mod title_opt;
 mod translate;
 mod ziplogs;
 

@@ -655,6 +655,8 @@ struct Lower<'a> {
     /// Block writing each value.
     def_block: &'a HashMap<Value, usize>,
     /// IR block being lowered.
+    /// `by_hash::SHADOW_ATLAS_LAYOUT`: rewrite shadow-atlas packing/unpacking to `value << 2 | class`.
+    shadow_atlas: bool,
     cur_ir: usize,
     /// The console instruction being lowered: its block and index there.
     cur_site: (usize, usize),
@@ -2672,6 +2674,26 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+thread_local! {
+    /// Whether raw buffer loads guard their offset/index in inactive lanes (`by_hash::IDLE_RAW_LOADS`).
+    static IDLE_RAW_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_idle_raw_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IDLE_RAW_LOADS.set(self.0);
+        }
+    }
+    let _r = Restore(IDLE_RAW_LOADS.replace(on));
+    f()
+}
+
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3835,7 +3857,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -4244,6 +4266,7 @@ impl<'a> Lower<'a> {
             ballots: HashMap::default(),
             balloting: HashSet::default(),
             def_block: &fixed.def_block,
+            shadow_atlas: super::by_hash::current_lowering().shadow_atlas,
             cur_ir: 0,
             cur_site: (0, 0),
             made_of,
@@ -8637,7 +8660,7 @@ impl<'a> Lower<'a> {
                 return None;
             }
             let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            if bytes % 4 != 0 || bytes / 4 >= super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4 {
                 return None;
             }
             out.push((bytes, constant(data.get(e)?)?));
@@ -9597,6 +9620,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for bytes past the title's
+            // view; for programs in `by_hash::BOUNDED_SCALAR_READS` (mirror
+            // makeup decoration blur, larp #3261), a computed-offset read takes
+            // its entry as a slot alone so D3D12 enforces the view's bounds.
+            if super::by_hash::current_lowering().bounded_scalar_reads && !matches!(addr, V::Const(_)) {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -10348,10 +10378,14 @@ impl<'a> Lower<'a> {
         // branch each on its own, and a group barrier in its region would wait for waves that
         // never enter it, as [`super::widen`] says)
         let wave = if self.x.native.wave64 { 64 } else { 32 };
+        // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes on what
+        // wave-wide widening makes of such a program, whereas the per-lane
+        // `NonUniformResourceIndex` form compiles and runs cleanly on RDNA 2/3/4.
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
@@ -12372,8 +12406,155 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Add, n, b)
                 }
             }
-            _ => return super::sem::integer(self, inst, name),
+            _ => {
+                if name == "v_and_b32"
+                    && self.shadow_atlas_read_kind(self.cur_ir, self.cur_inst) == Some(true)
+                {
+                    let b = self.src(inst, 1)?;
+                    let k2 = self.s.m.i32(2);
+                    let k63 = self.s.m.i32(63);
+                    let shifted = self.s.m.bin(c, Bin::LShr, b, k2);
+                    return Ok(self.s.m.bin(c, Bin::And, shifted, k63));
+                }
+                if name == "v_lshl_or_b32"
+                    && self.shadow_atlas_write_match(self.cur_ir, self.cur_inst)
+                {
+                    let a = self.src(inst, 0)?;
+                    let d = self.src(inst, 2)?;
+                    let k2 = self.s.m.i32(2);
+                    let k3 = self.s.m.i32(3);
+                    let cls = self.s.m.bin(c, Bin::And, a, k3);
+                    let shifted = self.s.m.bin(c, Bin::Shl, d, k2);
+                    return Ok(self.s.m.bin(c, Bin::Or, shifted, cls));
+                }
+                if name == "v_bfe_u32"
+                    && self.shadow_atlas_read_kind(self.cur_ir, self.cur_inst) == Some(false)
+                {
+                    let a = self.src(inst, 0)?;
+                    let k3 = self.s.m.i32(3);
+                    return Ok(self.s.m.bin(c, Bin::And, a, k3));
+                }
+                return super::sem::integer(self, inst, name);
+            }
         })
+    }
+
+    /// Detects the contiguous shadow-atlas unpack pair
+    /// `(v_and_b32 val, 63, byte; v_bfe_u32 cls, byte, 6, 2)` reading the same
+    /// IR byte value: `Some(true)` on `v_and_b32`, `Some(false)` on `v_bfe_u32`.
+    fn shadow_atlas_read_kind(&self, b: usize, i: usize) -> Option<bool> {
+        if !self.shadow_atlas {
+            return None;
+        }
+        let insts = &self.x.p.blocks.get(b)?.insts;
+        let cur = insts.get(i)?;
+        let and63_src = |inst: &Inst| -> Option<Value> {
+            if inst.name() != "v_and_b32" {
+                return None;
+            }
+            let Fields::Valu(v) = &inst.fields else { return None };
+            let (Some(&Operand::Const(k)), Some(&Operand::Vector { reg, .. })) =
+                (v.src.first(), v.src.get(1))
+            else {
+                return None;
+            };
+            (crate::resource::inline(k) == Some(63))
+                .then(|| inst.read(Reg::V(reg)))
+                .flatten()
+        };
+        let bfe62_src = |inst: &Inst| -> Option<Value> {
+            if inst.name() != "v_bfe_u32" {
+                return None;
+            }
+            let Fields::Valu(v) = &inst.fields else { return None };
+            let (Some(&Operand::Vector { reg, .. }), Some(&Operand::Const(o)), Some(&Operand::Const(w))) =
+                (v.src.first(), v.src.get(1), v.src.get(2))
+            else {
+                return None;
+            };
+            (crate::resource::inline(o) == Some(6) && crate::resource::inline(w) == Some(2))
+                .then(|| inst.read(Reg::V(reg)))
+                .flatten()
+        };
+        if let Some(src) = and63_src(cur)
+            && insts.get(i + 1).and_then(bfe62_src) == Some(src)
+        {
+            return Some(true);
+        }
+        if let Some(src) = bfe62_src(cur)
+            && i.checked_sub(1).and_then(|p| insts.get(p)).and_then(and63_src) == Some(src)
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Anchors the shadow-atlas writer pack `v_lshl_or_b32 dst, class, 6, val` to
+    /// `val = v_cvt_u32_f32(v_fma_f32(63.0, vis, 0.5))` so unrelated shifts are untouched.
+    fn shadow_atlas_write_match(&self, b: usize, i: usize) -> bool {
+        if !self.shadow_atlas {
+            return false;
+        }
+        let Some(cur) = self.x.p.blocks.get(b).and_then(|blk| blk.insts.get(i)) else {
+            return false;
+        };
+        if cur.name() != "v_lshl_or_b32" {
+            return false;
+        }
+        let Fields::Valu(vv) = &cur.fields else {
+            return false;
+        };
+        if !matches!(vv.src.get(1), Some(&Operand::Const(sh)) if crate::resource::inline(sh) == Some(6)) {
+            return false;
+        }
+        let Some(&Operand::Vector { reg: val_reg, .. }) = vv.src.get(2) else {
+            return false;
+        };
+        let Some(val) = cur.read(Reg::V(val_reg)) else {
+            return false;
+        };
+        let def_of = |v: Value| -> Option<&Inst> {
+            let &db = self.def_block.get(&v)?;
+            self.x
+                .p
+                .blocks
+                .get(db)?
+                .insts
+                .iter()
+                .find(|inst| inst.writes.iter().any(|w| w.1 == v))
+        };
+        let Some(cvt) = def_of(val) else {
+            return false;
+        };
+        if cvt.name() != "v_cvt_u32_f32" {
+            return false;
+        }
+        let Fields::Valu(cv) = &cvt.fields else {
+            return false;
+        };
+        let Some(&Operand::Vector { reg: fma_reg, .. }) = cv.src.first() else {
+            return false;
+        };
+        let Some(fma_val) = cvt.read(Reg::V(fma_reg)) else {
+            return false;
+        };
+        let Some(fma) = def_of(fma_val) else {
+            return false;
+        };
+        if fma.name() != "v_fma_f32" {
+            return false;
+        }
+        let Fields::Valu(fv) = &fma.fields else {
+            return false;
+        };
+        let is_63 = |op: Option<&Operand>| {
+            matches!(op, Some(&Operand::Literal(bits)) if bits == 63.0f32.to_bits())
+        };
+        let is_half = |op: Option<&Operand>| {
+            matches!(op, Some(&Operand::Const(c)) if crate::resource::inline(c) == Some(0.5f32.to_bits()))
+                || matches!(op, Some(&Operand::Literal(bits)) if bits == 0.5f32.to_bits())
+        };
+        (is_63(fv.src.first()) || is_63(fv.src.get(1))) && is_half(fv.src.get(2))
     }
 
     fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
@@ -12562,7 +12743,23 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if super::interphigh::interp_high_half() == super::interphigh::InterpHigh::Live
+                        && let Fields::Valu(v) = &inst.fields
+                    {
+                        // `VIVIVI_INTERP_HIGH_HALF=1`: apply omod and clamp before
+                        // rounding to f16; op_sel[3] selects the destination half.
+                        if v.omod != 0 {
+                            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod & 3)];
+                            let k = self.s.m.f32(factor.to_bits());
+                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                        let lo = to_f16(self, f);
+                        return self.write_half(inst, lo, None);
+                    }
                     let lo = to_f16(self, f);
                     self.low_half(inst, reg, lo)
                 } else if matches!(eval, Eval::Mode(1)) {
@@ -12736,7 +12933,14 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (
+                if name.starts_with("image_sample") && super::by_hash::current_lowering().cube_arrays {
+                    9
+                } else {
+                    7
+                },
+                3,
+            ),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -13090,6 +13294,57 @@ impl<'a> Lower<'a> {
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut cs = make_coords(self, &raw);
+            // Point samples through an immediate rounding sampler on non-POT
+            // sun shadow atlases (`by_hash::ROUNDED_POINT_SAMPLES`, behind
+            // `VIVIVI_ROUNDED_POINT_SAMPLES`, default OFF pending RDNA 2 check).
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && !matches!(kind, 5 | 9)
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi);
+                    let lod = self.binary(35, lod, lo);
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last])
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             if op == 81 && shs.len() > 1 {
                 return Err("a level query with a sampler chosen by control flow");
             }
@@ -13796,6 +14051,16 @@ impl<'a> Lower<'a> {
         {
             off = self.s.m.bin(c, Bin::Add, element, off);
             index = None;
+        }
+        if !typed
+            && !store
+            && atomic.is_none()
+            && IDLE_RAW_LOADS.get()
+            && let Some(g) = guard
+        {
+            let z = self.s.m.i32(0);
+            off = self.s.m.select(c, g, off, z);
+            index = index.map(|i| self.s.m.select(c, g, i, z));
         }
         // Every access through a raw handle (all but typed ones through a
         // format view) reads and writes at its byte plus the bytes the
@@ -14715,6 +14980,7 @@ impl<'a> Lower<'a> {
         };
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.mark_loop_limit_guard(over);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge

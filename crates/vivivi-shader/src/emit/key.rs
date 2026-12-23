@@ -36,7 +36,7 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
+pub const EPOCH: u32 = 2;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
@@ -56,6 +56,18 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_counts_exact", 1),
     // `VIVIVI_MESH_EDGE_FLAGS=1`.
     ("mesh_edge_flags", 1),
+    // `VIVIVI_INTERP_HIGH_HALF`.
+    ("interp_high_half", 1),
+    // `VIVIVI_TILE_BALANCE_CLAMP`.
+    ("tile_balance_clamp", 1),
+    // `VIVIVI_LOOP_GUARD_BREAK`.
+    ("loop_guard_break", 1),
+    // `VIVIVI_ROUNDED_POINT_SAMPLES`.
+    ("rounded_point_samples", 1),
+    // `VIVIVI_CUBE_ARRAYS`.
+    ("cube_arrays", 1),
+    // `VIVIVI_SHADOW_ATLAS_LAYOUT`.
+    ("shadow_atlas_layout", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -70,6 +82,12 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
+        "interp_high_half" => super::interphigh::interp_high_half() == super::interphigh::InterpHigh::Live,
+        "tile_balance_clamp" => super::tile_balance::clamp_on(),
+        "loop_guard_break" => super::loop_guard_break_on(),
+        "rounded_point_samples" => super::by_hash::rounded_point_samples_key(),
+        "cube_arrays" => super::by_hash::cube_arrays_key(),
+        "shadow_atlas_layout" => super::by_hash::shadow_atlas_layout_key(),
         _ => true,
     }
 }

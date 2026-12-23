@@ -108,6 +108,7 @@ mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod interphigh;
 pub mod key;
 mod lower;
 mod made;
@@ -117,9 +118,27 @@ mod sampler;
 mod sem;
 mod shader;
 mod threading;
+pub(crate) mod tile_balance;
 pub mod v2;
 pub mod validator;
 mod wave;
+
+pub use interphigh::{
+    InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
+};
+
+/// `VIVIVI_LOOP_GUARD_BREAK` (default ON unless `0`/`off`/`false`): redirects
+/// `LOOP_LIMIT` guard abort branches targeting bare `ret` / `discard; ret`
+/// blocks to their loop's post-loop merge (`bitcode::opt::loop_guard_break`).
+/// Skipped for [`LIMIT_KEPT`] hashes so RDNA 2 does not duplicate loops.
+pub fn loop_guard_break_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_LOOP_GUARD_BREAK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -397,7 +416,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = vivivi_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    tile_balance::apply(c.raw, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
@@ -720,6 +740,9 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
+    if interphigh::interp_high_half() == interphigh::InterpHigh::Report {
+        interphigh::scan(by_hash::hash(c), native.stage, p);
+    }
     emit(c, native, p, &st, &io, &res)
 }
 
@@ -1290,7 +1313,9 @@ fn emit_program(
     };
     let l = match v2::try_lower(&parts, by_hash::hash(c)) {
         Some(l) => l,
-        None => lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?,
+        None => lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+            lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || lower::lower(&parts))
+        })?,
     };
     let wave_size = l.wave_size;
     let shader = HostShader {

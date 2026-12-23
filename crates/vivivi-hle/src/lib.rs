@@ -32,10 +32,12 @@ pub mod firstperson;
 mod host;
 pub mod modules;
 pub mod mousehook;
+pub mod recguard;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod water_order;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

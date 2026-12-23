@@ -62,8 +62,16 @@ const S_NOP: u32 = 0xBF80_0000;
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let atlas_on = shadow_atlas_layout_on();
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(move |r| {
+            atlas_on
+                || !matches!(
+                    r.fnv,
+                    0x40c3_10aa_bce1_82f4 | 0x342a_9848_c7dc_1377
+                )
+        })
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -85,6 +93,30 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Compute programs that get more LDS than their header allocates
+/// (`native::ComputeIo::lds_bytes`): (length, FNV-1a of code as stored, bytes of LDS).
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// [`LDS_BYTES`]' entry for a program's code as stored.
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    let len = code.len();
+    if !LDS_BYTES.iter().any(|e| e.0 == len) {
+        return None;
+    }
+    lds_rule_for_key(len, code_key(code))
+}
+
+/// [`lds_rule`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
+fn lds_rule_for_key(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what
+/// its header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -324,6 +356,100 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose raw buffer loads guard their offset/index in inactive lanes.
+const IDLE_RAW_LOADS: &[u64] = include!("by_hash/idle_raw_loads.rs");
+
+/// Whether the program in `c` is one of [`IDLE_RAW_LOADS`].
+pub(super) fn idle_raw_loads(c: &Container) -> bool {
+    idle_raw_loads_of(hash(c))
+}
+
+fn idle_raw_loads_of(h: u64) -> bool {
+    IDLE_RAW_LOADS.contains(&h)
+}
+
+/// Programs whose point samples through an immediate sampler that rounds move their
+/// coordinates up by +1/512 of a texel (`VIVIVI_ROUNDED_POINT_SAMPLES`, default OFF
+/// pending RX 6800 XT visual check).
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// `VIVIVI_ROUNDED_POINT_SAMPLES=1` enables [`ROUNDED_POINT_SAMPLES`] (default OFF
+/// pending visual check on RDNA 2).
+fn rounded_point_samples_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VIVIVI_ROUNDED_POINT_SAMPLES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+pub(super) fn rounded_point_samples_key() -> bool {
+    rounded_point_samples_on()
+}
+
+/// Programs whose scalar buffer reads of a table's SRV at a computed offset must stop
+/// at the title's view bounds (`HostShader::slot_views`).
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
+/// Programs whose samples of the console's 2D array dimension read a cube array
+/// (far street lamps / mist / underwater light profiles).
+const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
+
+/// `VIVIVI_CUBE_ARRAYS=0` disables [`CUBE_ARRAYS`] (default ON).
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_CUBE_ARRAYS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+pub(super) fn cube_arrays_key() -> bool {
+    cube_arrays_on()
+}
+
+/// Local shadow-atlas shaders whose byte layout is rewritten in IR from
+/// `class << 6 | value` to `value << 2 | class` to match the two `code.rs`
+/// writers (`eb9a057a81d18c42`, `e6ac855a4cddb16d`).
+const SHADOW_ATLAS_LAYOUT: &[u64] = &[
+    0x002e_93a6_cc2a_a355,
+    0x07c9_3bfb_77fe_cebb,
+    0x0e64_f14f_ae06_0d04,
+    0x96cc_b14e_f981_fd85,
+    0xdbdb_f362_9872_7135,
+    0xb1eb_5db3_61c1_0621,
+    0xc078_2359_1d4c_66c0,
+];
+
+/// The seven shadow-atlas hashes rewritten in IR (`value << 2 | class`).
+pub fn shadow_atlas_layout_hashes() -> &'static [u64] {
+    SHADOW_ATLAS_LAYOUT
+}
+
+/// Whether `VIVIVI_SHADOW_ATLAS_LAYOUT` is enabled (default OFF while the 7
+/// reader `.dxil` replacements in `bin/shader-replace/` still use the console
+/// `class << 6 | value` bit layout — rewriting the 2 native writers alone would
+/// mismatch those readers).
+pub(super) fn shadow_atlas_layout_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VIVIVI_SHADOW_ATLAS_LAYOUT")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+pub(super) fn shadow_atlas_layout_key() -> bool {
+    shadow_atlas_layout_on()
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,6 +469,14 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_arrays: bool,
+    /// [`SHADOW_ATLAS_LAYOUT`]: rewrite shadow-atlas packing/unpacking to `value << 2 | class`.
+    pub shadow_atlas: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// (ag-shbind) 1: this program keeps today's table lists and with them the 2 GiB clamp under
@@ -387,6 +521,10 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && rounded_point_samples_on(),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
+        shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h) && shadow_atlas_layout_on(),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -405,6 +543,10 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            rounded_points: false,
+            bounded_scalar_reads: false,
+            cube_arrays: false,
+            shadow_atlas: false,
             uint_buffer: None,
             table_form: 0,
         }) };
@@ -499,6 +641,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    if let Some(p) = program.as_ref()
+        && let Some(bytes) = lds_rule(&p.code)
+    {
+        f.u64(17);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -529,8 +678,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
-            table_form,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            rounded_points, bounded_scalar_reads, cube_arrays, shadow_atlas, uint_buffer, table_form,
         } = l;
         if table_form != 0 {
             f.u64(9);
@@ -549,11 +698,27 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if rounded_points {
+            f.u64(18);
+        }
+        if bounded_scalar_reads {
+            f.u64(19);
+        }
+        if cube_arrays {
+            f.u64(20);
+        }
+        if shadow_atlas {
+            f.u64(21);
+        }
         if let Some((user_data, dword)) = uint_buffer {
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
         }
+        any = true;
+    }
+    if idle_raw_loads_of(h) {
+        f.u64(10);
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -699,6 +864,86 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave18b_tests {
+    use super::*;
+
+    #[test]
+    fn universal_by_hash_tables_are_populated() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &h in CUBE_ARRAYS {
+            assert!(lowering_of(h).cube_arrays, "{h:016x}");
+        }
+        assert!(!lowering_of(0).cube_arrays);
+
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+        for &h in BOUNDED_SCALAR_READS {
+            assert!(lowering_of(h).bounded_scalar_reads, "{h:016x}");
+        }
+        assert!(!lowering_of(0).bounded_scalar_reads);
+
+        assert_eq!(IDLE_RAW_LOADS.len(), 1);
+        assert!(idle_raw_loads_of(0xe07a_678d_3f79_d4cd));
+        assert!(!idle_raw_loads_of(0));
+
+        assert_eq!(ROUNDED_POINT_SAMPLES.len(), 1);
+        assert_eq!(ROUNDED_POINT_SAMPLES[0], 0x52a8_6f2c_41d1_882b);
+        // Default OFF pending RX 6800 XT visual check.
+        assert!(!rounded_point_samples_on());
+
+        assert_eq!(SHADOW_ATLAS_LAYOUT.len(), 7);
+        // Default OFF while the 7 shadowed reader `.dxil`s use `class << 6 | value`.
+        assert!(!shadow_atlas_layout_on());
+        for &h in SHADOW_ATLAS_LAYOUT {
+            assert!(!lowering_of(h).shadow_atlas, "{h:016x}");
+        }
+        assert!(!lowering_of(0).shadow_atlas);
+    }
+
+    #[test]
+    fn lds_bytes_match_every_host_code_rules() {
+        assert_eq!(LDS_BYTES.len(), 2);
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert_eq!(bytes, 4608);
+            assert!(bytes % 512 == 0);
+            assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 == fnv).count(), 1);
+            assert!(
+                CODE.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host),
+                "LDS_BYTES entry ({len}, {fnv:#x}) missing every_host CODE rule"
+            );
+            assert_eq!(lds_rule_for_key(len, fnv), Some(bytes));
+        }
+    }
+
+    #[test]
+    fn code_rules_are_aligned_in_bounds_and_disjoint() {
+        for (i, a) in CODE.iter().enumerate() {
+            assert!(a.from < a.to && a.to <= a.len, "rule {i} out of bounds");
+            assert!(a.from % 4 == 0 && a.to % 4 == 0, "rule {i} unaligned");
+            assert!(
+                4 * a.words.len() <= a.to - a.from,
+                "rule {i} words ({} B) exceed range {}..{}",
+                4 * a.words.len(),
+                a.from,
+                a.to
+            );
+            for (j, b) in CODE.iter().enumerate().skip(i + 1) {
+                if a.len == b.len && a.fnv == b.fnv {
+                    assert!(
+                        a.to <= b.from || b.to <= a.from,
+                        "overlapping CODE rules {i} ({:#x}..{:#x}) and {j} ({:#x}..{:#x}) for fnv {:#x}",
+                        a.from,
+                        a.to,
+                        b.from,
+                        b.to,
+                        a.fnv
+                    );
+                }
+            }
         }
     }
 }

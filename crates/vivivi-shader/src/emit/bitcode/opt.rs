@@ -141,8 +141,11 @@ enum Key {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
+mod loop_guard_break;
+
 struct Tree {
     order: Vec<usize>,
+    idom: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
@@ -626,6 +629,7 @@ impl Module {
         }
         Tree {
             order,
+            idom,
             children,
             preds,
         }

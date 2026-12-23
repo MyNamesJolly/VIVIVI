@@ -814,14 +814,15 @@ mod cmdbuf_chunks_hook {
         // this hook can run; preserves all four register args and returns `rax` verbatim.
         let original: extern "system" fn(usize, usize, usize, usize) -> usize =
             unsafe { std::mem::transmute(ORIG_POOL_INIT.load(Ordering::Acquire)) };
-        original(a, b, c, d)
+        crate::poolfix::on_gpu_slabs_init(|| original(a, b, c, d))
     }
 
     pub fn install(blake3_hex: &str, base: usize) {
         let env = std::env::var("VIVIVI_CMDBUF_CHUNKS").ok();
-        let Some(target) = parse_target(env.as_deref()) else {
+        let target = parse_target(env.as_deref()).unwrap_or(0);
+        if target == 0 && !crate::poolfix::active() {
             return;
-        };
+        }
         let Some(phases) = vivivi_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
             return;
         };
@@ -851,8 +852,9 @@ mod cmdbuf_chunks_hook {
             )
         } {
             Ok(()) => tracing::info!(
-                "hook: cmdbuf_pool_init at title+{:#x} raises chunk_count to {target} (VIVIVI_CMDBUF_CHUNKS)",
-                f.rva
+                "hook: cmdbuf_pool_init at title+{:#x} active (VIVIVI_CMDBUF_CHUNKS={target}, poolfix={})",
+                f.rva,
+                crate::poolfix::active()
             ),
             Err(e) => tracing::warn!(
                 "hook: cmdbuf_pool_init at title+{:#x} not placed: {e}; chunk_count unchanged",
@@ -5344,39 +5346,66 @@ mod wave13_helpers_hook {
             }
             let is_pow2 = page_size.is_power_of_two();
             let shift = page_size.trailing_zeros();
+            // Range: ctx + 0xDB40 .. 0x12180 = 17,984 B = 140 * 128 B + 64 B.
             const START: usize = 0xdb40;
             const END: usize = 0x12180;
+            const END128: usize = START + 140 * 128;
+            let release_slot = |off: usize| {
+                let slot = ctx.add(off).cast::<u64>();
+                let ptr = slot.read();
+                if ptr != 0 {
+                    let delta = ptr.wrapping_sub(page_base);
+                    let pg = if is_pow2 {
+                        delta >> shift
+                    } else {
+                        delta / (page_size as u64)
+                    } as u32;
+                    let meta = page_meta.add((pg as usize) * 0x58);
+                    let rc_p = meta.add(0x20).cast::<u32>();
+                    let rc = rc_p.read().wrapping_sub(1);
+                    rc_p.write(rc);
+                    if rc == 0 {
+                        meta.add(0x40).cast::<u64>().write(0);
+                        let tail_p = ctx.add(0x12200).cast::<*mut *mut u8>();
+                        let tail = tail_p.read();
+                        tail.write(meta);
+                        tail_p.write(meta.add(0x38).cast::<*mut u8>());
+                        let cnt_p = ctx.add(0x12208).cast::<u32>();
+                        cnt_p.write(cnt_p.read().wrapping_add(1));
+                    }
+                    slot.write(0);
+                }
+            };
+            static SCAN_128: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_128 = *SCAN_128.get_or_init(|| {
+                !matches!(
+                    std::env::var("VIVIVI_FAST_SCAN_4DA9EC0").ok().as_deref().map(str::trim),
+                    Some("0" | "false" | "off" | "no")
+                )
+            });
             let mut off = START;
+            if use_128 {
+                while off < END128 {
+                    let v0 = _mm256_loadu_si256(ctx.add(off).cast::<__m256i>());
+                    let v1 = _mm256_loadu_si256(ctx.add(off + 32).cast::<__m256i>());
+                    let v2 = _mm256_loadu_si256(ctx.add(off + 64).cast::<__m256i>());
+                    let v3 = _mm256_loadu_si256(ctx.add(off + 96).cast::<__m256i>());
+                    let any = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+                    if _mm256_testz_si256(any, any) == 0 {
+                        for k in 0..16usize {
+                            release_slot(off + k * 8);
+                        }
+                    }
+                    off += 128;
+                }
+            }
             while off < END {
                 let v0 = _mm256_loadu_si256(ctx.add(off).cast::<__m256i>());
                 let v1 = _mm256_loadu_si256(ctx.add(off + 32).cast::<__m256i>());
                 let any = _mm256_or_si256(v0, v1);
                 if _mm256_testz_si256(any, any) == 0 {
                     for k in 0..8usize {
-                        let slot = ctx.add(off + k * 8).cast::<u64>();
-                        let ptr = slot.read();
-                        if ptr != 0 {
-                            let delta = ptr.wrapping_sub(page_base);
-                            let pg = if is_pow2 {
-                                delta >> shift
-                            } else {
-                                delta / (page_size as u64)
-                            } as u32;
-                            let meta = page_meta.add((pg as usize) * 0x58);
-                            let rc_p = meta.add(0x20).cast::<u32>();
-                            let rc = rc_p.read().wrapping_sub(1);
-                            rc_p.write(rc);
-                            if rc == 0 {
-                                meta.add(0x40).cast::<u64>().write(0);
-                                let tail_p = ctx.add(0x12200).cast::<*mut *mut u8>();
-                                let tail = tail_p.read();
-                                tail.write(meta);
-                                tail_p.write(meta.add(0x38).cast::<*mut u8>());
-                                let cnt_p = ctx.add(0x12208).cast::<u32>();
-                                cnt_p.write(cnt_p.read().wrapping_add(1));
-                            }
-                            slot.write(0);
-                        }
+                        release_slot(off + k * 8);
                     }
                 }
                 off += 64;
@@ -7247,6 +7276,12 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     }
     vivivi_hle::phasetimes::set_names(phases.names);
     if vivivi_hle::phasetimes::order() == vivivi_hle::phasetimes::Order::Title {
+        return;
+    }
+    if crate::subrender::lpt_dynamic_pop_installed() {
+        tracing::info!(
+            "hook: VIVIVI_PHASE_ORDER deferred (subrender dynamic LPT pop active; set VIVIVI_LPT_DYNAMIC_POP=0 to use static VIVIVI_PHASE_ORDER)"
+        );
         return;
     }
     // The order the workers take their tasks in (`VIVIVI_PHASE_ORDER`).

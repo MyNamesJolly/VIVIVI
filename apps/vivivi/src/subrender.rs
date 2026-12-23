@@ -44,7 +44,7 @@
 //! at five: the moved arrays alone change nothing it does.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use vivivi_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -490,7 +490,642 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    let result = original(list, b, c, d);
+    lpt_flush_pending_wakes();
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Wave 18C: Dynamic ready-aware LPT scheduler + wake-after-unlock + RT boost
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LptMode {
+    Off,
+    TopN(usize),
+    Dynamic,
+    All,
+}
+
+fn env_default_on(name: &str) -> bool {
+    !matches!(
+        std::env::var(name).ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn lpt_mode() -> LptMode {
+    static MODE: OnceLock<LptMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VIVIVI_SUBRENDER_LPT") {
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => LptMode::Off,
+            "all" | "full" => LptMode::All,
+            "dyn" | "dynamic" | "auto" => LptMode::Dynamic,
+            "top6" => LptMode::TopN(6),
+            "1" | "on" | "true" | "top4" => LptMode::TopN(4),
+            s => match s.parse::<usize>() {
+                Ok(0) => LptMode::Off,
+                Ok(n) => LptMode::TopN(n.min(32)),
+                Err(_) => LptMode::Dynamic,
+            },
+        },
+        Err(_) => LptMode::Dynamic,
+    })
+}
+
+fn lpt_dynamic_pop_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_default_on("VIVIVI_LPT_DYNAMIC_POP");
+        tracing::info!("subrender: VIVIVI_LPT_DYNAMIC_POP={on}");
+        on
+    })
+}
+
+fn unlock_wake_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_default_on("VIVIVI_SUBRENDER_UNLOCK_WAKE"))
+}
+
+fn rt_phase_boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_default_on("VIVIVI_RT_PHASE_BOOST");
+        tracing::info!("subrender: RT phase=78 boost (VIVIVI_RT_PHASE_BOOST) on={on}");
+        on
+    })
+}
+
+fn boost_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        let capped = env_default_on("VIVIVI_BOOST_CAP");
+        if capped { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_TIME_CRITICAL }
+    })
+}
+
+static LPT_BASE: AtomicUsize = AtomicUsize::new(0);
+static LPT_THREADS: AtomicU32 = AtomicU32::new(BUILT as u32);
+static LPT_PENDING_LEN: AtomicUsize = AtomicUsize::new(0);
+static UNLOCK_WAKE_READY: AtomicBool = AtomicBool::new(false);
+static CREDIT_HOOKS_READY: AtomicBool = AtomicBool::new(false);
+static LPT_POP_INSTALLED: AtomicBool = AtomicBool::new(false);
+static mut LPT_PENDING_EVENTS: [usize; 16] = [0; 16];
+
+/// 512-slot lock-free EMA duration table (microseconds).
+/// Slots `0..499` = mixed `(pid, fn_rva)` hash; `500..512` reserved.
+static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
+
+static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_DYN_HOISTED: AtomicU32 = AtomicU32::new(0);
+static INITIAL_HOISTS: AtomicU32 = AtomicU32::new(0);
+static WAVE_WORKERS: AtomicU32 = AtomicU32::new(8);
+static DYN_HOIST_COUNT: AtomicU64 = AtomicU64::new(0);
+static DYN_UNREADY_SKIP: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static TLS_DYN_HOISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns true when the dynamic ready-aware subrender pop scheduler is
+/// installed, so `hooks::render_phases` defers static `VIVIVI_PHASE_ORDER`.
+pub fn lpt_dynamic_pop_installed() -> bool {
+    LPT_POP_INSTALLED.load(Ordering::Acquire)
+}
+
+#[inline]
+fn now_us() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// Deadlock invariant (`cap6`): always reserve >=2 strict FIFO workers so
+/// the transient descriptor ring (`0x4d9f49c`) never starves.
+#[inline]
+fn hoist_room(workers: u32, active: u32) -> usize {
+    workers.saturating_sub(2).saturating_sub(active) as usize
+}
+
+#[inline]
+fn wave_workers(pending: usize, threads: u32) -> u32 {
+    pending.min(threads as usize).min(8) as u32
+}
+
+fn begin_wave_credits(
+    active: &AtomicU32,
+    initial: &AtomicU32,
+    wave_workers_out: &AtomicU32,
+    previous_pops: u32,
+    workers: u32,
+    credit_tracking: bool,
+) -> (usize, usize) {
+    wave_workers_out.store(workers, Ordering::Relaxed);
+    if !credit_tracking {
+        initial.store(0, Ordering::Relaxed);
+        active.store(0, Ordering::Release);
+        return (0, 0);
+    }
+    let carried = initial.load(Ordering::Relaxed).saturating_sub(previous_pops);
+    initial.store(carried, Ordering::Relaxed);
+    (hoist_room(workers, active.load(Ordering::Acquire)), carried as usize)
+}
+
+fn initial_hoist_limit(mode: LptMode, cap_hoist: usize, room: usize) -> usize {
+    match mode {
+        LptMode::Off => 0,
+        LptMode::TopN(n) => n.min(room),
+        LptMode::Dynamic | LptMode::All => cap_hoist.min(room),
+    }
+}
+
+fn grant_initial_credits(active: &AtomicU32, initial: &AtomicU32, hoisted: u32, credit_tracking: bool) {
+    if credit_tracking && hoisted > 0 {
+        initial.fetch_add(hoisted, Ordering::Relaxed);
+        active.fetch_add(hoisted, Ordering::AcqRel);
+    }
+}
+
+fn release_credit(active: &AtomicU32) {
+    let _ = active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_sub(1)));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PopCredit {
+    InheritInitial,
+    Fifo,
+    MayHoist,
+}
+
+fn pop_credit(pop_idx: u32, initial: u32, workers: u32, active: u32, count: usize) -> PopCredit {
+    if pop_idx < initial {
+        PopCredit::InheritInitial
+    } else if count <= 1 || count > 120 || pop_idx < workers || hoist_room(workers, active) == 0 {
+        PopCredit::Fifo
+    } else {
+        PopCredit::MayHoist
+    }
+}
+
+#[inline]
+fn lpt_ema_slot(fn_rva: usize, pid: u32) -> usize {
+    let h = ((pid as usize).wrapping_mul(0x9E37_79B9) ^ (fn_rva >> 4).wrapping_mul(0x85EB_CA6B)) >> 4;
+    h % 499
+}
+
+#[inline]
+fn lpt_ema_update(slot: usize, dt_us: u32) {
+    let clamped = dt_us.min(50_000);
+    let cell = &LPT_EMA_US[slot & 0x1FF];
+    let old = cell.load(Ordering::Relaxed);
+    let next = if old == 0 {
+        clamped
+    } else {
+        ((u64::from(old) * 7 + u64::from(clamped)) >> 3) as u32
+    };
+    cell.store(next, Ordering::Relaxed);
+}
+
+#[inline]
+fn lpt_phase_weight(pid: u32, fn_rva: usize) -> u16 {
+    match fn_rva {
+        0x015B_4AA0 => 230, // pid=1 lighting
+        0x0125_8AD0 => 100, // pid=11 scene/water/SSR
+        0x00F0_8D20 => 95,  // pid=76
+        0x0111_C540 => match pid {
+            25 => 92,
+            24 => 62,
+            _ => 37,
+        },
+        0x0093_CD10 => 79,  // pid=78 RT BVH
+        0x00DC_0120 => 59,  // pid=69
+        0x00FD_2D80 => 57,  // pid=67
+        0x0047_DF60 => if pid == 84 { 55 } else { 25 },
+        0x004A_DB60 => 41,  // pid=15 postfx
+        0x0135_3D40 => 36,  // pid=65
+        0x00D3_AC60 => 34,  // pid=36
+        0x00C0_2530 => 30,  // pid=58
+        0x0130_4DD0 => 28,  // pid=14
+        0x011C_E190 => 25,  // pid=74
+        0x0107_CBB0 => 24,  // pid=18
+        0x0115_44B0 => 22,  // pid=13
+        0x0122_D9C0 => 20,  // pid=42
+        0x00D0_1B10 => 19,  // pid=81
+        0x0065_7280 => 14,  // pid=21
+        _ => 0,
+    }
+}
+
+#[inline]
+fn lpt_flush_pending_wakes() {
+    let n = LPT_PENDING_LEN.swap(0, Ordering::AcqRel);
+    if n == 0 {
+        return;
+    }
+    let base = LPT_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    unsafe {
+        let set_event: extern "system" fn(usize) -> usize = std::mem::transmute(base + 0x5930);
+        for i in 0..n.min(16) {
+            let ev = LPT_PENDING_EVENTS[i];
+            if ev != 0 {
+                set_event(ev);
+            }
+        }
+    }
+}
+
+extern "system" fn lpt_defer_wake(event: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    if lpt_mode() == LptMode::Off || base == 0 {
+        let set_event: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x5930) };
+        return set_event(event);
+    }
+    let idx = LPT_PENDING_LEN.load(Ordering::Relaxed);
+    if idx < 16 {
+        unsafe { LPT_PENDING_EVENTS[idx] = event };
+        LPT_PENDING_LEN.store(idx + 1, Ordering::Release);
+        1
+    } else {
+        let set_event: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x5930) };
+        set_event(event)
+    }
+}
+
+#[inline]
+unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool) -> (bool, u32) {
+    unsafe {
+        if phase == 0 {
+            return (true, 0);
+        }
+        let dep_sem = (phase as *const usize).read();
+        let ready = if dep_sem == 0 {
+            true
+        } else {
+            (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) < 0
+        };
+        if !ready {
+            return (false, 0);
+        }
+        let fn_ptr = ((phase + 0x08) as *const usize).read();
+        let pid = ((phase + 0x1C) as *const u32).read();
+        let fn_rva = fn_ptr.wrapping_sub(base);
+        let ema = if use_ema {
+            LPT_EMA_US[lpt_ema_slot(fn_rva, pid)].load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let w = if ema > 0 {
+            ema
+        } else {
+            u32::from(lpt_phase_weight(pid, fn_rva)) * 100
+        };
+        (true, w)
+    }
+}
+
+extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
+    let res = lock_fn(mutex);
+
+    let pending = LPT_PENDING_LEN.load(Ordering::Acquire);
+    if pending == 0 || base == 0 {
+        return res;
+    }
+    let previous_pops = LPT_WAVE_POPS.swap(0, Ordering::AcqRel);
+    let credit_tracking = CREDIT_HOOKS_READY.load(Ordering::Relaxed);
+    let workers = wave_workers(pending, LPT_THREADS.load(Ordering::Relaxed));
+    let (room, carried) = begin_wave_credits(
+        &ACTIVE_DYN_HOISTED,
+        &INITIAL_HOISTS,
+        &WAVE_WORKERS,
+        previous_pops,
+        workers,
+        credit_tracking,
+    );
+
+    let mode = lpt_mode();
+    if mode != LptMode::Off && room > 0 {
+        unsafe {
+            let ring = (base + 0x9C3_BA30) as *mut usize;
+            let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as usize;
+            let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+            let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+
+            if count > 1 && count <= 120 && (read_idx + count) % 128 == write_idx % 128 {
+                let bounded = (0..count)
+                    .take_while(|&j| ring.add((read_idx + 1 + j) & 127).read() != 0)
+                    .count();
+                let pinned = carried.min(bounded);
+                let read_idx = read_idx + pinned;
+                let count = bounded - pinned;
+                let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
+
+                static DEP_CFG: OnceLock<(bool, usize)> = OnceLock::new();
+                let &(allow_dep, cap_hoist) = DEP_CFG.get_or_init(|| {
+                    let s = std::env::var("VIVIVI_LPT_HOIST_DEP")
+                        .ok()
+                        .unwrap_or_else(|| "cap6".to_string())
+                        .trim()
+                        .to_ascii_lowercase();
+                    match s.as_str() {
+                        "0" | "off" | "false" | "no" => (false, 128),
+                        "cap5" => (true, 5),
+                        "cap7" => (true, 7),
+                        "ready" => (true, 128),
+                        _ => (true, 6),
+                    }
+                });
+                let limit = initial_hoist_limit(mode, cap_hoist, room);
+
+                let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                for j in 0..count {
+                    let ptr = ring.add((read_idx + 1 + j) & 127).read();
+                    let weight = if ptr != 0 {
+                        let phase = (ptr as *const usize).read();
+                        if phase != 0 {
+                            let dep_sem = (phase as *const usize).read();
+                            let (ready, w) = lpt_eval_phase(phase, base, use_ema);
+                            if ready && (dep_sem == 0 || allow_dep) { w } else { 0 }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    tasks[j] = (ptr, weight, j as u8);
+                }
+
+                let mut out: [usize; 128] = [0; 128];
+                let mut initial = 0usize;
+                match mode {
+                    LptMode::Off => {}
+                    LptMode::Dynamic | LptMode::All => {
+                        const HEAVY_US: u32 = 1_200;
+                        let mut heavy: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                        let mut heavy_n = 0usize;
+                        for j in 0..count {
+                            if tasks[j].1 >= HEAVY_US {
+                                heavy[heavy_n] = tasks[j];
+                                heavy_n += 1;
+                            }
+                        }
+                        heavy[..heavy_n].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+                        let take_n = heavy_n.min(limit);
+                        initial = take_n;
+                        let mut chosen = [false; 128];
+                        let mut out_len = 0usize;
+                        for j in 0..take_n {
+                            chosen[heavy[j].2 as usize] = true;
+                            out[out_len] = heavy[j].0;
+                            out_len += 1;
+                        }
+                        for j in 0..count {
+                            if !chosen[j] {
+                                out[out_len] = tasks[j].0;
+                                out_len += 1;
+                            }
+                        }
+                    }
+                    LptMode::TopN(_) => {
+                        let mut chosen = [false; 128];
+                        let mut out_len = 0usize;
+                        for _ in 0..limit.min(count) {
+                            let mut best_j: Option<usize> = None;
+                            let mut best_w = 0u32;
+                            for j in 0..count {
+                                if !chosen[j] && tasks[j].1 > best_w {
+                                    best_w = tasks[j].1;
+                                    best_j = Some(j);
+                                }
+                            }
+                            let Some(bj) = best_j else { break };
+                            chosen[bj] = true;
+                            out[out_len] = tasks[bj].0;
+                            out_len += 1;
+                        }
+                        initial = out_len;
+                        for j in 0..count {
+                            if !chosen[j] {
+                                out[out_len] = tasks[j].0;
+                                out_len += 1;
+                            }
+                        }
+                    }
+                }
+                grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
+                for j in 0..count {
+                    ring.add((read_idx + 1 + j) & 127).write(out[j]);
+                }
+            }
+        }
+    }
+
+    if !UNLOCK_WAKE_READY.load(Ordering::Acquire) {
+        lpt_flush_pending_wakes();
+    }
+    res
+}
+
+extern "system" fn lpt_unlock_and_wake(mutex: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let unlock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B630) };
+    let res = unlock_fn(mutex);
+    lpt_flush_pending_wakes();
+    res
+}
+
+extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
+    let res = lock_fn(mutex);
+
+    if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
+        return res;
+    }
+
+    unsafe {
+        let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+        if count == 0 {
+            return res;
+        }
+        let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+        let ring = (base + 0x9C3_BA30) as *mut usize;
+        let slot0 = (read_idx + 1) & 127;
+        let head_ptr = ring.add(slot0).read();
+        if head_ptr == 0 {
+            return res;
+        }
+
+        let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+        match pop_credit(
+            pop_idx,
+            INITIAL_HOISTS.load(Ordering::Relaxed),
+            WAVE_WORKERS.load(Ordering::Relaxed),
+            ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
+            count,
+        ) {
+            PopCredit::InheritInitial => {
+                TLS_DYN_HOISTED.with(|c| c.set(true));
+                return res;
+            }
+            PopCredit::Fifo => return res,
+            PopCredit::MayHoist => {}
+        }
+
+        const DYN_HEAVY_US: u32 = 3_000;
+        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+        let head_phase = (head_ptr as *const usize).read();
+        let (head_ready, head_w) = lpt_eval_phase(head_phase, base, use_ema);
+
+        let mut best_j = 0usize;
+        let mut best_w = 0u32;
+        for j in 1..count {
+            let ptr = ring.add((read_idx + 1 + j) & 127).read();
+            if ptr == 0 {
+                break;
+            }
+            let phase = (ptr as *const usize).read();
+            let (ready, w) = lpt_eval_phase(phase, base, use_ema);
+            if ready && w > best_w {
+                best_w = w;
+                best_j = j;
+            }
+        }
+        let should_hoist = best_j > 0 && (!head_ready || (best_w >= DYN_HEAVY_US && best_w > head_w));
+        if should_hoist {
+            let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
+            for k in (1..=best_j).rev() {
+                let src = (read_idx + 1 + k - 1) & 127;
+                let dst = (read_idx + 1 + k) & 127;
+                ring.add(dst).write(ring.add(src).read());
+            }
+            ring.add(slot0).write(best_ptr);
+            ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
+            TLS_DYN_HOISTED.with(|c| c.set(true));
+            if !head_ready {
+                DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    res
+}
+
+extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let mut ema_slot: Option<usize> = None;
+    let mut is_rt_bvh = false;
+    if task != 0 && base != 0 {
+        unsafe {
+            let phase = (task as *const usize).read();
+            if phase != 0 {
+                let fn_ptr = ((phase + 0x08) as *const usize).read();
+                let pid = ((phase + 0x1C) as *const u32).read();
+                let fn_rva = fn_ptr.wrapping_sub(base);
+                ema_slot = Some(lpt_ema_slot(fn_rva, pid));
+                if pid == 0x4E && fn_rva == 0x0093_CD10 {
+                    is_rt_bvh = true;
+                }
+            }
+        }
+    }
+    let prev_prio = if is_rt_bvh && rt_phase_boost_enabled() {
+        unsafe {
+            let h = GetCurrentThread();
+            let old = GetThreadPriority(h);
+            let target = boost_priority();
+            if old != THREAD_PRIORITY_ERROR_RETURN && old < target {
+                SetThreadPriority(h, target);
+                Some(old)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let track_ema = ema_slot.is_some() && matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+    let t0 = if track_ema { now_us() } else { 0 };
+    let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
+    let res = exec(task, gctx, async_ctx);
+    if track_ema && let Some(slot) = ema_slot {
+        let dt = now_us().saturating_sub(t0).min(u64::from(u32::MAX)) as u32;
+        lpt_ema_update(slot, dt);
+    }
+    if let Some(old) = prev_prio {
+        unsafe { SetThreadPriority(GetCurrentThread(), old) };
+    }
+    if TLS_DYN_HOISTED.with(|c| c.replace(false)) {
+        release_credit(&ACTIVE_DYN_HOISTED);
+    }
+    res
+}
+
+fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
+    if !lpt_dynamic_pop_enabled() {
+        tracing::info!("subrender LPT: disabled (VIVIVI_LPT_DYNAMIC_POP=0); static VIVIVI_PHASE_ORDER stays active");
+        return;
+    }
+    if s.run_phases != 0x43C_38A0 {
+        tracing::warn!("subrender LPT: unexpected run_phases RVA {:#x}; skipped", s.run_phases);
+        return;
+    }
+    LPT_THREADS.store(threads as u32, Ordering::Relaxed);
+    LPT_BASE.store(base, Ordering::Release);
+
+    const WAKE_OLD: [u8; 5] = [0xE8, 0xB1, 0x18, 0xC4, 0xFB];
+    const LOCK_OLD: [u8; 5] = [0xE8, 0xFA, 0x7A, 0xAD, 0x00];
+    const UNLOCK_OLD: [u8; 5] = [0xE8, 0x95, 0x7A, 0xAD, 0x00];
+    const UNLOCK_FULL_OLD: [u8; 5] = [0xE8, 0x23, 0x7A, 0xAD, 0x00];
+    const POP_LOCK_OLD: [u8; 5] = [0xE8, 0x8F, 0x73, 0xAD, 0x00];
+    const EXEC_OLD: [u8; 5] = [0xE8, 0x5C, 0x00, 0x00, 0x00];
+
+    unsafe {
+        if let Err(e) = vivivi_loader::call_site(base + 0x43C_3B41, &LOCK_OLD, lpt_lock_and_wake as *const () as usize) {
+            tracing::warn!("subrender LPT: lock hook at 0x43c3b41 not placed: {e}");
+            return;
+        }
+        if let Err(e) = vivivi_loader::call_site(base + 0x43C_407A, &WAKE_OLD, lpt_defer_wake as *const () as usize) {
+            tracing::warn!("subrender LPT: wake hook at 0x43c407a not placed: {e}");
+            return;
+        }
+        if unlock_wake_enabled() {
+            let unlock = vivivi_loader::call_site(base + 0x43C_3B96, &UNLOCK_OLD, lpt_unlock_and_wake as *const () as usize);
+            let unlock_full = vivivi_loader::call_site(base + 0x43C_3C08, &UNLOCK_FULL_OLD, lpt_unlock_and_wake as *const () as usize);
+            let ready = unlock.is_ok() && unlock_full.is_ok();
+            UNLOCK_WAKE_READY.store(ready, Ordering::Release);
+            if ready {
+                tracing::info!("subrender LPT: wake-after-unlock active (VIVIVI_SUBRENDER_UNLOCK_WAKE=1)");
+            } else {
+                tracing::warn!("subrender LPT: unlock hooks not placed ({unlock:?}, {unlock_full:?}); wakes stay under lock");
+            }
+        }
+        let pop = vivivi_loader::call_site(base + 0x43C_42AC, &POP_LOCK_OLD, lpt_worker_lock_and_pick as *const () as usize);
+        let exec = vivivi_loader::call_site(base + 0x43C_430F, &EXEC_OLD, lpt_exec_task as *const () as usize);
+        let ready = pop.is_ok() && exec.is_ok();
+        CREDIT_HOOKS_READY.store(ready, Ordering::Release);
+        LPT_POP_INSTALLED.store(ready, Ordering::Release);
+        if let Err(e) = pop {
+            tracing::warn!("subrender LPT: pop-lock hook at 0x43c42ac not placed: {e}");
+        }
+        if let Err(e) = exec {
+            tracing::warn!("subrender LPT: exec hook at 0x43c430f not placed: {e}");
+        }
+    }
+    tracing::info!(
+        "subrender LPT: dynamic ready-aware scheduler installed (threads={threads}, mode={:?}, rt_boost={})",
+        lpt_mode(),
+        rt_phase_boost_enabled()
+    );
 }
 
 /// The function of `reset` as it was.
@@ -700,7 +1335,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(vivivi_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(vivivi_loader::MAX_ADDED)).min(8)) else {
+        install_lpt_scheduler(s, base, BUILT);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = vivivi_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -734,10 +1372,61 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            install_lpt_scheduler(s, base, threads);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+    }
+}
+
+#[cfg(test)]
+mod lpt_tests {
+    use super::*;
+
+    #[test]
+    fn cap6_keeps_two_fifo_workers_for_all_counts() {
+        for workers in 5..=8u32 {
+            let active = AtomicU32::new(0);
+            let initial = AtomicU32::new(0);
+            let wave = AtomicU32::new(workers);
+            let (room, _) = begin_wave_credits(&active, &initial, &wave, 0, workers, true);
+            assert_eq!(room, (workers - 2) as usize);
+            let hoisted = initial_hoist_limit(LptMode::Dynamic, 6, room);
+            assert!(hoisted <= (workers - 2) as usize);
+            grant_initial_credits(&active, &initial, hoisted as u32, true);
+            for pop_idx in 0..workers * 2 {
+                let c = pop_credit(pop_idx, initial.load(Ordering::Relaxed), workers, active.load(Ordering::Acquire), 40);
+                if c == PopCredit::MayHoist {
+                    assert!(active.load(Ordering::Acquire) < workers - 2);
+                }
+            }
+            for _ in 0..hoisted {
+                release_credit(&active);
+            }
+            assert_eq!(active.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn ema_slot_stays_in_0_to_498() {
+        for pid in 0..128u32 {
+            for rva in [0x015B_4AA0, 0x0093_CD10, 0x0125_8AD0, 0x00F0_8D20, 0x0111_C540] {
+                assert!(lpt_ema_slot(rva, pid) < 499);
+            }
+        }
+    }
+
+    #[test]
+    fn ema_update_converges_and_clamps() {
+        let slot = 498;
+        LPT_EMA_US[slot].store(0, Ordering::Relaxed);
+        lpt_ema_update(slot, 100_000); // clamped to 50_000
+        assert_eq!(LPT_EMA_US[slot].load(Ordering::Relaxed), 50_000);
+        lpt_ema_update(slot, 2_000);
+        assert_eq!(LPT_EMA_US[slot].load(Ordering::Relaxed), (50_000 * 7 + 2_000) / 8);
     }
 }
 

@@ -224,6 +224,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// Abort blocks no lane reaches (`lower`'s `never_block`): see `opt`'s `limit_leaves`.
     pub(crate) never_taken: Vec<usize>,
+    /// `LOOP_LIMIT` guard comparisons (`count_iteration`), consumed by `break_loop_guard_aborts`.
+    pub(crate) loop_limit_guards: Vec<u32>,
 }
 
 impl Module {
@@ -538,6 +540,13 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Marks `cond` as a synthetic `LOOP_LIMIT` guard comparison.
+    pub(crate) fn mark_loop_limit_guard(&mut self, cond: V) {
+        if let V::Inst(i) = cond {
+            self.loop_limit_guards.push(i);
+        }
     }
 
     /// How `block` ends, once it does.

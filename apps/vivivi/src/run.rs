@@ -197,6 +197,18 @@ pub fn run(
     vivivi_loader::ws_watch_on_switch();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // Wave 18C crash guards & verified inline CPU micro-patches.
+    crate::poolfull::install(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
+    crate::jobpool::install(&hash, image.base());
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe {
+        let img_size = image.info().size_of_image as usize;
+        let known = build.is_some();
+        vivivi_hle::recguard::install(image.base(), img_size, known);
+        vivivi_hle::water_order::install(&hash, image.base(), img_size);
+    }
+    crate::title_opt::install(&hash, image.base(), image.info());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
