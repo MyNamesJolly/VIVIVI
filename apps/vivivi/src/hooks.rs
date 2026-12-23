@@ -6243,6 +6243,7 @@ unsafe extern "C" fn audio_output_mode(regs: *mut vivivi_loader::callhook::Regs)
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    vivivi_hle::modules::audio::set_no_audio_output(on);
     if on && !was {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"

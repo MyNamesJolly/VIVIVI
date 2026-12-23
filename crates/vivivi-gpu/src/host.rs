@@ -117,6 +117,27 @@ pub(crate) struct Host {
     /// Last frame that submitted work to the `COMPUTE` queue, used to skip
     /// building `Touch` metadata when `COMPUTE` has been inactive for >60 frames.
     last_compute_frame: std::sync::atomic::AtomicU64,
+    /// Host Variable Rate Shading capabilities (`D3D12_FEATURE_D3D12_OPTIONS6`).
+    vrs: D3D12_FEATURE_DATA_D3D12_OPTIONS6,
+}
+
+/// Queue index and fence value signalled behind a submitted host command list.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueFence {
+    pub(crate) queue: usize,
+    pub(crate) value: u64,
+}
+
+impl QueueFence {
+    pub(crate) fn is_complete(self) -> bool {
+        if self.value == 0 {
+            return true;
+        }
+        let Some(host) = host() else { return false };
+        // SAFETY: plain fence query; D3D12 returns `u64::MAX` on device removal.
+        let done = unsafe { host.fences[self.queue].GetCompletedValue() };
+        done != u64::MAX && done >= self.value
+    }
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1889,6 +1910,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
         std::thread::sleep(std::time::Duration::from_secs(6));
     }
+    crate::mv_flicker::flush_shutdown();
+    crate::hdrauto::restore();
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
@@ -2025,6 +2048,29 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(lanes = max, "host device: shaders translated for waves of this many lanes");
             vivivi_shader::emit::set_host_max_wave(max);
         }
+        // Variable Rate Shading (VRS) capabilities (`D3D12_FEATURE_D3D12_OPTIONS6`).
+        let mut vrs = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS6,
+                (&raw mut vrs).cast(),
+                size_of_val(&vrs) as u32,
+            )
+            .is_ok()
+        {
+            tracing::info!(
+                tier = vrs.VariableShadingRateTier.0,
+                tile_size = vrs.ShadingRateImageTileSize,
+                additional_shading_rates = vrs.AdditionalShadingRatesSupported.as_bool(),
+                vivivi_vrs = crate::list::vrs_enabled(),
+                "host device: variable rate shading (D3D12_OPTIONS6)"
+            );
+        } else {
+            tracing::info!(
+                vivivi_vrs = crate::list::vrs_enabled(),
+                "host device: variable rate shading (D3D12_OPTIONS6 query unsupported)"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2133,6 +2179,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             last_compute_frame: std::sync::atomic::AtomicU64::new(0),
+            vrs,
         })
     }
 }
@@ -2333,6 +2380,7 @@ pub(crate) struct HostList {
     has_open_uses: std::sync::atomic::AtomicBool,
     has_card_fills: std::sync::atomic::AtomicBool,
     has_readbacks: std::sync::atomic::AtomicBool,
+    has_after_signal: std::sync::atomic::AtomicBool,
     has_work: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
     ends_at_write: std::sync::atomic::AtomicBool,
@@ -3826,6 +3874,8 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Callbacks invoked once the list's submission has signalled its queue fence.
+    after_signal: Vec<Box<dyn FnOnce(QueueFence) + Send>>,
 }
 
 impl Deferred {
@@ -3941,6 +3991,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            after_signal,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -4008,6 +4059,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        after_signal.clear();
     }
 }
 
@@ -6704,6 +6756,16 @@ impl Host {
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
     }
 
+    /// Whether the host GPU supports Tier 2 Variable Rate Shading (`D3D12_OPTIONS6`).
+    pub(crate) fn vrs_tier2(&self) -> bool {
+        self.vrs.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0
+    }
+
+    /// Queried `D3D12_FEATURE_DATA_D3D12_OPTIONS6` from host adapter init.
+    pub(crate) fn vrs_options6(&self) -> D3D12_FEATURE_DATA_D3D12_OPTIONS6 {
+        self.vrs
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
@@ -6841,6 +6903,7 @@ impl Host {
                 has_open_uses: std::sync::atomic::AtomicBool::new(false),
                 has_card_fills: std::sync::atomic::AtomicBool::new(false),
                 has_readbacks: std::sync::atomic::AtomicBool::new(false),
+                has_after_signal: std::sync::atomic::AtomicBool::new(false),
                 has_work: std::sync::atomic::AtomicBool::new(false),
                 released: std::sync::atomic::AtomicBool::new(!open),
                 ends_at_write: std::sync::atomic::AtomicBool::new(false),
@@ -10939,6 +11002,15 @@ impl Host {
             if deferred_sends {
                 self.sends_at.store(fence, Ordering::Release);
             }
+            let qf = QueueFence { queue, value: fence };
+            for l in runs {
+                if l.has_after_signal.swap(false, Ordering::AcqRel) {
+                    let cbs = std::mem::take(&mut l.deferred().after_signal);
+                    for cb in cbs {
+                        cb(qf);
+                    }
+                }
+            }
             let back = declared_writes(runs, &declared_list);
             declared_list.reuse();
             BATCH_POOL.with(|b| b.borrow_mut().declared_list = declared_list);
@@ -11109,6 +11181,15 @@ impl Host {
         crate::cardzones::waited_landed(runs);
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
+        let qf = QueueFence { queue: crate::queues::GRAPHICS, value: 0 };
+        for l in runs {
+            if l.has_after_signal.swap(false, Ordering::AcqRel) {
+                let cbs = std::mem::take(&mut l.deferred().after_signal);
+                for cb in cbs {
+                    cb(qf);
+                }
+            }
+        }
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -11657,6 +11738,7 @@ impl HostList {
             self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.has_readbacks.store(false, Ordering::Release);
+        self.has_after_signal.store(false, Ordering::Release);
         self.has_work.store(false, Ordering::Release);
         self.ends_at_write.store(false, Ordering::Release);
         if self.has_card_declared.swap(false, Ordering::AcqRel) {
@@ -11721,6 +11803,7 @@ impl HostList {
             *self.has_card_fills.get_mut() = false;
         }
         *self.has_readbacks.get_mut() = false;
+        *self.has_after_signal.get_mut() = false;
         *self.has_work.get_mut() = false;
         *self.ends_at_write.get_mut() = false;
         if *self.has_card_declared.get_mut() {
@@ -13134,6 +13217,16 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+        if !self.has_work.load(Ordering::Relaxed) {
+            self.has_work.store(true, Ordering::Release);
+        }
+    }
+
+    /// Runs `work` right after the submission carrying this list signals its queue fence.
+    /// If the list is cleared or dropped without being submitted, `work` is dropped without running.
+    pub(crate) fn after_signal(&self, work: impl FnOnce(QueueFence) + Send + 'static) {
+        self.deferred().after_signal.push(Box::new(work));
+        self.has_after_signal.store(true, Ordering::Release);
         if !self.has_work.load(Ordering::Relaxed) {
             self.has_work.store(true, Ordering::Release);
         }
@@ -15105,6 +15198,50 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            let mvf_hudless = crate::hudless::presented(&shown.texture);
+            let mvf_ticket = if crate::mv_flicker::enabled() {
+                let mvf_inputs = crate::dlssfg::peek_submitted_for_watchdog();
+                let mvf_present_seq = crate::mv_flicker::next_present_seq();
+                let use_hudless = mvf_hudless.as_ref().and_then(|h| {
+                    let hd = h.GetDesc();
+                    (hd.Width == u64::from(width) && hd.Height == height).then_some((h, hd.Format))
+                });
+                let ticket = match use_hudless {
+                    Some((h, h_fmt)) => crate::mv_flicker::record_present(
+                        self,
+                        list,
+                        h,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        [width, height],
+                        h_fmt,
+                        frame,
+                        mvf_present_seq,
+                        mvf_inputs.as_ref(),
+                    ),
+                    None => crate::mv_flicker::record_present(
+                        self,
+                        list,
+                        &back,
+                        state,
+                        [width, height],
+                        format,
+                        frame,
+                        mvf_present_seq,
+                        mvf_inputs.as_ref(),
+                    ),
+                };
+                if ticket.is_some() {
+                    if let Some(h) = mvf_hudless {
+                        copy.hold(Box::new(h));
+                    }
+                    if let Some(inputs) = mvf_inputs {
+                        copy.hold(Box::new(inputs.hold));
+                    }
+                }
+                ticket
+            } else {
+                None
+            };
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::light_resolve_on_present(list);
             crate::cardzones::layer_close(list);
@@ -15120,6 +15257,8 @@ impl Host {
                     0
                 }
             };
+            crate::mv_flicker::commit_main_flight(mvf_ticket, flown);
+            crate::mv_flicker::drain_completed(FINISHED.load(Ordering::Acquire));
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -15323,6 +15462,10 @@ fn monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
     (known && mw > 0 && mh > 0).then_some((mw, mh))
+}
+
+pub(crate) fn title_window_hwnd() -> Option<HWND> {
+    title_window()
 }
 
 fn title_window() -> Option<HWND> {

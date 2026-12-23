@@ -55,7 +55,8 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: VIVIVI_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0 || crate::mv_flicker::enabled())
 }
 
 /// The host textures of the last presents (their addresses): the textures

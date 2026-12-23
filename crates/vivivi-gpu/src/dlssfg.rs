@@ -484,7 +484,10 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    submit_gen: u64,
 }
+
+static SUBMIT_GEN: AtomicU64 = AtomicU64::new(0);
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 
@@ -580,7 +583,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 && !crate::xefg::on() {
+    if generated_each() == 0 && !crate::xefg::on() && !crate::mv_flicker::enabled() {
         return;
     }
     let _zone = vivivi_tracy::zone!("frame generation: copy the frame's inputs");
@@ -622,6 +625,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        submit_gen: 0,
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
@@ -650,10 +654,33 @@ pub(crate) fn submitted(lists: &[This]) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            inputs.submit_gen = SUBMIT_GEN.fetch_add(1, Relaxed).wrapping_add(1);
             *submitted = Some(inputs);
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+fn watchdog_inputs_from(inputs: &Inputs) -> crate::mv_flicker::WatchdogInputs {
+    crate::mv_flicker::WatchdogInputs {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        hold: inputs.copies.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        planes: inputs.planes,
+        depth_inverted: inputs.depth_inverted,
+        reset: inputs.reset,
+        submit_gen: inputs.submit_gen,
+    }
+}
+
+/// Clones the latest submitted depth + motion-vector copies for `crate::mv_flicker` without
+/// consuming `SUBMITTED`.
+pub(crate) fn peek_submitted_for_watchdog() -> Option<crate::mv_flicker::WatchdogInputs> {
+    let guard = held(&SUBMITTED);
+    guard.as_ref().map(watchdog_inputs_from)
 }
 
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth
@@ -1439,12 +1466,6 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
@@ -1454,6 +1475,10 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    // The frame's colour without the interface: this present's texture joins the
+    // ring of textures the title presents, and the first copy submitted for it
+    // since its last present, if any, is it (`crate::hudless`).
+    let hudless = crate::hudless::presented(&shown.texture);
     let mut presenting = held(&PRESENTING);
     let _zone = vivivi_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
@@ -1550,6 +1575,13 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    let mut mvf_ticket: Option<crate::mv_flicker::PresentTicket> = None;
+    let mvf_frame = crate::frame::current();
+    let mvf_present_seq = if crate::mv_flicker::enabled() {
+        crate::mv_flicker::next_present_seq()
+    } else {
+        0
+    };
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1657,9 +1689,39 @@ pub(crate) fn present(
                     )]);
                 }
             }
+            if crate::mv_flicker::enabled() {
+                let mvf_in = watchdog_inputs_from(&inputs);
+                let (mvf_color, mvf_state, mvf_fmt) = if let Some(h) = &hudless {
+                    let hd = h.GetDesc();
+                    if hd.Width == u64::from(size[0]) && hd.Height == size[1] {
+                        (h, D3D12_RESOURCE_STATE_COPY_DEST, hd.Format)
+                    } else {
+                        (&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, format)
+                    }
+                } else {
+                    (&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, format)
+                };
+                mvf_ticket = crate::mv_flicker::record_present(
+                    host,
+                    list,
+                    mvf_color,
+                    mvf_state,
+                    size,
+                    mvf_fmt,
+                    mvf_frame,
+                    mvf_present_seq,
+                    Some(&mvf_in),
+                );
+            }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    if ran {
+        crate::mv_flicker::commit_direct_fence(mvf_ticket, p.fence.clone(), p.sent);
+    } else {
+        crate::mv_flicker::abort_ticket(mvf_ticket);
+    }
+    crate::mv_flicker::drain_completed(crate::host::finished());
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {

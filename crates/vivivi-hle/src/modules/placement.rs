@@ -619,6 +619,55 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+/// Maps `CreateThread` handle -> real guest engine thread entry RVA (when started
+/// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority` can
+/// identify the title's audio mix worker and register it in MMCSS `"Pro Audio"`.
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+
+fn record_thread_entry(
+    thread: *mut c_void,
+    start: *const c_void,
+    parameter: *mut c_void,
+) -> Option<usize> {
+    if thread.is_null() || parameter.is_null() {
+        return None;
+    }
+    let base = crate::runtime::main_image()?;
+    if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
+        return None;
+    }
+    // SAFETY: title's thread-start wrapper block `[real_fn, real_arg, handle]`.
+    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+    let rva = real_fn.wrapping_sub(base);
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(std::collections::HashMap::new)
+        .insert(thread as usize, rva);
+    Some(rva)
+}
+
+/// Preserves the title audio mixer's `TIME_CRITICAL` priority and schedules
+/// MMCSS `"Pro Audio"` registration when it runs its first XMA read.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    #[cfg(windows)]
+    {
+        let rva = THREAD_ENTRY_RVA
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&(thread as usize)).copied());
+        if let Some(rva) = rva
+            && rva == super::audio::scheduling::TITLE_MIX_WORKER
+            && let Some(policy) = super::audio::scheduling::title_policy(rva, priority)
+        {
+            let result = set(thread, policy.priority);
+            super::audio::scheduling::note_mixer(thread, policy, result != 0);
+            return result;
+        }
+    }
+    set(thread, priority)
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -632,12 +681,15 @@ pub extern "system" fn CreateThread(
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, id);
+        let _ = record_thread_entry(thread, start, parameter);
+        return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
+    let _ = record_thread_entry(thread, start, parameter);
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
@@ -645,23 +697,48 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// Queries the current affinity mask of `thread` (for answering dropped
+/// `SetThreadAffinityMask` calls without narrowing or erroring on console masks).
+fn current_thread_affinity(thread: *mut c_void) -> usize {
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let mut current = GroupAffinity {
+        mask: 0,
+        group: 0,
+        reserved: [0; 3],
+    };
+    if get(thread, &mut current) != 0 && current.mask != 0 {
+        return current.mask;
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get_proc = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get_proc(process, &mut allowed, &mut system) != 0 {
+        allowed
+    } else {
+        0
+    }
+}
+
+/// A title image's mask for a thread: in [`Mode::Fast`] and [`Mode::Free`] not
+/// passed on — even on uniform CPUs (e.g. 6C/12T Ryzen 5 5600 where `bound_to()`
+/// is `None`), because console masks like `0x3f00` include nonexistent CPUs
+/// 12–13 and crowd audio/video threads onto CPUs 8–11 alongside background
+/// workers. In [`Mode::Title`] the host's call runs as is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
-            bound
-        }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+    if mask == 0 {
+        return host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask);
     }
+    if mode() != Mode::Title {
+        SAID.call_once(|| {
+            tracing::debug!(
+                asked = listed(mask as u64),
+                "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+            )
+        });
+        return bound_to().unwrap_or_else(|| current_thread_affinity(thread));
+    }
+    host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask)
 }
 
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
@@ -787,6 +864,29 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn set_thread_affinity_mask_drops_console_0x3f00_mask_without_pinning_or_failing() {
+        let thread = current_thread();
+        let before = current_thread_affinity(thread);
+        assert_ne!(before, 0);
+        // 0x3f00 asks for console CPUs 8..13 (invalid on 12-LP chips, crowds CPUs 8..11).
+        let prev = SetThreadAffinityMask(thread, 0x3f00);
+        assert_ne!(prev, 0, "console 0x3f00 mask must not fail");
+        let after = current_thread_affinity(thread);
+        assert_eq!(after, before, "console 0x3f00 mask must not pin or narrow thread affinity");
     }
 }

@@ -94,6 +94,7 @@ const OUTPUT: usize = 6;
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+const HDR: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -567,6 +568,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                      motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
                 );
             }
+        }
+        if crate::mv_flicker::enabled() && matches!(result, Some((ffx::OK, _))) {
+            crate::mv_flicker::inspect_hdr(
+                list,
+                state,
+                prepared.host[0],
+                prepared.host[OUTPUT],
+                title.render,
+                title.upscale,
+                ctx_flags & HDR != 0,
+            );
         }
         for &(i, from, to) in prepared.moved.iter().rev() {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);

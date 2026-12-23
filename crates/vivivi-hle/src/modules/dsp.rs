@@ -1574,14 +1574,15 @@ impl DspWorker {
 }
 
 fn dsp_worker_loop() {
+    #[cfg(windows)]
+    let _audio_class = {
+        super::audio::scheduling::flush_denormals_ftz_daz();
+        super::audio::scheduling::register_worker_pro_audio(
+            "DSP",
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        )
+    };
     vivivi_gpu::phasetimes::thread_role("audio (dsp convolution)");
-    // Flush subnormal reverb tails (< 1.17e-38 / -758 dB) to zero on this
-    // dedicated DSP thread so FMA loops never hit 100-cycle denormal assists.
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
-        _mm_setcsr(_mm_getcsr() | 0x8040);
-    }
     let worker = DspWorker::get();
     let mut batch: Vec<AsyncJob> = Vec::with_capacity(32);
     let mut recycled: Vec<Box<[f32; BLOCK_SIZE]>> = Vec::with_capacity(32);

@@ -165,6 +165,93 @@ pub fn shader_structural_on() -> bool {
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LOAD_VEC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static PHI_FORWARDERS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static HALF_LANES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_bool_override<R>(
+    slot: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
+    on: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(&'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>, Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.with(|c| c.set(self.1));
+        }
+    }
+    let prev = slot.with(|c| c.replace(Some(on)));
+    let _reset = Reset(slot, prev);
+    f()
+}
+
+/// `VIVIVI_LOAD_VEC` (default ON unless `0`/`off`/`false`): enables proven
+/// raw-buffer alignment propagation (`align=8`/`16`) and basic-block contiguous
+/// `+4` scalar `rawBufferLoad.f32` coalescing (`v2`/`v3`/`v4`) in `bitcode::load_vec`.
+pub fn load_vec_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = LOAD_VEC_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_LOAD_VEC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_load_vec<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_bool_override(&LOAD_VEC_OVERRIDE, on, f)
+}
+
+/// `VIVIVI_PHI_FORWARDERS` (default ON unless `0`/`off`/`false`): folds
+/// cost-neutral, loop-preserving empty phi-forwarding blocks into their
+/// successor joins (`bitcode::opt::phi_forwarders`).
+pub fn phi_forwarders_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = PHI_FORWARDERS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_PHI_FORWARDERS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_phi_forwarders<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_bool_override(&PHI_FORWARDERS_OVERRIDE, on, f)
+}
+
+/// `VIVIVI_HALF_LANES` (default ON unless `0`/`off`/`false`): splits packed
+/// `f16x2` `i32` phi/select joins into native `half` lanes when native 16-bit
+/// operations are present (`bitcode::opt::half_lanes`).
+pub fn half_lanes_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = HALF_LANES_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_HALF_LANES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_half_lanes<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_bool_override(&HALF_LANES_OVERRIDE, on, f)
+}
+
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};

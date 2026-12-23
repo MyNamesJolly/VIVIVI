@@ -1383,6 +1383,30 @@ pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
 
 const COPY_DEST: u32 = 0x400;
 const COPY_SOURCE: u32 = 0x800;
+const SHADING_RATE_SOURCE: u32 = 0x100_0000;
+
+/// Parses `VIVIVI_VRS` (default OFF while opt-in tested).
+pub fn parse_vrs_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Whether Tier 2 Variable Rate Shading forwarding is enabled (`VIVIVI_VRS=1`, default OFF).
+#[inline]
+pub(crate) fn vrs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_vrs_enabled(std::env::var("VIVIVI_VRS").ok().as_deref());
+        if on {
+            tracing::info!("list: Tier 2 Variable Rate Shading forwarding enabled (VIVIVI_VRS=1)");
+        }
+        on
+    })
+}
 
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
@@ -2407,6 +2431,126 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    /// `RSSetShadingRate` (slot 124 -> `0x3f0` on newer lists): sets base shading rate and
+    /// optional two-element combiner array. Clean `S_OK` no-op when `VIVIVI_VRS=0` (default);
+    /// forwards to host `ID3D12GraphicsCommandList5` when `VIVIVI_VRS=1` and Tier 2 is supported.
+    pub(super) extern "system" fn shading_rate(
+        this: This,
+        base_rate: u32,
+        combiners: *const u32,
+    ) -> crate::object::HRESULT {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADING_RATE, D3D12_SHADING_RATE_1X1, D3D12_SHADING_RATE_COMBINER,
+            D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+        };
+        if !super::vrs_enabled() {
+            return crate::object::S_OK;
+        }
+        if !crate::host::host().is_some_and(|h| h.vrs_tier2()) {
+            return crate::object::S_OK;
+        }
+        let rate = match base_rate {
+            0x0 | 0x1 | 0x4 | 0x5 | 0x6 | 0x9 | 0xa => D3D12_SHADING_RATE(base_rate as i32),
+            _ => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        base_rate = format_args!("{base_rate:#x}"),
+                        "VRS: unknown shading rate; clamping to 1x1 (said once)"
+                    );
+                });
+                D3D12_SHADING_RATE_1X1
+            }
+        };
+        let parsed_combiners = if combiners.is_null() {
+            None
+        } else {
+            // SAFETY: non-null two-element `D3D12_SHADING_RATE_COMBINER` array per D3D12 ABI.
+            let raw = unsafe { combiners.cast::<[u32; 2]>().read_unaligned() };
+            let map = |v: u32| {
+                if v <= 4 {
+                    D3D12_SHADING_RATE_COMBINER(v as i32)
+                } else {
+                    D3D12_SHADING_RATE_COMBINER_PASSTHROUGH
+                }
+            };
+            Some([map(raw[0]), map(raw[1])])
+        };
+        with_state(this, |list, _| {
+            let ptr = parsed_combiners.as_ref().map(|c| c.as_ptr());
+            // SAFETY: `list.list7` inherits `ID3D12GraphicsCommandList5` on a Tier 2 VRS device.
+            unsafe { list.list7.RSSetShadingRate(rate, ptr) };
+        });
+        crate::object::S_OK
+    }
+    /// `RSSetShadingRateImage` (slot 125 -> `0x3f8` on newer lists): binds or clears the
+    /// screen-space shading-rate image texture (`R8_UINT`). Clean `S_OK` no-op when `VIVIVI_VRS=0`
+    /// (default); forwards to host `ID3D12GraphicsCommandList5` when `VIVIVI_VRS=1` and Tier 2 is
+    /// supported.
+    pub(super) extern "system" fn shading_rate_image(
+        this: This,
+        image: This,
+    ) -> crate::object::HRESULT {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT;
+        if !super::vrs_enabled() {
+            return crate::object::S_OK;
+        }
+        if !crate::host::host().is_some_and(|h| h.vrs_tier2()) {
+            return crate::object::S_OK;
+        }
+        with_state(this, |list, _| {
+            if image.is_null() {
+                // SAFETY: `list.list7` inherits `ID3D12GraphicsCommandList5`; `None` clears the VRS image.
+                unsafe { list.list7.RSSetShadingRateImage(None) };
+                return;
+            }
+            let Some(copy) = crate::resource::host_copy(image) else {
+                return;
+            };
+            // SAFETY: live host texture.
+            let desc = unsafe { copy.texture.GetDesc() };
+            let valid = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && desc.Format == DXGI_FORMAT_R8_UINT
+                && desc.SampleDesc.Count == 1;
+            if !valid {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        dim = desc.Dimension.0,
+                        format = desc.Format.0,
+                        samples = desc.SampleDesc.Count,
+                        "VRS: skipping non-R8_UINT/2D shading rate image (said once)"
+                    );
+                });
+                return;
+            }
+            super::uses(list, image, super::SHADING_RATE_SOURCE);
+            // SAFETY: valid 2D R8_UINT host texture tracked in SHADING_RATE_SOURCE state.
+            unsafe { list.list7.RSSetShadingRateImage(Some(&copy.texture)) };
+        });
+        crate::object::S_OK
+    }
+    /// `SetShadingRateParam` (slot 126 -> `0x400` on newer lists): console-specific VRS parameter
+    /// taking `*{u32, u32}`. Clean `S_OK` no-op when `VIVIVI_VRS=0` (default) or `VIVIVI_VRS=1`.
+    pub(super) extern "system" fn shading_rate_param(
+        _this: This,
+        param: *const [u32; 2],
+    ) -> crate::object::HRESULT {
+        if super::vrs_enabled() && !param.is_null() {
+            // SAFETY: title passes `*{u32, u32}` when non-null.
+            let pair = unsafe { param.read_unaligned() };
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::debug!(
+                    param0 = pair[0],
+                    param1 = format_args!("{:#x}", pair[1]),
+                    "VRS: console SetShadingRateParam called (accepted as S_OK; said once)"
+                );
+            });
+        }
+        crate::object::S_OK
+    }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
@@ -2986,7 +3130,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -3037,8 +3181,10 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
-    (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
+    (124, state::shading_rate as *const ()),       // 0x3e0 -> 0x3f0 RSSetShadingRate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 -> 0x3f8 RSSetShadingRateImage
+    (126, state::shading_rate_param as *const ()), // 0x3f0 -> 0x400 SetShadingRateParam
+    (127, state::dispatch_mesh as *const ()),      // 0x3f8 -> 0x408 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
@@ -3298,5 +3444,68 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod vrs_tests {
+    use super::{LIST, list_table, newer_slot, object, parse_vrs_enabled, state};
+    use crate::object::S_OK;
+
+    #[test]
+    fn vrs_and_mesh_slots_map_to_expected_newer_offsets() {
+        assert_eq!(newer_slot(124) * 8, 0x3f0);
+        assert_eq!(newer_slot(125) * 8, 0x3f8);
+        assert_eq!(newer_slot(126) * 8, 0x400);
+        assert_eq!(newer_slot(127) * 8, 0x408);
+
+        let missing = object::d3d12_object(object::missing_table::<LIST, 160>());
+        let older = list_table(false);
+        assert_eq!(older[124], state::shading_rate as *const ());
+        assert_eq!(older[125], state::shading_rate_image as *const ());
+        assert_eq!(older[126], state::shading_rate_param as *const ());
+        assert_eq!(older[127], state::dispatch_mesh as *const ());
+
+        let newer = list_table(true);
+        assert_eq!(newer[0x3f0 / 8], state::shading_rate as *const ());
+        assert_eq!(newer[0x3f8 / 8], state::shading_rate_image as *const ());
+        assert_eq!(newer[0x400 / 8], state::shading_rate_param as *const ());
+        assert_eq!(newer[0x408 / 8], state::dispatch_mesh as *const ());
+
+        for offset in [0x3f0usize, 0x3f8, 0x400, 0x408] {
+            let slot = offset / 8;
+            assert_ne!(
+                newer[slot], missing[slot],
+                "newer list offset {offset:#x} must not fall through to missing_table"
+            );
+        }
+    }
+
+    #[test]
+    fn vrs_env_defaults_off_and_parses_truthy_values() {
+        assert!(!parse_vrs_enabled(None));
+        assert!(!parse_vrs_enabled(Some("")));
+        assert!(!parse_vrs_enabled(Some("0")));
+        assert!(!parse_vrs_enabled(Some("off")));
+        assert!(!parse_vrs_enabled(Some("false")));
+        assert!(!parse_vrs_enabled(Some("no")));
+        assert!(!parse_vrs_enabled(Some("2")));
+        assert!(parse_vrs_enabled(Some("1")));
+        assert!(parse_vrs_enabled(Some(" 1 ")));
+        assert!(parse_vrs_enabled(Some("on")));
+        assert!(parse_vrs_enabled(Some("TRUE")));
+        assert!(parse_vrs_enabled(Some("yes")));
+    }
+
+    #[test]
+    fn vrs_stubs_return_s_ok_when_default_off() {
+        let null = std::ptr::null();
+        let combiners = [0u32, 0u32];
+        let param = [1u32, 0u32];
+        assert_eq!(state::shading_rate(null, 0, combiners.as_ptr()), S_OK);
+        assert_eq!(state::shading_rate(null, 0, std::ptr::null()), S_OK);
+        assert_eq!(state::shading_rate_image(null, null), S_OK);
+        assert_eq!(state::shading_rate_param(null, &param), S_OK);
+        assert_eq!(state::shading_rate_param(null, std::ptr::null()), S_OK);
     }
 }

@@ -83,8 +83,103 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
             return;
         }
     }
-    // SAFETY: plain wait.
-    vivivi_gpu::framewaits::title_sleep(place, ms, || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) });
+    // SAFETY: plain wait, with high-resolution audio pacer for the title's
+    // short mixer sleep sites so audio wakes on time instead of overshooting.
+    vivivi_gpu::framewaits::title_sleep(place, ms, || {
+        #[cfg(windows)]
+        if place == 0x1e9_51bb {
+            super::audio::scheduling::mixer_pacer();
+        }
+        #[cfg(windows)]
+        if audio_pacer_wait(place, ms) {
+            sleep_audio_pacer(ms);
+            return;
+        }
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+    });
+}
+
+/// Only these two return addresses call the title's Sleep import thunk from
+/// audio pacing code. Keep render polling, Sleep(0), and long waits native.
+#[cfg(any(windows, test))]
+fn audio_pacer_wait(place: usize, ms: u32) -> bool {
+    matches!(place, 0x1e9_51bb | 0x43a_e2ad) && (1..=10).contains(&ms)
+}
+
+#[cfg(windows)]
+struct PacerTimer(HANDLE);
+
+#[cfg(windows)]
+impl PacerTimer {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+        };
+        let enabled = std::env::var("VIVIVI_AUDIO_PACER_HIRES")
+            .ok()
+            .is_none_or(|s| s.trim() != "0");
+        if !enabled {
+            return None;
+        }
+        // SYNCHRONIZE | TIMER_MODIFY_STATE. The unnamed timer auto-resets.
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                0x0010_0002,
+            )
+        };
+        (!timer.is_null()).then_some(Self(timer))
+    }
+
+    fn wait(&self, ms: u32) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer};
+        let due = -i64::from(ms) * 10_000;
+        // SAFETY: the calling thread owns this handle. Negative due times
+        // are relative, in 100 ns units. The wait never polls or spins.
+        unsafe {
+            SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) != 0
+                && host_wait_for_single_object(self.0, INFINITE) == 0
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PacerTimer {
+    fn drop(&mut self) {
+        // SAFETY: owns a non-null handle returned by CreateWaitableTimerExW.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static PACER_TIMER: Option<PacerTimer> = PacerTimer::open();
+}
+
+#[cfg(windows)]
+fn sleep_audio_pacer(ms: u32) {
+    use super::audio::telemetry;
+    let start = Instant::now();
+    let precise = PACER_TIMER
+        .try_with(|timer| timer.as_ref().is_some_and(|timer| timer.wait(ms)))
+        .unwrap_or(false);
+    if precise {
+        telemetry::PACER_HIGH_RES.hit();
+    } else {
+        // SAFETY: plain wait if the high-resolution timer is unsupported,
+        // disabled, or could not be armed.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        telemetry::PACER_HOST_SLEEP.hit();
+    }
+    let overshoot = start
+        .elapsed()
+        .saturating_sub(Duration::from_millis(u64::from(ms)))
+        .as_micros() as u64;
+    if overshoot >= 1_000 {
+        telemetry::PACER_OVERSHOOT.record(overshoot);
+    }
 }
 
 /// The longest spin `VIVIVI_WAIT_SPIN_US` takes; a longer value is cut to
@@ -357,6 +452,19 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    #[test]
+    fn only_short_audio_pacer_calls_use_the_precise_wait() {
+        for place in [0x1e9_51bb, 0x43a_e2ad] {
+            assert!(audio_pacer_wait(place, 1));
+            assert!(audio_pacer_wait(place, 10));
+            assert!(!audio_pacer_wait(place, 0));
+            assert!(!audio_pacer_wait(place, 11));
+            assert!(!audio_pacer_wait(place, u32::MAX));
+            assert!(!audio_pacer_wait(place + 1, 1));
+        }
+        assert!(!audio_pacer_wait(0x43c_4140, 4));
+    }
 
     #[test]
     fn the_spin_is_off_unless_set_and_bounded() {

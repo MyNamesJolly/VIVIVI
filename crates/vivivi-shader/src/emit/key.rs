@@ -66,6 +66,12 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("bounded_loops", 1),
     // `VIVIVI_SHADER_STRUCTURAL`.
     ("shader_structural", 1),
+    // `VIVIVI_LOAD_VEC`.
+    ("load_vec", 1),
+    // `VIVIVI_PHI_FORWARDERS`.
+    ("phi_forwarders", 1),
+    // `VIVIVI_HALF_LANES`.
+    ("half_lanes", 1),
     // `VIVIVI_ROUNDED_POINT_SAMPLES`.
     ("rounded_point_samples", 1),
     // `VIVIVI_CUBE_ARRAYS`.
@@ -91,6 +97,9 @@ fn takes(name: &str) -> bool {
         "loop_guard_break" => super::loop_guard_break_on(),
         "bounded_loops" => super::bounded_loops_on(),
         "shader_structural" => super::shader_structural_on(),
+        "load_vec" => super::load_vec_on(),
+        "phi_forwarders" => super::phi_forwarders_on(),
+        "half_lanes" => super::half_lanes_on(),
         "rounded_point_samples" => super::by_hash::rounded_point_samples_key(),
         "cube_arrays" => super::by_hash::cube_arrays_key(),
         "shadow_atlas_layout" => super::by_hash::shadow_atlas_layout_key(),

@@ -22,8 +22,14 @@ static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VIVIVI_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        let truthy = |v: String| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        };
+        std::env::var("VIVIVI_HDR").is_ok_and(truthy)
+            || std::env::var("DARNER_HDR").is_ok_and(truthy)
     })
 }
 
@@ -97,6 +103,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         if !hdr_enabled() {
             return None;
         }
+        crate::hdrauto::start();
         let Some(d) = output_desc() else {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
             return None;

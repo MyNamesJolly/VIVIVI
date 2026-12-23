@@ -268,12 +268,16 @@ extern "system" fn check_feature_support(
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
+    const OPTIONS6: u32 = 30; // D3D12_FEATURE_D3D12_OPTIONS6 (VRS)
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
+        OPTIONS6 => {
+            size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS6>()
+        }
         _ => {
             tracing::warn!(feature, size, "device: a feature query not implemented; refused");
             return E_NOTIMPL;
@@ -313,6 +317,22 @@ extern "system" fn check_feature_support(
             // Format, sample count, flags in; one quality level out for the
             // counts the hardware has.
             q[3] = u32::from(matches!(q[1], 1 | 2 | 4 | 8));
+            S_OK
+        }
+        OPTIONS6 => {
+            use windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS6;
+            let o6 = if crate::list::vrs_enabled() {
+                crate::host::host()
+                    .map(|h| h.vrs_options6())
+                    .unwrap_or_default()
+            } else {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS6::default()
+            };
+            // SAFETY: checked size and non-null.
+            unsafe {
+                data.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS6>()
+                    .write_unaligned(o6);
+            }
             S_OK
         }
         _ => feature_levels(data),

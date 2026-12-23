@@ -476,10 +476,18 @@ pub extern "system" fn XApuConnect(
         match std::thread::Builder::new()
             .name(format!("vivivi-apu-{w}"))
             .spawn(move || {
-                // Keep workers at NORMAL priority (not BELOW_NORMAL): the title
-                // polls `XApuDequeueResult` using `Sleep(0)`, which on Windows
-                // refuses to yield to BELOW_NORMAL threads and causes severe
-                // priority-inversion kernel spin on `audio (decoder commands)`.
+                // Register Opus workers in MMCSS "Pro Audio" (falling back to
+                // ABOVE_NORMAL if MMCSS is unavailable/disabled) so decode
+                // bursts never stall behind subrender / pipeline compiler threads,
+                // and flush denormals to zero.
+                #[cfg(windows)]
+                let _audio_class = {
+                    super::audio::scheduling::flush_denormals_ftz_daz();
+                    super::audio::scheduling::register_worker_pro_audio(
+                        "Opus",
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+                    )
+                };
                 vivivi_gpu::phasetimes::thread_role("audio (opus worker)");
                 let mut local_streams: Vec<Option<Stream>> = (0..shard_len).map(|_| None).collect();
                 let mut scratch = WorkerScratch::new();
@@ -1301,10 +1309,14 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     // Lock-free empty poll fast path: avoids contending on `shared.queue` with
     // worker threads while the title polls.
     if shared.ready_count.load(Ordering::Acquire) == 0 {
+        #[cfg(windows)]
+        super::audio::telemetry::OPUS_PENDING.hit();
         return PENDING_RESULTS;
     }
     let mut state = lock_queue(shared);
     let Some(result) = state.results.pop_front() else {
+        #[cfg(windows)]
+        super::audio::telemetry::OPUS_PENDING.hit();
         return PENDING_RESULTS;
     };
     shared.ready_count.fetch_sub(1, Ordering::AcqRel);

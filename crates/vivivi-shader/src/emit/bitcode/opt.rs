@@ -142,7 +142,9 @@ enum Key {
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
 mod bounded_loops;
+mod half_lanes;
 mod loop_guard_break;
+mod phi_forwarders;
 
 pub(super) struct Tree {
     pub(super) order: Vec<usize>,
@@ -326,6 +328,16 @@ impl Module {
         if passes & LANES != 0 {
             self.unnegate_branches();
         }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && !self.blocks.is_empty()
+            && crate::emit::half_lanes_on()
+            && self.split_f16x2_joins()
+        {
+            self.merge(passes);
+        }
+        if crate::emit::load_vec_on() {
+            self.optimize_raw_loads_and_alignment(passes);
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
@@ -334,20 +346,42 @@ impl Module {
         if passes & BLOCKS != 0 && self.join(passes & CARRIED != 0) {
             // Joining sequential blocks exposes new intra-block CSE / folding
             // opportunities and removes single-entry phis.
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CALLS) != 0
-                && self.merge(passes)
-            {
+            let mut post_changed = false;
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CALLS) != 0 {
+                post_changed |= self.merge(passes);
+            }
+            if post_changed {
                 if passes & FOLD != 0 {
                     self.prune();
                 }
                 if passes & LANES != 0 {
                     self.unnegate_branches();
                 }
-                if passes & DEAD != 0 {
-                    self.drop_dead();
+                if passes & (FOLD | DEAD) == (FOLD | DEAD)
+                    && !self.blocks.is_empty()
+                    && crate::emit::half_lanes_on()
+                    && self.split_f16x2_joins()
+                {
+                    self.merge(passes);
                 }
+            }
+            let lv_changed = if crate::emit::load_vec_on() {
+                self.optimize_raw_loads_and_alignment(passes)
+            } else {
+                false
+            };
+            if (post_changed || lv_changed) && passes & DEAD != 0 {
+                self.drop_dead();
+            }
+            if post_changed {
                 self.join(passes & CARRIED != 0);
             }
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && !self.blocks.is_empty()
+            && crate::emit::phi_forwarders_on()
+        {
+            self.fold_phi_forwarders();
         }
     }
 
@@ -579,7 +613,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -702,7 +736,7 @@ impl Module {
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
@@ -710,7 +744,7 @@ impl Module {
     }
 
     /// An integer constant's width and value (the bits of that width).
-    fn int_k(&self, v: V) -> Option<(u32, u64)> {
+    pub(super) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
         let (ty, Const::Int(x)) = &self.consts[i as usize] else {
             return None;
@@ -1341,7 +1375,7 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    pub(super) fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -1672,7 +1706,7 @@ impl Module {
     }
 
     /// Whether instruction `i` must stay whatever reads it.
-    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
+    pub(super) fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
