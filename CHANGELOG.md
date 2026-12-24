@@ -3,6 +3,22 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 21.1] – 2026-12-24
+
+Visual fidelity, indoor reflection, long-session lighting/memory, and phone readback fix wave on top of Wave 21 (`89d760a`).
+
+### Fixed
+- **Restored `legacy_mul` (`0 * Inf/NaN = 0`) and `precise` semantics on 25 core lighting/GI/reflection/underwater shaders:**
+  - Removed all 11 Wave 14A HLSL compute replacements (`230256e20bfd61ab`, `2dc364df5d3278b8` `FinalGather_0_1_1_0`, `3d547602bdedb4eb`, `46539424133f9b74`, `776d835da5ffa646` `Gather_Classified_18`, `87df99711607dd60`, `8cb27ccf2d50c606`, `940c2635dc1312f4` `FinalGather_1_1_1_0`, `982f3cccd5c04294`, `a53a7977fe762268`, `f0c91b4d2578f5bf` `CS_GenerateMaterialMasks`) that had stripped 9,500+ `legacy_mul` guards and 21,900+ `precise` qualifiers (including 3 shaders on LMB's NaN/Inf denylist). They now fall back cleanly to the lossless Wave 20B/21B `vivivi-shader` translator (`86` verified `.dxil` replacements remaining).
+  - Restored `precise` qualifiers stripped by Wave 3 (`9e6b865`) on all 14 remaining `shaders/replace/*.hlsl` replacements (including `2561af9577c47289` `ptfx_CS_lightAtlas_Sprite`, `7c1419b5888b6d38` `CS_Gather_Classified_4`, `7c649c422f6208e4`, `b96880482a17f632` / `c4183d3cbee28e8e` decal passes, and `d3c330847c597f3c` / `ecbdc68c0c21db6f` underwater mask tile classifiers).
+- **Indoor reflection fade grain (`crates/vivivi-shader/src/emit/by_hash/code.rs`, `tests/reflection_fade_noise.rs`):** ported LMB PR #552 patching `CS_GenerateMaterialMasks` (`f0c91b4d2578f5bf`) so the reflection fade RNG uses the full frame low byte instead of `frame & 7`, eliminating fixed reflection grain on polished indoor floors.
+- **Long-session stale taken-buffer overlap (`crates/vivivi-gpu/src/wcheap.rs`, `shadow.rs`):** ported LMB PR #305 — `wcheap::registering` clears stale overlapping takes before `regions::take`, `wcheap::released` untakes memory + calls `shadow::let_go_taken` regardless of `cpu_kind`, and `shadow::unregister` preserves live `taken` entries until untaken (fixes the late-session `regions: windows of title memory already over a buffer when it was taken` corruption warning).
+- **Phone photo / texture readback (`crates/vivivi-game/src/hooks.rs`, `apps/vivivi/src/copyback.rs`, `crates/vivivi-gpu/src/copyback/buffers.rs`, `resource.rs`, `list.rs`, `host.rs`):** ported LMB PR #605 (`LinearLayout::Init` padded row-pitch correction at `0x249_ABBA` / `0x249_C28C` / `0x249_C75B` for phone photo/JPEG readers) and PR #606 (honoring non-zero destination `(x, y, z)` corner and partial `source_box` extents in `read_back` / `ReadbackRows`).
+
+### Verified
+- **Unit tests:** `vivivi-shader` (`reflection_fade_noise` `2/2`), `vivivi-game` (`photo_layout_sites_call_the_same_retail_initializer` `1/1`), `vivivi-gpu` (`9/9` new/updated tests across `copyback`, `resource`, `list`, `shadow`, `wcheap`), `vivivi` (`copyback::tests` `3/3`) — all passing.
+- **Live Porch verification (`1920x1080`, `release-max` Fat-LTO `x86-64-v3`, `usable=86 refused=0`):** `0` errors, `0` warnings, `"photo layout pitch correction on"`, clean Porch visual capture (glass reflections, water, lighting), steady `~36.3–37.4 fps` (`27.8 ms` med at `1/1` native scale).
+
 ## [Wave 21] – 2026-12-24
 
 Lossless CPU, ray-tracing, descriptor/barrier, shader-compiler, and stability release combining Wave 21A/B/C with all 6 verified `_re` reverse-engineering leads (`re-leads-perf`) plus `VIVIVI_OPT_REUSE_FAST` and `VIVIVI_OPT_BARRIER_STACK` (zero loss of visual or audio fidelity; **16/16 consecutive City runs clean**, `0` errors).
