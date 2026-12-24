@@ -1331,6 +1331,34 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
+    const STACK_GROUPS: usize = 8;
+    if gs.len() <= STACK_GROUPS && crate::perf_flags::opt_barrier_stack() {
+        let mut args = [0u64; 2 + STACK_GROUPS];
+        let mut blobs: [&[u8]; STACK_GROUPS] = [&[]; STACK_GROUPS];
+        args[0] = u64::from(count);
+        args[1] = 1;
+        for (i, g) in gs.iter().enumerate() {
+            args[2 + i] = u64::from(g.kind) | u64::from(g.count) << 32;
+            let size = group_record_size(g.kind).unwrap_or(0);
+            let bytes = bytes_of(g.records, size * g.count as usize);
+            let res_off = match g.kind {
+                1 => Some(24usize),
+                2 => Some(16usize),
+                _ => None,
+            };
+            if let Some(off) = res_off
+                && size >= off + size_of::<usize>()
+            {
+                for rec in bytes.chunks_exact(size) {
+                    let raw = usize::from_ne_bytes(rec[off..off + size_of::<usize>()].try_into().unwrap());
+                    f.retain(raw as This);
+                }
+            }
+            blobs[i] = bytes;
+        }
+        f.put_with(BARRIER_GROUPS, &args[..2 + gs.len()], &blobs[..gs.len()]);
+        return;
+    }
     let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
     let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
     for g in gs {
@@ -1622,16 +1650,30 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                    groups.push(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
+                const STACK_GROUPS: usize = 8;
+                if n <= STACK_GROUPS && crate::perf_flags::opt_barrier_stack() {
+                    let mut groups = [Group { kind: 0, count: 0, records: std::ptr::null() }; STACK_GROUPS];
+                    let mut from = 2 + n;
+                    for (k, slot) in groups.iter_mut().take(n).enumerate() {
+                        let head = w[2 + k];
+                        let (kind, count) = (head as u32, (head >> 32) as u32);
+                        let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                        *slot = Group { kind, count, records: at(w, from, bytes) };
+                        from += bytes.div_ceil(8);
+                    }
+                    super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+                } else {
+                    let mut groups: Vec<Group> = Vec::with_capacity(n);
+                    let mut from = 2 + n;
+                    for k in 0..n {
+                        let head = w[2 + k];
+                        let (kind, count) = (head as u32, (head >> 32) as u32);
+                        let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                        groups.push(Group { kind, count, records: at(w, from, bytes) });
+                        from += bytes.div_ceil(8);
+                    }
+                    super::barrier_groups(list, n as u32, groups.as_ptr().cast());
                 }
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),

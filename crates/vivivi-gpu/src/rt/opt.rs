@@ -14,6 +14,10 @@
 //!   from title memory in a single contiguous read instead of per-field reads.
 //! - `VIVIVI_OPT_RT_SAID_LOCAL`: per-thread cache ahead of `walks_bound` / `walks_unbuilt`
 //!   so repeated binds skip even the shared mutex.
+//! - `VIVIVI_OPT_RT_BATCH_READ`: batch-reads contiguous RT build/rehydrate/geometry
+//!   descriptor arrays with `safecopy::copy_known` (eliminating per-field
+//!   `ReadProcessMemory` syscalls on stack-allocated build descs), avoids
+//!   `Vec::clone()` in `size_job`, and combines `standing` + `kept_place` lookups.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -30,6 +34,7 @@ struct Switches {
     no_positions: bool,
     one_read: bool,
     said_local: bool,
+    batch_read: bool,
     replace_off: bool,
 }
 
@@ -59,6 +64,7 @@ fn switches_init() -> &'static Switches {
             no_positions: enabled("VIVIVI_OPT_RT_NO_POSITIONS"),
             one_read: enabled("VIVIVI_OPT_RT_ONE_READ"),
             said_local: enabled("VIVIVI_OPT_RT_SAID_LOCAL"),
+            batch_read: enabled("VIVIVI_OPT_RT_BATCH_READ"),
             replace_off: crate::shader_replace::switched_off(),
         };
         tracing::info!(
@@ -68,6 +74,7 @@ fn switches_init() -> &'static Switches {
             no_positions = s.no_positions && s.replace_off,
             one_read = s.one_read,
             said_local = s.said_local,
+            batch_read = s.batch_read,
             "ray tracing CPU optimizations (VIVIVI_OPT_RT_*)"
         );
         s
@@ -294,6 +301,99 @@ pub(super) fn kept_place(dest: u64, need: u64) -> Option<(ID3D12Resource, Option
         .and_then(|m| m.get(&dest))
         .filter(|r| r.lease.is_none() && r.size == need)
         .map(|r| (r.resource.clone(), r.span.clone()))
+}
+
+// ---- BATCH_READ ----
+
+#[inline]
+pub(super) fn batch_read_on() -> bool {
+    switches().batch_read
+}
+
+/// Reads `dst.len()` contiguous bytes of title memory at `at` in one pass using
+/// VEH-guarded `safecopy::copy_known` (falling back to `host::read_into` on fault).
+/// Returns `false` if `at < 0x1_0000` or the read fails.
+#[inline]
+pub(super) fn read_bytes(at: u64, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    if at < 0x1_0000 {
+        return false;
+    }
+    crate::safecopy::copy_known(at as *const u8, dst.as_mut_ptr(), dst.len())
+        || crate::host::read_into(at as *const u8, dst)
+}
+
+/// Combined single-lock lookup for an update's standing structure size and (when
+/// `kept_place` is on and `dest` is already placed at `need` with no lease) its
+/// standing `(block, span)`, eliminating a second `MAP` lock per job in `rt::built`.
+#[allow(clippy::type_complexity)]
+pub(super) fn standing_and_placed(
+    dest: u64,
+    src_addr: u64,
+    top: bool,
+    is_update: bool,
+    full_size: u64,
+) -> (Option<u64>, Option<(ID3D12Resource, Option<Arc<super::Span>>)>) {
+    let kept = switches().kept;
+    let guard = super::map();
+    let Some(m) = guard.as_ref() else {
+        return (None, None);
+    };
+    let standing = if is_update {
+        m.get(&src_addr)
+            .filter(|s| s.top == top && s.updatable)
+            .map(|s| s.size)
+    } else {
+        None
+    };
+    let need = standing.unwrap_or(full_size);
+    let placed = if kept {
+        m.get(&dest)
+            .filter(|r| r.lease.is_none() && r.size == need)
+            .map(|r| (r.resource.clone(), r.span.clone()))
+    } else {
+        None
+    };
+    (standing, placed)
+}
+
+thread_local! {
+    /// Reusable buffer for `size_job` so bottom-level jobs with transforms,
+    /// packed indices, or quantised positions avoid cloning `Vec<GEOMETRY_DESC>`.
+    static SIZE_GEOMS: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with a slice of `geometries` patched in-place using a thread-local
+/// scratch buffer (or borrowed directly with zero copy when no indices need patching).
+pub(super) fn with_patched_geometries<R>(
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    stand_in: u64,
+    transforms: &[(usize, u64, [u32; 12])],
+    decodes: &[(usize, (u64, u64), u32, bool)],
+    positions: &[(usize, (u64, u64), u32, u32)],
+    f: impl FnOnce(&[D3D12_RAYTRACING_GEOMETRY_DESC]) -> R,
+) -> R {
+    if transforms.is_empty() && decodes.is_empty() && positions.is_empty() {
+        return f(geometries);
+    }
+    SIZE_GEOMS.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        scratch.extend_from_slice(geometries);
+        for &(g, ..) in transforms {
+            scratch[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for &(g, ..) in decodes {
+            scratch[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for &(g, ..) in positions {
+            scratch[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        f(&scratch)
+    })
 }
 
 // ---- LIVE_LEAN ----

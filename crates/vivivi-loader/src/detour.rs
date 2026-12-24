@@ -328,15 +328,17 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
 /// branch enters but at their first; `stub` may run in their place; no
 /// thread is executing those bytes (stubs go in before the title runs).
 pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    const MAX_STUB: usize = 256;
     if !(5..=MAX_DISPLACED).contains(&old.len()) {
         return Err(DetourError::Length(old.len()));
     }
-    if stub.len() > SLOT {
+    if stub.is_empty() || stub.len() > MAX_STUB {
         return Err(DetourError::Length(stub.len()));
     }
+    let alloc = stub.len().max(SLOT).next_multiple_of(16);
     let at = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + alloc <= PAGE;
         let index = match pages.iter().position(serves) {
             Some(index) => index,
             None => {
@@ -356,7 +358,7 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
             VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
             FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
         }
-        pages[index].1 = used + SLOT;
+        pages[index].1 = used + alloc;
         page + used
     };
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;

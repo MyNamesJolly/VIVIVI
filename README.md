@@ -1,14 +1,22 @@
-# VIVIVI (MyNamesJolly Performance Fork — Wave 17)
+# VIVIVI (MyNamesJolly Performance Fork — Wave 21)
 
 A heavily optimized fork of [VIctory](https://github.com/Marvisak/VIctory) / [larp](https://github.com/gamingwithhomie/larp), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
 
 **This repository contains no game files, code, or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-> **Current Build:** **Wave 17 (`psl-v14` PGO, fat-LTO, `x86-64-v3`)** — 12 new PE-verified native game CPU detours/patches (`VIVIVI_W17_HOOKS`, **`-7.23 ms/f`** `title_cpu_ms` in same-session `nohooks` A/B), passive `heapfeed` coarse-lock wait (`FEED_DIRECT` **`-45%` to `-69%`**, `20–36 us`), `z_cardbefore_ms` **`-98.5%`** (`0.60–0.68 → 0.01 ms`), adaptive SDL `gameinput` (**`-47%` to `-58%`**), specialized APU + AVX2 Opus/CELT (**`-21%` to `-40%`** `apu`, **`-28.5%` to `-69.8%`** `dsp`), `vivivi-land` **`-12%` to `-19%`**, `vivivi-reaper` **`-13%` to `-31%`**, `execute_ms` **`-3%` to `-20%`**, FSR `4.1.2` Native AA, HDR10, and **97 active replacement shaders (`usable=97 refused=0`)**. Recommended downtown phase order: `VIVIVI_PHASE_ORDER=1,81,25,11,78`.
+> **Current Build:** **Wave 21 (`release-max` Fat-LTO, `x86-64-v3`)** — lossless CPU, RT, descriptor/barrier, and shader-compiler overhaul combining Waves 18–21 with all 6 verified `_re` reverse-engineering leads (`VIVIVI_OPT_RT_BATCH_READ`, `VIVIVI_RT_COLLECTOR_ENTITY_PREFETCH`, `VIVIVI_SHADER_PACK_MEM`, `VIVIVI_OPT_OWNED_DIFF`, `VIVIVI_CONSTRAINED_NOTIFY`, live `When::Now` settings), `VIVIVI_TTAS_SPINFIX`, `VIVIVI_OPT_FENCE_WAIT`, `VIVIVI_OPT_REUSE_FAST`, `VIVIVI_OPT_BARRIER_STACK`, anti-crackle audio (Wave 20), and opt-in SM 5.1 MVFG frame gen. **3× 60s City benchmark:** median **`26.71 → 22.95 ms`** (`43.6 fps`, **`-14.1%`**), p95 **`33.74 → 27.77 ms`**, p99 **`40.63 → 30.00 ms`** (`-10.63 ms`), frames `>35 ms` **`54 → 3`** (**`-94.4%`**), **16/16 consecutive City runs clean (`0` errors)**. **3× 60s Porch:** p99 **`38.13 → 31.79 ms`**, `>35 ms` **`39 → 12`** (**`-69.2%`**). Zero loss of visual or audio fidelity.
 
 ---
 
-## Measured Performance (Waves 12 → 14A)
+## Measured Performance (Waves 12 → 21)
+
+### Wave 21 Final Verification (`3× 60s` each, `1920x1080`, default flags, zero fidelity loss)
+| Scene | Build | Median (FPS) | p95 | p99 | `>35 ms` | `>50 ms` | Card | Stability |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **City** | Wave 21 Base | `26.71 ms` (`37.4`) | `33.74 ms` | `40.63 ms` | `54` | `11` | `21.15 ms` | 1/3 `0x887A0007` |
+| **City** | **Wave 21 Final** | **`22.95 ms` (`43.6`, `-14.1%`)** | **`27.77 ms`** | **`30.00 ms`** | **`3` (`-94.4%`)** | **`1`** | **`20.02 ms`** | **0/3 (`16/16` clean, `0` err)** |
+| **Porch** | Wave 21 Base | `23.96 ms` (`41.7`) | `29.58 ms` | `38.13 ms` | `39` | `5` | `22.43 ms` | `0` err |
+| **Porch** | **Wave 21 Final** | **`23.78 ms` (`42.1`)** | **`28.64 ms`** | **`31.79 ms`** | **`12` (`-69.2%`)** | **`1`** | **`21.68 ms`** | **`0` err** |
 
 ### Test Rig & Settings
 | Component | Specification |

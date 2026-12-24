@@ -1164,7 +1164,7 @@ impl Module {
 mod tests {
     use super::*;
     use crate::emit::shader::{SLOT_MEMORY, Shader};
-    use crate::emit::{bitcode::Attr, with_load_vec};
+    use crate::emit::{bitcode::Attr, with_load_vec, with_shader_reuse};
 
     fn raw_loads(m: &Module) -> Vec<(u8, u32)> {
         let reached = m.reached();
@@ -1759,7 +1759,9 @@ mod tests {
         );
         s.m.terminate(b, Term::Ret);
 
-        with_load_vec(false, || s.m.optimise(super::super::opt::MODULE));
+        with_shader_reuse(false, || {
+            with_load_vec(false, || s.m.optimise(super::super::opt::MODULE));
+        });
         assert_eq!(raw_loads(&s.m), vec![(1, 4), (1, 4)]);
     }
 }

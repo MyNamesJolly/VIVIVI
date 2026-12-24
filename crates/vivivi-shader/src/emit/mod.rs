@@ -117,11 +117,14 @@ mod rect;
 mod sampler;
 mod sem;
 mod shader;
+mod store_provenance;
 mod threading;
 pub(crate) mod tile_balance;
 pub mod v2;
 pub mod validator;
 mod wave;
+
+pub use store_provenance::{StoreKind, StoreProvenance};
 
 pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
@@ -170,6 +173,108 @@ std::thread_local! {
     static LOAD_VEC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static PHI_FORWARDERS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static HALF_LANES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SHADER_D2_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static SHADER_REUSE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parses `VIVIVI_SHADER_D2`:
+/// - unset/empty/`0`/`off`/`false`/`no`/`none`: disabled (`0`, default until D2 passes are verified hang-free)
+/// - `1`/`on`/`true`/`yes`/`all`: all D2 passes (`bitcode::opt::D2`)
+/// - decimal or `0x` hex mask: masked to `bitcode::opt::D2` (or low 5 bits `0..=31` shifted to `BARRIER`)
+/// - comma-separated list of pass names (`barrier`, `ldsrange`, `wavesplit`, `deschoist`, `memfence`).
+fn parse_shader_d2(value: Option<&str>) -> u32 {
+    use bitcode::opt::{BARRIER, D2, DESCHOIST, LDSRANGE, MEMFENCE, WAVESPLIT};
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return 0;
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "false" | "no" | "none" => return 0,
+        "1" | "on" | "true" | "yes" | "all" => return D2,
+        _ => {}
+    }
+    let parsed_num = match lower.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => lower.parse::<u32>().ok(),
+    };
+    if let Some(n) = parsed_num {
+        if n & D2 != 0 {
+            return n & D2;
+        }
+        // Compact 5-bit mask: bit 0=BARRIER, 1=LDSRANGE, 2=WAVESPLIT, 3=DESCHOIST, 4=MEMFENCE.
+        let mut mask = 0u32;
+        if n & 1 != 0 { mask |= BARRIER; }
+        if n & 2 != 0 { mask |= LDSRANGE; }
+        if n & 4 != 0 { mask |= WAVESPLIT; }
+        if n & 8 != 0 { mask |= DESCHOIST; }
+        if n & 16 != 0 { mask |= MEMFENCE; }
+        return mask;
+    }
+    let mut mask = 0u32;
+    let mut matched_any = false;
+    for tok in lower.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        match tok {
+            "barrier" | "d2-1" => { mask |= BARRIER; matched_any = true; }
+            "ldsrange" | "d2-2" => { mask |= LDSRANGE; matched_any = true; }
+            "wavesplit" | "d2-3" => { mask |= WAVESPLIT; matched_any = true; }
+            "deschoist" | "d2-4" => { mask |= DESCHOIST; matched_any = true; }
+            "memfence" | "d2-5" => { mask |= MEMFENCE; matched_any = true; }
+            "all" => { mask |= D2; matched_any = true; }
+            _ => return 0,
+        }
+    }
+    if matched_any { mask } else { 0 }
+}
+
+/// `VIVIVI_SHADER_D2` (default OFF; opt-in via `1`/`all`/pass list): bitmask of
+/// exact D2 DXIL lifting passes (`BARRIER`, `LDSRANGE`, `WAVESPLIT`,
+/// `DESCHOIST`, `MEMFENCE` in `bitcode::d2`).
+pub fn shader_d2_mask() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = SHADER_D2_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| parse_shader_d2(std::env::var("VIVIVI_SHADER_D2").ok().as_deref()))
+}
+
+/// Whether any D2 pass is enabled (`VIVIVI_SHADER_D2`, default OFF).
+pub fn shader_d2_on() -> bool {
+    shader_d2_mask() != 0
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_d2<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SHADER_D2_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SHADER_D2_OVERRIDE.with(|c| c.replace(Some(mask)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// `VIVIVI_SHADER_REUSE` (default ON unless `0`/`off`/`false`/`no`): enables
+/// cross-block uniform heap descriptor reuse and raw SRV load narrowing/coalescing
+/// (`bitcode::reuse`).
+pub fn shader_reuse_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SHADER_REUSE_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VIVIVI_SHADER_REUSE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_reuse<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_bool_override(&SHADER_REUSE_OVERRIDE, on, f)
 }
 
 #[cfg(test)]
@@ -492,6 +597,12 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// Conservative upper bound on the GPU memory writes this shader can execute,
+    /// scanned from its assembled DXIL container.
+    pub fn store_provenance(&self) -> StoreProvenance {
+        StoreProvenance::scan_dxil(&self.dxil)
     }
 }
 
@@ -1684,5 +1795,25 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+
+    #[test]
+    fn shader_d2_switch_parses_bool_mask_and_pass_list() {
+        use super::bitcode::opt::{BARRIER, D2, DESCHOIST, LDSRANGE, MEMFENCE, WAVESPLIT};
+        use super::parse_shader_d2;
+        assert_eq!(parse_shader_d2(None), 0);
+        assert_eq!(parse_shader_d2(Some("")), 0);
+        assert_eq!(parse_shader_d2(Some("1")), D2);
+        assert_eq!(parse_shader_d2(Some("on")), D2);
+        assert_eq!(parse_shader_d2(Some("all")), D2);
+        for off in ["0", "off", "false", "no", "NONE", " Off "] {
+            assert_eq!(parse_shader_d2(Some(off)), 0, "{off:?}");
+        }
+        assert_eq!(parse_shader_d2(Some("barrier,memfence")), BARRIER | MEMFENCE);
+        assert_eq!(parse_shader_d2(Some("LDSRANGE, wavesplit, deschoist")), LDSRANGE | WAVESPLIT | DESCHOIST);
+        assert_eq!(parse_shader_d2(Some("0x1f")), D2);
+        assert_eq!(parse_shader_d2(Some("5")), BARRIER | WAVESPLIT);
+        assert_eq!(parse_shader_d2(Some(&format!("{}", BARRIER | DESCHOIST))), BARRIER | DESCHOIST);
+        assert_eq!(parse_shader_d2(Some("unknown_token")), 0);
     }
 }

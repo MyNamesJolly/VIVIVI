@@ -134,6 +134,11 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Per-object CPU mirror for `VIVIVI_OPT_OWNED_DIFF`: populated lazily on
+    /// the first `Upload::Written` of an `uploaded` object (`4 KiB..=64 MiB`)
+    /// so subsequent unlocks and open-lock submissions upload only modified
+    /// 64 B-aligned spans. Lock order: ALWAYS acquired BEFORE `OWNED_SENDS`.
+    uploaded_mirror: Mutex<Option<Box<[u8]>>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2022,6 +2027,7 @@ impl Shadow {
             lines: None,
             fed_mapped: 0,
             uploaded: None,
+            uploaded_mirror: Mutex::new(None),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -3861,6 +3867,8 @@ pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    /// Destination byte offset inside `copy.buffer`.
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -3947,10 +3955,185 @@ fn first_sends(
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
 /// `Host::small_send`). The piece is cut, the bytes read and the upload
+const OWNED_DIFF_MIN_BYTES: u64 = 4096;
+const OWNED_DIFF_MAX_BYTES: u64 = 64 << 20;
+const OWNED_DIFF_GAP: usize = 4096;
+const OWNED_DIFF_MAX_SPANS: usize = 16;
+
+/// `[calls, zero_diff_calls, full_bytes, sent_bytes]` for `VIVIVI_OPT_OWNED_DIFF`.
+static OWNED_DIFF_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Finds 64-byte-aligned dirty spans `(start, end)` where `src[..mirror.len()]`
+/// differs from `mirror`, coalescing clean gaps smaller than `OWNED_DIFF_GAP`.
+/// Returns `None` if a page faulted during the AVX2 scan.
+fn find_dirty_spans(src: *const u8, mirror: &[u8], out: &mut Vec<(usize, usize)>) -> Option<()> {
+    out.clear();
+    let len = mirror.len();
+    let mut pos = 0usize;
+    while pos < len {
+        // SAFETY: `src` is a committed title heap range; VEH guards faults in `find_diff_known`.
+        let d = crate::safecopy::find_diff_known(
+            unsafe { src.add(pos) },
+            unsafe { mirror.as_ptr().add(pos) },
+            len - pos,
+        )?;
+        if d == len - pos {
+            break;
+        }
+        let s = (pos + d) & !63;
+        let mut e = ((pos + d + 64) & !63).min(len);
+        while e < len {
+            let probe = (len - e).min(OWNED_DIFF_GAP);
+            // SAFETY: as above.
+            let nd = crate::safecopy::find_diff_known(
+                unsafe { src.add(e) },
+                unsafe { mirror.as_ptr().add(e) },
+                probe,
+            )?;
+            if nd == probe {
+                break;
+            }
+            e = ((e + nd + 64) & !63).min(len);
+        }
+        out.push((s, e));
+        pos = e.saturating_add(OWNED_DIFF_GAP).min(len);
+    }
+    if out.len() > OWNED_DIFF_MAX_SPANS {
+        let first = out[0].0;
+        let last = out[out.len() - 1].1;
+        out.clear();
+        out.push((first, last));
+    }
+    Some(())
+}
+
+/// Uploads `spans` from `mirror` into `OWNED_SENDS` for `shadow`.
+/// Strict lock order: caller holds `shadow.uploaded_mirror` and does NOT hold `OWNED_SENDS`.
+fn queue_mirror_spans(
+    shadow: &Arc<Shadow>,
+    mirror: &[u8],
+    spans: &[(usize, usize)],
+    object: &Arc<crate::bufobj::Object>,
+) -> bool {
+    let mut made: Option<crate::staging::Made> = None;
+    let mut idx = 0usize;
+    while idx < spans.len() {
+        let (s, e) = spans[idx];
+        let span_len = (e - s) as u64;
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(span_len, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                // SAFETY: `piece.data` is mapped upload memory of at least `span_len` bytes,
+                // and `mirror[s..e]` is readable caller-owned RAM.
+                if !crate::safecopy::copy_known(unsafe { mirror.as_ptr().add(s) }, data, e - s) {
+                    let into = unsafe { std::slice::from_raw_parts_mut(data, e - s) };
+                    into.copy_from_slice(&mirror[s..e]);
+                }
+                sends.sends.push(OwnedSend {
+                    copy: shadow.clone(),
+                    upload,
+                    offset,
+                    at: s as u64,
+                    len: span_len,
+                    arena,
+                });
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                drop(made.take());
+                idx += 1;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    drop(made);
+    crate::bufobj::sent(object, crate::bufobj::Sent::Close, mirror);
+    true
+}
+
+/// Dirty-span AVX2 upload path for `Shadow::uploaded` objects (`VIVIVI_OPT_OWNED_DIFF`).
+/// Returns `true` if handled, `false` to fall back to full `owned_upload`.
+fn owned_upload_diff(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) -> bool {
+    let len = shadow.len as usize;
+    if !crate::regions::in_committed_heap(shadow.start as usize, len) {
+        return false;
+    }
+    let mut guard = shadow.uploaded_mirror.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let mut mirror = vec![0u8; len].into_boxed_slice();
+        if !crate::host::read_title(shadow.start as *const u8, &mut mirror) {
+            mirror.fill(0);
+        }
+        let ok = queue_mirror_spans(shadow, &mirror, &[(0, len)], object);
+        if ok {
+            *guard = Some(mirror);
+        }
+        return true;
+    }
+    let mirror = guard.as_mut().unwrap();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(8);
+    if find_dirty_spans(shadow.start as *const u8, mirror, &mut spans).is_none() {
+        *guard = None;
+        return false;
+    }
+    let calls = OWNED_DIFF_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    OWNED_DIFF_STATS[2].fetch_add(len as u64, Ordering::Relaxed);
+    if spans.is_empty() {
+        OWNED_DIFF_STATS[1].fetch_add(1, Ordering::Relaxed);
+        crate::bufobj::sent(object, crate::bufobj::Sent::Close, mirror);
+    } else {
+        let mut sent_bytes = 0u64;
+        for &(s, e) in &spans {
+            if !crate::host::read_title((shadow.start + s as u64) as *const u8, &mut mirror[s..e]) {
+                mirror[s..e].fill(0);
+            }
+            sent_bytes += (e - s) as u64;
+        }
+        if !queue_mirror_spans(shadow, mirror, &spans, object) {
+            *guard = None;
+        } else {
+            OWNED_DIFF_STATS[3].fetch_add(sent_bytes, Ordering::Relaxed);
+        }
+    }
+    if calls == 1000 || calls % 10000 == 0 {
+        let zero = OWNED_DIFF_STATS[1].load(Ordering::Relaxed);
+        let full_b = OWNED_DIFF_STATS[2].load(Ordering::Relaxed);
+        let sent_b = OWNED_DIFF_STATS[3].load(Ordering::Relaxed);
+        let saved_pct = if full_b > 0 { 100.0 * (1.0 - sent_b as f64 / full_b as f64) } else { 0.0 };
+        tracing::info!(
+            calls,
+            zero_diff = zero,
+            full_mb = format_args!("{:.1}", full_b as f64 / (1024.0 * 1024.0)),
+            sent_mb = format_args!("{:.1}", sent_b as f64 / (1024.0 * 1024.0)),
+            saved_pct = format_args!("{saved_pct:.1}%"),
+            "owned_diff: buffer object dirty-span upload stats"
+        );
+    }
+    true
+}
+
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if matches!(why, Upload::Written)
+        && crate::perf_flags::opt_owned_diff()
+        && (OWNED_DIFF_MIN_BYTES..=OWNED_DIFF_MAX_BYTES).contains(&shadow.len)
+        && let Some(object) = shadow.uploaded.as_ref()
+        && owned_upload_diff(shadow, object)
+    {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4113,7 +4296,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5381,5 +5564,35 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn find_dirty_spans_covers_every_modified_byte_and_coalesces_small_gaps() {
+        let len: usize = 65536 + 137;
+        let mirror: Vec<u8> = (0usize..len).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
+        let mut src = mirror.clone();
+        let mut spans = Vec::new();
+
+        // Unchanged -> 0 spans.
+        super::find_dirty_spans(src.as_ptr(), &mirror, &mut spans).expect("scan ok");
+        assert!(spans.is_empty());
+
+        // Two close diffs (gap < 4096) coalesce into 1 span; a distant diff forms a 2nd span; tail byte forms a 3rd.
+        src[100] ^= 0x01;
+        src[2500] ^= 0x02;
+        src[20000] ^= 0x04;
+        src[len - 1] ^= 0x08;
+        super::find_dirty_spans(src.as_ptr(), &mirror, &mut spans).expect("scan ok");
+        assert_eq!(spans.len(), 3, "spans={spans:?}");
+        // Apply only the spans to a copy of mirror and assert 100% byte equality with src.
+        let mut patched = mirror.clone();
+        for &(s, e) in &spans {
+            assert_eq!(s % 64, 0, "unaligned span start {s}");
+            patched[s..e].copy_from_slice(&src[s..e]);
+        }
+        assert_eq!(patched, src);
+
+        // Fault returns None.
+        assert!(super::find_dirty_spans(std::ptr::null(), &mirror, &mut spans).is_none());
     }
 }

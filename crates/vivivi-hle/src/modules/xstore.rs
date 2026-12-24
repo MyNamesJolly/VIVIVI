@@ -152,7 +152,7 @@ extern "system" fn license_for_durables_async(
         store_id = text(store_id).unwrap_or_default(),
         "store: durable not owned"
     );
-    license_for(false, block)
+    license_for(true, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)

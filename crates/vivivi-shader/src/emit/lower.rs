@@ -3989,6 +3989,7 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
+                                s.title_lds_dwords = s.lds_dwords;
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
@@ -5692,6 +5693,13 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        self.s.m.note_store_handle(
+            h,
+            super::StoreProvenance {
+                store_flags: super::StoreProvenance::STORES_RAW_MEMORY_ADDR,
+                ..super::StoreProvenance::no_stores()
+            },
+        );
         let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -10267,6 +10275,30 @@ impl<'a> Lower<'a> {
                 })();
                 self.cur = here;
                 let h = made?;
+                if !sampler && props.0 & 0x1000 != 0 {
+                    use super::{StoreKind, StoreProvenance as Stores};
+                    let kind = match props.0 & 0xff {
+                        10..=12 => StoreKind::Buffer,
+                        _ => StoreKind::Image,
+                    };
+                    let mut stores = Stores::no_stores();
+                    if !self.x.res.waterfall.loads.contains(load)
+                        && let Some(a) = self.scalar.get(load)
+                        && let Some(rp) = self.x.native.layout.get(a.param)
+                        && rp.root == RootType::Table
+                        && a.dynamic.is_none()
+                    {
+                        let dword = a.offset / 4 + u32::from(*first);
+                        if dword.is_multiple_of(8) {
+                            stores.note_table(rp.slot, dword, kind);
+                        } else {
+                            stores.note_dynamic(kind);
+                        }
+                    } else {
+                        stores.note_dynamic(kind);
+                    }
+                    self.s.m.note_store_handle(h, stores);
+                }
                 self.handles.insert(key, h);
                 Ok(h)
             }

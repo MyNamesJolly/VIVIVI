@@ -1663,7 +1663,9 @@ impl TableCache {
     /// Forgets every list, at a list's reset; keeps the vectors' room.
     fn forget(&mut self) {
         self.window = None;
-        self.by_key.clear();
+        if !self.by_key.is_empty() || !crate::perf_flags::opt_reuse_fast() {
+            self.by_key.clear();
+        }
         self.used = 0;
     }
 

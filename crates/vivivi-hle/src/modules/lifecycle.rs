@@ -24,8 +24,29 @@ type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 /// Registration id, routine and context of each suspend routine.
 static ROUTINES: Mutex<Vec<(usize, Routine, usize)>> = Mutex::new(Vec::new());
 
+/// Registration id, routine and context of each constrained-state routine.
+static CONSTRAINED_ROUTINES: Mutex<Vec<(usize, Routine, usize)>> = Mutex::new(Vec::new());
+
 fn routines() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
     ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn constrained_routines() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
+    CONSTRAINED_ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `VIVIVI_CONSTRAINED_NOTIFY=0`: skip delivering `constrained(1)` ahead of
+/// `state(1)` on close (default ON: matches console ordering `constrained(1)`
+/// -> `state(1)` on suspend, `state(0)` -> `constrained(0)` on resume).
+fn constrained_notify_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VIVIVI_CONSTRAINED_NOTIFY").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        });
+        tracing::info!(on, "lifecycle: app constrained change notifications (VIVIVI_CONSTRAINED_NOTIFY)");
+        on
+    })
 }
 
 /// How long the console lets suspend routines run before it ends the title.
@@ -54,6 +75,65 @@ pub extern "system" fn RegisterAppStateChangeNotification(
 
 pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
     routines().retain(|&(id, ..)| id != registration);
+}
+
+pub extern "system" fn RegisterAppConstrainedChangeNotification(
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
+) -> u32 {
+    let Some(routine) = routine else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if registration.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    constrained_routines().push((id, routine, context as usize));
+    tracing::debug!(id, "lifecycle: RegisterAppConstrainedChangeNotification");
+    // SAFETY: checked non-null; the title passes room for its registration.
+    unsafe { registration.write(id) };
+    0
+}
+
+pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
+    constrained_routines().retain(|&(id, ..)| id != registration);
+}
+
+/// Fires console suspend callbacks in console order: `constrained(1)` first
+/// (when enabled), then `state(1)`.
+fn dispatch_suspend(
+    constrained: &[(usize, Routine, usize)],
+    state: &[(usize, Routine, usize)],
+    send_constrained: bool,
+) {
+    if send_constrained {
+        for &(_, routine, context) in constrained {
+            routine(1, context as *mut c_void);
+        }
+    }
+    for &(_, routine, context) in state {
+        routine(1, context as *mut c_void);
+    }
+}
+
+/// Fires console resume callbacks in console order: `state(0)` first, then
+/// `constrained(0)` (when enabled).
+#[allow(dead_code)]
+fn dispatch_resume(
+    constrained: &[(usize, Routine, usize)],
+    state: &[(usize, Routine, usize)],
+    send_constrained: bool,
+) {
+    for &(_, routine, context) in state {
+        routine(0, context as *mut c_void);
+    }
+    if send_constrained {
+        for &(_, routine, context) in constrained {
+            routine(0, context as *mut c_void);
+        }
+    }
 }
 
 /// The window procedure a title window had before ours.
@@ -300,8 +380,15 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let constrained = constrained_routines().clone();
     let suspend = routines().clone();
-    tracing::info!(routines = suspend.len(), "title: suspending ({why})");
+    let send_constrained = constrained_notify_enabled();
+    tracing::info!(
+        constrained = constrained.len(),
+        routines = suspend.len(),
+        send_constrained,
+        "title: suspending ({why})"
+    );
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -319,9 +406,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     std::thread::spawn(move || {
         vivivi_tracy::thread_name("vivivi: title suspend routines");
         super::placement::title_thread();
-        for (_, routine, context) in suspend {
-            routine(1, context as *mut c_void);
-        }
+        dispatch_suspend(&constrained, &suspend, send_constrained);
         finish("suspended");
     });
     std::thread::spawn(move || {
@@ -403,8 +488,65 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
             hle_export!(UnregisterAppStateChangeNotification),
+            hle_export!(RegisterAppConstrainedChangeNotification),
+            hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "system" fn record_constrained(val: u8, ctx: *mut c_void) {
+        let log = unsafe { &mut *(ctx as *mut Vec<(&'static str, u8)>) };
+        log.push(("constrained", val));
+    }
+
+    extern "system" fn record_state(val: u8, ctx: *mut c_void) {
+        let log = unsafe { &mut *(ctx as *mut Vec<(&'static str, u8)>) };
+        log.push(("state", val));
+    }
+
+    #[test]
+    fn constrained_registration_and_console_ordering() {
+        let mut reg = 0usize;
+        assert_eq!(
+            RegisterAppConstrainedChangeNotification(None, std::ptr::null_mut(), &raw mut reg),
+            ERROR_INVALID_PARAMETER
+        );
+        assert_eq!(
+            RegisterAppConstrainedChangeNotification(Some(record_constrained), std::ptr::null_mut(), std::ptr::null_mut()),
+            ERROR_INVALID_PARAMETER
+        );
+
+        let mut events: Vec<(&'static str, u8)> = Vec::new();
+        let ctx = (&raw mut events).cast::<c_void>();
+        let mut reg_c = 0usize;
+        let mut reg_s = 0usize;
+        assert_eq!(RegisterAppConstrainedChangeNotification(Some(record_constrained), ctx, &raw mut reg_c), 0);
+        assert_eq!(RegisterAppStateChangeNotification(Some(record_state), ctx, &raw mut reg_s), 0);
+        assert_ne!(reg_c, 0);
+        assert_ne!(reg_s, 0);
+
+        let c_snap = constrained_routines().clone();
+        let s_snap = routines().clone();
+        dispatch_suspend(&c_snap, &s_snap, true);
+        dispatch_resume(&c_snap, &s_snap, true);
+        assert_eq!(
+            events,
+            vec![("constrained", 1), ("state", 1), ("state", 0), ("constrained", 0)]
+        );
+
+        events.clear();
+        dispatch_suspend(&c_snap, &s_snap, false);
+        assert_eq!(events, vec![("state", 1)]);
+
+        UnregisterAppConstrainedChangeNotification(reg_c);
+        UnregisterAppStateChangeNotification(reg_s);
+        assert!(!constrained_routines().iter().any(|&(id, ..)| id == reg_c));
+        assert!(!routines().iter().any(|&(id, ..)| id == reg_s));
     }
 }

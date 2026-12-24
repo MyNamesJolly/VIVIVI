@@ -254,6 +254,74 @@ std::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl vivivi_find_diff_avx2",
+    ".def vivivi_find_diff_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc vivivi_find_diff_avx2",
+    "vivivi_find_diff_avx2:",
+    ".seh_endprologue",
+    ".globl vivivi_find_diff_avx2_start",
+    "vivivi_find_diff_avx2_start:",
+    "xor r9d, r9d",
+    "cmp r8, 128",
+    "jb 2f",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rcx + r9]",
+    "vpcmpeqb ymm0, ymm0, ymmword ptr [rdx + r9]",
+    "vmovdqu ymm1, ymmword ptr [rcx + r9 + 32]",
+    "vpcmpeqb ymm1, ymm1, ymmword ptr [rdx + r9 + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + r9 + 64]",
+    "vpcmpeqb ymm2, ymm2, ymmword ptr [rdx + r9 + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + r9 + 96]",
+    "vpcmpeqb ymm3, ymm3, ymmword ptr [rdx + r9 + 96]",
+    "vpand ymm0, ymm0, ymm1",
+    "vpand ymm2, ymm2, ymm3",
+    "vpand ymm0, ymm0, ymm2",
+    "vpmovmskb eax, ymm0",
+    "cmp eax, -1",
+    "jne 2f",
+    "add r9, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 1b",
+    "2:",
+    "cmp r8, 32",
+    "jb 3f",
+    "vmovdqu ymm0, ymmword ptr [rcx + r9]",
+    "vpcmpeqb ymm0, ymm0, ymmword ptr [rdx + r9]",
+    "vpmovmskb eax, ymm0",
+    "not eax",
+    "test eax, eax",
+    "jnz 4f",
+    "add r9, 32",
+    "sub r8, 32",
+    "jmp 2b",
+    "4:",
+    "bsf eax, eax",
+    "add rax, r9",
+    "vzeroupper",
+    "ret",
+    "3:",
+    "test r8, r8",
+    "jz 5f",
+    "movzx eax, byte ptr [rcx + r9]",
+    "cmp al, byte ptr [rdx + r9]",
+    "jne 5f",
+    "inc r9",
+    "dec r8",
+    "jmp 3b",
+    "5:",
+    ".globl vivivi_find_diff_avx2_end",
+    "vivivi_find_diff_avx2_end:",
+    "mov rax, r9",
+    "vzeroupper",
+    "ret",
+    ".globl vivivi_find_diff_avx2_fault",
+    "vivivi_find_diff_avx2_fault:",
+    "vzeroupper",
+    "mov rax, -1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -262,12 +330,18 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn vivivi_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn vivivi_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Compares `a[..len]` against `b[..len]`, returning the first differing
+    /// byte offset (`0..len`), `len` if equal, or `usize::MAX` if a page faulted.
+    fn vivivi_find_diff_avx2(a: *const u8, b: *const u8, len: usize) -> usize;
     /// The copy instructions, and where a fault in them goes on.
     static vivivi_read_in_place_at: u8;
     static vivivi_read_in_place_fault: u8;
     static vivivi_read_in_place_avx2_start: u8;
     static vivivi_read_in_place_avx2_end: u8;
     static vivivi_read_in_place_avx2_fault: u8;
+    static vivivi_find_diff_avx2_start: u8;
+    static vivivi_find_diff_avx2_end: u8;
+    static vivivi_find_diff_avx2_fault: u8;
 }
 
 /// Fault-safe in-place copy using 32-byte AVX2 `vmovdqu` bursts when supported
@@ -323,6 +397,12 @@ pub(crate) fn install() {
             let avx_end = std::ptr::addr_of!(vivivi_read_in_place_avx2_end) as usize;
             if rip >= avx_start && rip < avx_end {
                 context.Rip = std::ptr::addr_of!(vivivi_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let diff_start = std::ptr::addr_of!(vivivi_find_diff_avx2_start) as usize;
+            let diff_end = std::ptr::addr_of!(vivivi_find_diff_avx2_end) as usize;
+            if rip >= diff_start && rip < diff_end {
+                context.Rip = std::ptr::addr_of!(vivivi_find_diff_avx2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             if rip == std::ptr::addr_of!(vivivi_read_in_place_at) as usize {
@@ -548,6 +628,41 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
+/// Fault-safe AVX2 byte comparison between `a[..len]` (title memory) and
+/// `b[..len]` (caller-owned buffer). Returns `Some(offset)` of the first
+/// differing byte (`len` if all bytes match), or `None` if a page faulted
+/// or AVX2 is unavailable.
+#[inline]
+pub(crate) fn find_diff_known(a: *const u8, b: *const u8, len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let ok = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => {
+                let s = if std::arch::is_x86_feature_detected!("avx2") { 2 } else { 1 };
+                HAS_AVX2.store(s, std::sync::atomic::Ordering::Relaxed);
+                s == 2
+            }
+            s => s == 2,
+        };
+        if !ok {
+            return None;
+        }
+        // SAFETY: `install()` ran and VEH covers `[vivivi_find_diff_avx2_start, vivivi_find_diff_avx2_end)`.
+        let r = unsafe { vivivi_find_diff_avx2(a, b, len) };
+        if r == usize::MAX { None } else { Some(r) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a, b, len);
+        None
+    }
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
 /// it did not (the source is not known readable, the runtime is changing
 /// the range's mapping, or reads in place are off): the caller then reads
@@ -740,6 +855,31 @@ mod tests {
         let mut dst = [0u8; 512];
         for fault_len in [1usize, 2, 4, 8, 16, 17, 32, 48, 64, 65, 100, 128, 129, 256, 512] {
             assert!(!unsafe { copy_known_installed(dst.as_mut_ptr(), std::ptr::null(), fault_len) }, "expected fault for len={fault_len}");
+        }
+    }
+
+    #[test]
+    fn find_diff_known_matches_all_lengths_and_catches_fault() {
+        install();
+        for len in [0usize, 1, 7, 15, 31, 32, 33, 63, 64, 127, 128, 129, 255, 256, 513, 4096] {
+            let a: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(41).wrapping_add(3)) as u8).collect();
+            let mut b = a.clone();
+            assert_eq!(find_diff_known(a.as_ptr(), b.as_ptr(), len), Some(len), "equal len={len}");
+            if len > 0 {
+                let test_pos = [0, 1, 15, 31, 32, 63, 64, 95, 96, 127, 128, len / 2, len - 1];
+                for p in test_pos {
+                    if p >= len {
+                        continue;
+                    }
+                    b[p] ^= 0x80;
+                    assert_eq!(find_diff_known(a.as_ptr(), b.as_ptr(), len), Some(p), "diff len={len} p={p}");
+                    b[p] ^= 0x80;
+                }
+            }
+        }
+        let b = [0u8; 256];
+        for flen in [1usize, 16, 32, 128, 256] {
+            assert_eq!(find_diff_known(std::ptr::null(), b.as_ptr(), flen), None, "fault flen={flen}");
         }
     }
 }

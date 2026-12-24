@@ -66,6 +66,10 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("bounded_loops", 1),
     // `VIVIVI_SHADER_STRUCTURAL`.
     ("shader_structural", 1),
+    // `VIVIVI_SHADER_D2`.
+    ("shader_d2", 1),
+    // `VIVIVI_SHADER_REUSE`.
+    ("shader_reuse", 1),
     // `VIVIVI_LOAD_VEC`.
     ("load_vec", 1),
     // `VIVIVI_PHI_FORWARDERS`.
@@ -97,6 +101,8 @@ fn takes(name: &str) -> bool {
         "loop_guard_break" => super::loop_guard_break_on(),
         "bounded_loops" => super::bounded_loops_on(),
         "shader_structural" => super::shader_structural_on(),
+        "shader_d2" => super::shader_d2_on(),
+        "shader_reuse" => super::shader_reuse_on(),
         "load_vec" => super::load_vec_on(),
         "phi_forwarders" => super::phi_forwarders_on(),
         "half_lanes" => super::half_lanes_on(),

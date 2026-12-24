@@ -19,13 +19,23 @@
 //!   - `VIVIVI_TUPDATE_PREFETCH`: `0x04EE_A9A0` (`prefetcht0 [rax+0x40]`).
 //!   - `VIVIVI_ANIM_LPT_PRIO`: `0x0007_487B` (anim post-job priority promotion).
 //!   - `VIVIVI_STREAM_BIT_TEST_OR`: `0x04D9_EDF0` (test-before-`lock or`).
+//! - Wave 21C native CPU wins (byte-verified against live PE):
+//!   - `VIVIVI_OPT_FENCE_WAIT`: `0x04FB_0AD0` (`SpinWaitFence` — fixes AMD `mwaitx`
+//!     QPC-vs-TSC ~350x short timeout with 64-iter spin + `WaitOnAddress(25ms)`).
+//!   - `VIVIVI_RT_COLLECTOR_PREFETCH`: `0x0326_2703` (4-record / 96 B `prefetcht0`
+//!     lookahead in Scarlett's serial RT scene collector `RayTracing_GatherInstances`).
+//!   - `VIVIVI_TTAS_SPINFIX`: `0x0000_4B40` (`CritSec_Enter` TTAS + inline TLS +
+//!     exponential `PAUSE` backoff) & `0x04D9_DA60` (`sysTaskQueue_Pop` `PAUSE` on
+//!     contention retry; leaves `0x0003_1E30` to `hooks::wave13_helpers`).
 //!
 //! Note: `0x04DA_9EC0` (`VIVIVI_FAST_SCAN_4DA9EC0`) is implemented directly in
 //! `hooks.rs` (`page_sweep_release_avx2_entry`, upgraded to 128 B/iter `vptest`)
 //! so there is no double-hook conflict with `VIVIVI_W13_HELPER_HOOKS`.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const TITLE_IMAGE_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -939,6 +949,598 @@ fn install_stream_bit_test_or(base: usize, size: usize) {
 }
 
 // ---------------------------------------------------------------------------
+// 7. VIVIVI_OPT_FENCE_WAIT (`0x04FB_0AD0` SpinWaitFence: 64-spin + WaitOnAddress)
+// ---------------------------------------------------------------------------
+//
+// Stock `0x04FB_0AD0` (`SpinWaitFence`) computes a 100 us timeout in QPC ticks
+// (~1,000 ticks at 10 MHz) and passes it in `ebx` into AMD `mwaitx`, which
+// counts TSC cycles (~0.25 us on a 4 GHz CPU — ~350-400x too short), dropping
+// immediately into `Sleep(0)`/`Sleep(1)` spin loops (or #UD traps on Intel).
+// Replacing `0x04FB_0AD0` with a 64-iteration `spin_loop()` fast path followed
+// by `WaitOnAddress` (25 ms safety ceiling; woken immediately by
+// `vivivi_gpu::fence::set`'s `WakeByAddressAll`) fixes both AMD and Intel and
+// avoids kernel syscalls on sub-microsecond completions.
+
+const FENCE_WAIT_RVA: usize = 0x04FB_0AD0;
+/// `push r15..rbx; sub rsp, 0x58` (16 bytes, 0 RIP-relative operands).
+const FENCE_WAIT_PROLOGUE: [u8; 16] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58,
+];
+const FENCE_DEFAULT_COMPARE_RVA: usize = 0x0010_A330;
+/// `sub rcx, rdx; bt rcx, 0x37; setae al; ret` (12 bytes).
+const FENCE_DEFAULT_COMPARE_BYTES: [u8; 12] = [
+    0x48, 0x29, 0xD1, 0x48, 0x0F, 0xBA, 0xE1, 0x37, 0x0F, 0x93, 0xC0, 0xC3,
+];
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+const FENCE_WAIT_SPIN_ITERS: usize = 64;
+
+type WaitOnAddressFn = unsafe extern "system" fn(
+    address: *const c_void,
+    compare_address: *const c_void,
+    address_size: usize,
+    milliseconds: u32,
+) -> i32;
+
+static FENCE_WAIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static FENCE_DEFAULT_COMPARE_ADDR: AtomicUsize = AtomicUsize::new(0);
+static FENCE_FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static FENCE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static FENCE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when `VIVIVI_OPT_FENCE_WAIT` is installed on `0x04FB_0AD0`,
+/// allowing `hooks::fence_wait` (`0x04FB_0A90`) to skip redundant double-hooking.
+pub fn opt_fence_wait_active() -> bool {
+    FENCE_WAIT_ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn resolve_wait_on_address() -> Option<WaitOnAddressFn> {
+    static FN: OnceLock<Option<WaitOnAddressFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        let dll = b"api-ms-win-core-synch-l1-2-0.dll\0";
+        // SAFETY: NUL-terminated ASCII DLL and export names.
+        unsafe {
+            let mut module = GetModuleHandleA(dll.as_ptr());
+            if module.is_null() {
+                module = LoadLibraryA(dll.as_ptr());
+            }
+            if module.is_null() {
+                return None;
+            }
+            let wait = GetProcAddress(module, b"WaitOnAddress\0".as_ptr())?;
+            Some(std::mem::transmute::<_, WaitOnAddressFn>(wait))
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn resolve_wait_on_address() -> Option<WaitOnAddressFn> {
+    None
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+#[inline(always)]
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+#[inline(always)]
+unsafe fn fence_wait_core(
+    obj: *const c_void,
+    expected: u64,
+    desc: *const FenceDesc,
+    default_compare: usize,
+    wait_fn: Option<WaitOnAddressFn>,
+    fallback: impl FnOnce(),
+) {
+    if obj.is_null() || desc.is_null() {
+        FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return fallback();
+    }
+    let Some(wait_on_address) = wait_fn else {
+        FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return fallback();
+    };
+    // SAFETY: title passes a live `FenceDesc` for the duration of this call.
+    let desc_ref = unsafe { &*desc };
+    if desc_ref.context != 0 || desc_ref.compare != default_compare {
+        FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return fallback();
+    }
+    type GetGpuAddress = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: live fence COM object has `GetGpuAddress` at vtable byte offset `0x60`.
+    let get_address: GetGpuAddress = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / std::mem::size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || (addr & 7) != 0 {
+        FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return fallback();
+    }
+    // SAFETY: fence owns this 8-byte aligned qword throughout the wait.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FENCE_FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..FENCE_WAIT_SPIN_ITERS {
+        core::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            FENCE_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe {
+            wait_on_address(
+                addr as *const c_void,
+                (&raw const observed).cast(),
+                8,
+                FENCE_WAIT_TIMEOUT_MS,
+            ) != 0
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            FENCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let counter = if woken { &FENCE_WAKE_HITS } else { &FENCE_TIMEOUT_HITS };
+            let hits = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                tracing::debug!(
+                    fast_hits = FENCE_FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = FENCE_SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = FENCE_WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = FENCE_TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = FENCE_TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FENCE_FALLBACKS.load(Ordering::Relaxed),
+                    "title_opt: VIVIVI_OPT_FENCE_WAIT counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            FENCE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+extern "system" fn hook_opt_fence_wait(
+    obj: *const c_void,
+    expected: u64,
+    desc: *const FenceDesc,
+    mode: u8,
+) {
+    // SAFETY: detour installed with matching 4-arg Win64 ABI and verified default compare RVA.
+    unsafe {
+        fence_wait_core(
+            obj,
+            expected,
+            desc,
+            FENCE_DEFAULT_COMPARE_ADDR.load(Ordering::Relaxed),
+            resolve_wait_on_address(),
+            || {
+                type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+                let orig: Original = std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire));
+                orig(obj, expected, desc, mode);
+            },
+        );
+    }
+}
+
+fn install_opt_fence_wait(base: usize, size: usize) {
+    if resolve_wait_on_address().is_none() {
+        tracing::warn!("title_opt: VIVIVI_OPT_FENCE_WAIT skipped (WaitOnAddress unavailable)");
+        return;
+    }
+    if size < FENCE_WAIT_RVA + FENCE_WAIT_PROLOGUE.len()
+        || size < FENCE_DEFAULT_COMPARE_RVA + FENCE_DEFAULT_COMPARE_BYTES.len()
+    {
+        tracing::warn!("title_opt: VIVIVI_OPT_FENCE_WAIT skipped (image too short)");
+        return;
+    }
+    let cmp_addr = base + FENCE_DEFAULT_COMPARE_RVA;
+    let cmp_live = unsafe {
+        std::slice::from_raw_parts(cmp_addr as *const u8, FENCE_DEFAULT_COMPARE_BYTES.len())
+    };
+    if cmp_live != FENCE_DEFAULT_COMPARE_BYTES {
+        tracing::warn!(
+            "title_opt: VIVIVI_OPT_FENCE_WAIT skipped (default comparator mismatch at title+{FENCE_DEFAULT_COMPARE_RVA:#x})"
+        );
+        return;
+    }
+    FENCE_DEFAULT_COMPARE_ADDR.store(cmp_addr, Ordering::Release);
+    match unsafe {
+        vivivi_loader::detour(
+            base + FENCE_WAIT_RVA,
+            &FENCE_WAIT_PROLOGUE,
+            &[],
+            hook_opt_fence_wait as *const () as usize,
+            &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => {
+            FENCE_WAIT_ACTIVE.store(true, Ordering::Release);
+            tracing::info!(
+                "title_opt: SpinWaitFence at title+{FENCE_WAIT_RVA:#x} uses 64-spin + WaitOnAddress({FENCE_WAIT_TIMEOUT_MS}ms) (VIVIVI_OPT_FENCE_WAIT=1)"
+            );
+        }
+        Err(e) => tracing::warn!(
+            "title_opt: VIVIVI_OPT_FENCE_WAIT skipped at title+{FENCE_WAIT_RVA:#x}: {e}"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. VIVIVI_TTAS_SPINFIX (`0x0000_4B40` TTAS critical section & `0x04D9_DA60` MPMC pause)
+// ---------------------------------------------------------------------------
+//
+// - `0x0000_4B40` (`CritSec_Enter`, 13,168 callers): replaces the out-of-line
+//   TLS redirect thunk + raw `LOCK CMPXCHG` spinloop + out-of-line `0x4f4b620`
+//   `pause; ret` with inline `gs:[0x58]` TLS lookup, TTAS read-before-CAS, and
+//   inline exponential `PAUSE` backoff (1->2->4). Preserves exact lock word
+//   layout (`[lock+0x00] = (tid<<32)|owned_or_waiters`, unlocked =
+//   `0xFFFF_FFFF_0000_0000`, `[lock+0x10] = depth`, `[lock+0x1c] = spin_cap`),
+//   `0x00A7_C330` slow waiter, and `0x010D_65A0` TID initializer. Fully
+//   compatible with `hooks::range_allocator`, `hooks::stream_pager`,
+//   `hooks::wave17::g5`, and `vivivi_hle::water_order` (which call `base + 0x4B40`).
+// - `0x04D9_DA60` (`sysTaskQueue_Pop`): adds `core::hint::spin_loop()` on
+//   contention retries (complements `hooks::wave16::H7` on `0x04D9_D9F0` for
+//   indirect callers or when `VIVIVI_W16_H7=0`).
+// - Intentionally does NOT touch `0x0003_1E30` (`frameheap_alloc`), which is
+//   already hooked by `hooks::wave13_helpers`.
+
+const CRIT_LOCK_RVA: usize = 0x0000_4B40;
+/// First 18 bytes of `0x4B40` — stops right before `mov rax, gs:[0x58]` at
+/// `+0x4B52` so byte verification succeeds identically both before and after
+/// `vivivi_loader::tls::redirect`.
+const CRIT_LOCK_PROLOGUE: [u8; 18] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28,
+    0x8B, 0x69, 0x1C, 0x48, 0x8B, 0x19,
+];
+const CRIT_SLOW_WAIT_RVA: usize = 0x00A7_C330;
+const CRIT_SLOW_WAIT_BYTES: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
+const GET_TID_RVA: usize = 0x010D_65A0;
+const GET_TID_BYTES: [u8; 7] = [0x48, 0xFF, 0x25, 0x11, 0xCF, 0x6B, 0x05];
+const TLS_TID_OFFSET: usize = 0x1454;
+
+const MPMC_POP_RVA: usize = 0x04D9_DA60;
+const MPMC_POP_PROLOGUE: [u8; 8] = [0x8B, 0x41, 0x04, 0x41, 0x89, 0xC0, 0x89, 0xC2];
+const MPMC_RING_MASK: u32 = 0x7FF;
+const MPMC_RING_STRIDE: u32 = 0x800;
+
+const CS_FREE_OWNER: u64 = 0xFFFF_FFFF_0000_0000;
+const CS_TTAS_SPIN_CAP_DEFAULT: u32 = 1024;
+const CS_TTAS_SPIN_CAP_MAX: u32 = 16_384;
+
+static SPINFIX_CLAIMED: AtomicBool = AtomicBool::new(false);
+static SPINFIX_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+static SPINFIX_GET_TID: AtomicUsize = AtomicUsize::new(0);
+static SPINFIX_SLOW_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn resolve_cs_ttas_spin_cap(override_raw: Option<&str>) -> u32 {
+    override_raw
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v <= CS_TTAS_SPIN_CAP_MAX)
+        .unwrap_or(CS_TTAS_SPIN_CAP_DEFAULT)
+}
+
+#[inline]
+fn cs_ttas_spin_cap() -> u32 {
+    static CAP: OnceLock<u32> = OnceLock::new();
+    *CAP.get_or_init(|| resolve_cs_ttas_spin_cap(std::env::var("VIVIVI_TTAS_SPIN_CAP").ok().as_deref()))
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+#[inline]
+fn current_tls_array() -> usize {
+    let array: usize;
+    // SAFETY: reads `ThreadLocalStoragePointer` from Win64 TEB `gs:[0x58]`.
+    unsafe { core::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly)) };
+    array
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
+#[inline]
+fn current_tls_array() -> usize {
+    0
+}
+
+#[cold]
+#[inline(never)]
+fn fetch_title_tid(slot: *mut u32, thunk: &AtomicUsize) -> u32 {
+    // SAFETY: installer publishes the verified `0x010D_65A0` TID thunk before
+    // any title code runs; `slot` (when non-null) is this thread's TLS TID slot.
+    let get_tid: extern "system" fn() -> u32 =
+        unsafe { std::mem::transmute(thunk.load(Ordering::Relaxed)) };
+    let tid = get_tid();
+    if !slot.is_null() {
+        unsafe { slot.write(tid) };
+    }
+    tid
+}
+
+#[inline(always)]
+fn resolve_title_tid(
+    index: u32,
+    array: impl FnOnce() -> usize,
+    offset: usize,
+    thunk: &AtomicUsize,
+) -> u32 {
+    if index != u32::MAX {
+        let tls = array();
+        if tls != 0 {
+            // SAFETY: OS-assigned title TLS index selects this thread's static TLS block.
+            let block = unsafe { *((tls as *const usize).add(index as usize)) };
+            if block != 0 {
+                let slot = (block + offset) as *mut u32;
+                let cached = unsafe { slot.read() };
+                if cached != u32::MAX {
+                    return cached;
+                }
+                return fetch_title_tid(slot, thunk);
+            }
+        }
+    }
+    fetch_title_tid(std::ptr::null_mut(), thunk)
+}
+
+#[inline(always)]
+fn try_cs(lock: usize, tid: u32) -> Result<(), u64> {
+    // SAFETY: guest critical section token is 8-byte aligned; only the owner mutates depth.
+    let owner = unsafe { &*(lock as *const AtomicU64) };
+    let depth = (lock + 0x10) as *mut u32;
+    let seen = owner.load(Ordering::Relaxed);
+    if (seen >> 32) as u32 == tid {
+        unsafe { depth.write(depth.read().wrapping_add(1)) };
+        return Ok(());
+    }
+    if seen != CS_FREE_OWNER {
+        return Err(seen);
+    }
+    owner.compare_exchange(
+        CS_FREE_OWNER,
+        ((tid as u64) << 32) | 1,
+        Ordering::Acquire,
+        Ordering::Relaxed,
+    )?;
+    unsafe { depth.write(1) };
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn contended_cs(
+    lock: usize,
+    tid: u32,
+    mut observed: u64,
+    spin_cap_limit: u32,
+    mut slow_wait: impl FnMut(usize, u32, u64) -> u64,
+) {
+    let owner_word = unsafe { &*(lock as *const AtomicU64) };
+    let recursion = (lock + 0x10) as *mut u32;
+    let spin_cap = unsafe { *((lock + 0x1c) as *const u32) };
+    let desired = ((tid as u64) << 32) | 1;
+    let mut rem = spin_cap.min(spin_cap_limit);
+    let mut backoff = 1u32;
+
+    while rem > 0 {
+        if observed == CS_FREE_OWNER {
+            match owner_word.compare_exchange_weak(
+                CS_FREE_OWNER,
+                desired,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    // SAFETY: lock exclusively acquired by this thread.
+                    unsafe { *recursion = 1 };
+                    return;
+                }
+                Err(cur) => observed = cur,
+            }
+        } else {
+            for _ in 0..backoff {
+                core::hint::spin_loop();
+            }
+            if backoff < 4 {
+                backoff <<= 1;
+            }
+            observed = owner_word.load(Ordering::Relaxed);
+            rem -= 1;
+        }
+    }
+
+    loop {
+        while observed != CS_FREE_OWNER {
+            let waited = slow_wait(lock, tid, observed);
+            if (waited as u8) != 0 {
+                return;
+            }
+            observed = owner_word.load(Ordering::Relaxed);
+        }
+        match owner_word.compare_exchange(
+            CS_FREE_OWNER,
+            desired,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                // SAFETY: lock exclusively acquired by this thread.
+                unsafe { *recursion = 1 };
+                return;
+            }
+            Err(cur) => observed = cur,
+        }
+    }
+}
+
+#[inline(always)]
+fn acquire_critical_section_ttas(
+    lock: usize,
+    tid: u32,
+    spin_cap_limit: u32,
+    slow_wait: impl FnMut(usize, u32, u64) -> u64,
+) {
+    if let Err(observed) = try_cs(lock, tid) {
+        contended_cs(lock, tid, observed, spin_cap_limit, slow_wait);
+    }
+}
+
+extern "system" fn hook_critical_lock_ttas(lock: usize) {
+    let tid = resolve_title_tid(
+        SPINFIX_TLS_INDEX.load(Ordering::Acquire),
+        current_tls_array,
+        TLS_TID_OFFSET,
+        &SPINFIX_GET_TID,
+    );
+    acquire_critical_section_ttas(lock, tid, cs_ttas_spin_cap(), |l, t, obs| {
+        // SAFETY: verified `0x00A7_C330` slow waiter returns acquisition flag in `AL`.
+        let slow_wait: extern "system" fn(usize, u32, u64) -> u64 =
+            unsafe { std::mem::transmute(SPINFIX_SLOW_WAIT.load(Ordering::Relaxed)) };
+        slow_wait(l, t, obs)
+    });
+}
+
+/// Bounded 2048-slot Vyukov MPMC queue pop matching `0x04D9_DA60`, adding
+/// `core::hint::spin_loop()` (`PAUSE`) on contention retries.
+extern "system" fn hook_mpmc_pop_pause(queue: usize) -> u64 {
+    // SAFETY: `queue` layout verified against `0x04D9_DA60` disassembly.
+    let dequeue_pos = unsafe { &*((queue + 0x04) as *const AtomicU32) };
+    let seqs = (queue + 0x08) as *const AtomicU32;
+    let items = (queue + 0x2008) as *const u64;
+
+    let mut pos = dequeue_pos.load(Ordering::Relaxed);
+    loop {
+        let idx = (pos & MPMC_RING_MASK) as usize;
+        // SAFETY: `idx < 2048`.
+        let seq_cell = unsafe { &*seqs.add(idx) };
+        let expected = pos.wrapping_add(1);
+        let seq = seq_cell.load(Ordering::Acquire);
+        let diff = seq.wrapping_sub(expected) as i32;
+        if diff == 0 {
+            match dequeue_pos.compare_exchange_weak(
+                pos,
+                expected,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    // SAFETY: slot `idx` is exclusively claimed until `seq_cell` store.
+                    let item = unsafe { *items.add(idx) };
+                    seq_cell.store(pos.wrapping_add(MPMC_RING_STRIDE), Ordering::Release);
+                    return item;
+                }
+                Err(new_pos) => {
+                    core::hint::spin_loop();
+                    pos = new_pos;
+                }
+            }
+        } else if diff < 0 {
+            return 0;
+        } else {
+            core::hint::spin_loop();
+            pos = dequeue_pos.load(Ordering::Relaxed);
+        }
+    }
+}
+
+fn install_ttas_spinfix(base: usize, size: usize) {
+    if SPINFIX_CLAIMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        tracing::warn!("title_opt: VIVIVI_TTAS_SPINFIX already initialized");
+        return;
+    }
+    if size < MPMC_POP_RVA + MPMC_POP_PROLOGUE.len()
+        || size < GET_TID_RVA + GET_TID_BYTES.len()
+        || size < CRIT_SLOW_WAIT_RVA + CRIT_SLOW_WAIT_BYTES.len()
+    {
+        tracing::warn!("title_opt: VIVIVI_TTAS_SPINFIX skipped (image too short)");
+        return;
+    }
+
+    // Verify helper targets (`0x00A7_C330` and `0x010D_65A0`) before patching `0x4B40`.
+    let slow_ok = unsafe {
+        std::slice::from_raw_parts(
+            (base + CRIT_SLOW_WAIT_RVA) as *const u8,
+            CRIT_SLOW_WAIT_BYTES.len(),
+        )
+    } == CRIT_SLOW_WAIT_BYTES;
+    let tid_ok = unsafe {
+        std::slice::from_raw_parts((base + GET_TID_RVA) as *const u8, GET_TID_BYTES.len())
+    } == GET_TID_BYTES;
+
+    let lock_res = if slow_ok && tid_ok {
+        SPINFIX_GET_TID.store(base + GET_TID_RVA, Ordering::Relaxed);
+        SPINFIX_SLOW_WAIT.store(base + CRIT_SLOW_WAIT_RVA, Ordering::Relaxed);
+        SPINFIX_TLS_INDEX.store(
+            vivivi_loader::title_tls_index().unwrap_or(u32::MAX),
+            Ordering::Release,
+        );
+        // SAFETY: verified exact 18-byte prologue before `gs:[0x58]` and verified helpers.
+        unsafe {
+            vivivi_loader::replace(
+                base + CRIT_LOCK_RVA,
+                &CRIT_LOCK_PROLOGUE,
+                hook_critical_lock_ttas as *const () as usize,
+            )
+            .map_err(|e| e.to_string())
+        }
+    } else {
+        Err(format!("helper mismatch (slow_ok={slow_ok}, tid_ok={tid_ok})"))
+    };
+
+    // SAFETY: verified exact 8-byte entry at `0x04D9_DA60`; non-overlapping with `wave16::H7` (`0x04D9_D9F0`).
+    let mpmc_res = unsafe {
+        vivivi_loader::replace(
+            base + MPMC_POP_RVA,
+            &MPMC_POP_PROLOGUE,
+            hook_mpmc_pop_pause as *const () as usize,
+        )
+        .map_err(|e| e.to_string())
+    };
+
+    match (&lock_res, &mpmc_res) {
+        (Ok(()), Ok(())) => tracing::info!(
+            spin_cap = cs_ttas_spin_cap(),
+            "title_opt: VIVIVI_TTAS_SPINFIX active (0x4b40 TTAS lock + inline TLS, 0x4d9da60 MPMC pause)"
+        ),
+        _ => tracing::warn!(
+            "title_opt: VIVIVI_TTAS_SPINFIX partial status: lock={lock_res:?}, mpmc={mpmc_res:?}"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -959,6 +1561,11 @@ pub fn install(blake3_hex: &str, base: usize, info: &vivivi_pe::ImageInfo) {
     let tu_pref_on = env_default_on("VIVIVI_TUPDATE_PREFETCH");
     let anim_prio_on = env_default_on("VIVIVI_ANIM_LPT_PRIO");
     let stream_bit_on = env_default_on("VIVIVI_STREAM_BIT_TEST_OR");
+    let opt_fence_wait_on = parse_env_bool("VIVIVI_OPT_FENCE_WAIT")
+        .or_else(|| parse_env_bool("VIVIVI_FENCE_WAIT_ON_ADDR"))
+        .unwrap_or(true);
+    let rt_prefetch_on = env_default_on("VIVIVI_RT_COLLECTOR_PREFETCH");
+    let ttas_spinfix_on = env_default_on("VIVIVI_TTAS_SPINFIX");
 
     PSO_CACHE_VERIFY.store(pso_verify, Ordering::Release);
 
@@ -986,6 +1593,16 @@ pub fn install(blake3_hex: &str, base: usize, info: &vivivi_pe::ImageInfo) {
     if stream_bit_on {
         install_stream_bit_test_or(base, size);
     }
+    if opt_fence_wait_on {
+        install_opt_fence_wait(base, size);
+    }
+    if rt_prefetch_on {
+        crate::rt_collector::install(base, info);
+    }
+    if ttas_spinfix_on {
+        install_ttas_spinfix(base, size);
+    }
+    crate::shader_pack_mem::install(base);
 }
 
 #[cfg(test)]
@@ -1133,5 +1750,244 @@ mod tests {
         assert_eq!(blake3::hash(&LPT_SITE_ORIGINAL).to_hex().as_str(), LPT_SITE_HASH);
         assert_eq!(TU_OLD.len(), TU_BLOCK_LEN);
         assert_eq!(TU_NEW.len(), TU_BLOCK_LEN);
+    }
+
+    #[test]
+    fn fence_wait_56bit_wrap_and_fallbacks() {
+        assert!(fence_reached(0, 0));
+        assert!(fence_reached(10, 5));
+        assert!(!fence_reached(4, 5));
+        // 56-bit wraparound: 0 is ahead of 0x00ff_ffff_ffff_ffff by 1.
+        let top56 = (1u64 << 56) - 1;
+        assert!(fence_reached(0, top56));
+        assert!(!fence_reached(top56, 0));
+
+        // Mock COM fence object with vtable slot 12 (`0x60`) returning `&value`.
+        #[repr(C)]
+        struct MockFence {
+            vtable: *const usize,
+            value: AtomicU64,
+        }
+        extern "system" fn mock_get_gpu_addr(obj: *const c_void) -> u64 {
+            let f = unsafe { &*obj.cast::<MockFence>() };
+            (&raw const f.value) as u64
+        }
+        let mut vtbl = [0usize; 16];
+        vtbl[0x60 / std::mem::size_of::<usize>()] = mock_get_gpu_addr as *const () as usize;
+
+        let fence = MockFence {
+            vtable: vtbl.as_ptr(),
+            value: AtomicU64::new(42),
+        };
+        let default_cmp = 0x10_A330usize;
+        let desc = FenceDesc { context: 0, compare: default_cmp };
+
+        // Fast hit: already reached -> no fallback.
+        let fell_back = Cell::new(false);
+        unsafe {
+            fence_wait_core(
+                (&raw const fence).cast(),
+                42,
+                &raw const desc,
+                default_cmp,
+                resolve_wait_on_address(),
+                || fell_back.set(true),
+            );
+        }
+        assert!(!fell_back.get());
+
+        // Device-removed sentinel (`u64::MAX`) MUST fall back.
+        fence.value.store(u64::MAX, Ordering::Release);
+        fell_back.set(false);
+        unsafe {
+            fence_wait_core(
+                (&raw const fence).cast(),
+                42,
+                &raw const desc,
+                default_cmp,
+                resolve_wait_on_address(),
+                || fell_back.set(true),
+            );
+        }
+        assert!(fell_back.get());
+
+        // Custom comparator or non-zero context MUST fall back.
+        fence.value.store(100, Ordering::Release);
+        let custom_desc = FenceDesc { context: 1, compare: default_cmp };
+        fell_back.set(false);
+        unsafe {
+            fence_wait_core(
+                (&raw const fence).cast(),
+                42,
+                &raw const custom_desc,
+                default_cmp,
+                resolve_wait_on_address(),
+                || fell_back.set(true),
+            );
+        }
+        assert!(fell_back.get());
+
+        // Cross-thread WaitOnAddress wakeup test.
+        #[cfg(windows)]
+        if let Some(wait_fn) = resolve_wait_on_address() {
+            use std::sync::Arc;
+            let shared = Arc::new(AtomicU64::new(10));
+            #[repr(C)]
+            struct SharedFence {
+                _vtable: *const usize,
+                ptr: *const AtomicU64,
+            }
+            extern "system" fn shared_get_addr(obj: *const c_void) -> u64 {
+                let f = unsafe { &*obj.cast::<SharedFence>() };
+                f.ptr as u64
+            }
+            let mut vtbl2 = [0usize; 16];
+            vtbl2[0x60 / std::mem::size_of::<usize>()] = shared_get_addr as *const () as usize;
+            let sf = SharedFence {
+                _vtable: vtbl2.as_ptr(),
+                ptr: Arc::as_ptr(&shared),
+            };
+            let producer = Arc::clone(&shared);
+            let h = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                producer.store(20, Ordering::Release);
+                use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+                use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+                unsafe {
+                    let m = GetModuleHandleA(b"api-ms-win-core-synch-l1-2-0.dll\0".as_ptr());
+                    if let Some(p) = GetProcAddress(m, b"WakeByAddressAll\0".as_ptr()) {
+                        let wake: unsafe extern "system" fn(*const c_void) = std::mem::transmute(p);
+                        wake(Arc::as_ptr(&producer).cast());
+                    }
+                }
+            });
+            fell_back.set(false);
+            unsafe {
+                fence_wait_core(
+                    (&raw const sf).cast(),
+                    20,
+                    &raw const desc,
+                    default_cmp,
+                    Some(wait_fn),
+                    || fell_back.set(true),
+                );
+            }
+            h.join().unwrap();
+            assert!(!fell_back.get());
+            assert_eq!(shared.load(Ordering::Acquire), 20);
+        }
+    }
+
+    #[test]
+    fn ttas_critical_section_reentrant_spin_cap_zero_and_contention() {
+        #[repr(C, align(8))]
+        struct MockCs {
+            owner: AtomicU64,
+            _pad0: u64,
+            depth: u32,
+            _pad1: [u32; 2],
+            spin_cap: u32,
+        }
+
+        // 1. Uncontended acquire + reentrant lock.
+        let cs = std::cell::UnsafeCell::new(MockCs {
+            owner: AtomicU64::new(CS_FREE_OWNER),
+            _pad0: 0,
+            depth: 0,
+            _pad1: [0; 2],
+            spin_cap: 1000,
+        });
+        let lock_addr = cs.get() as usize;
+        let slow_calls = Cell::new(0usize);
+        acquire_critical_section_ttas(lock_addr, 7, CS_TTAS_SPIN_CAP_DEFAULT, |_, _, _| {
+            slow_calls.set(slow_calls.get() + 1);
+            1
+        });
+        unsafe {
+            assert_eq!((*cs.get()).owner.load(Ordering::Acquire), (7u64 << 32) | 1);
+            assert_eq!((*cs.get()).depth, 1);
+        }
+        assert_eq!(slow_calls.get(), 0);
+
+        // Reentrant enter by same TID increments depth without CAS or slow wait.
+        acquire_critical_section_ttas(lock_addr, 7, CS_TTAS_SPIN_CAP_DEFAULT, |_, _, _| {
+            slow_calls.set(slow_calls.get() + 1);
+            1
+        });
+        unsafe {
+            assert_eq!((*cs.get()).depth, 2);
+        }
+        assert_eq!(slow_calls.get(), 0);
+
+        // 2. spin_cap == 0 held by another TID goes straight to slow_wait.
+        unsafe {
+            (*cs.get()).spin_cap = 0;
+        }
+        let saw_obs = Cell::new(0u64);
+        acquire_critical_section_ttas(lock_addr, 99, CS_TTAS_SPIN_CAP_DEFAULT, |_, t, obs| {
+            assert_eq!(t, 99);
+            saw_obs.set(obs);
+            slow_calls.set(slow_calls.get() + 1);
+            1
+        });
+        assert_eq!(slow_calls.get(), 1);
+        assert_eq!(saw_obs.get(), (7u64 << 32) | 1);
+
+        // 3. resolve_title_tid: missing TLS falls back to thunk; cached TLS avoids thunk.
+        static THUNK_CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn mock_get_tid() -> u32 {
+            THUNK_CALLS.fetch_add(1, Ordering::Relaxed);
+            0x1234
+        }
+        let thunk = AtomicUsize::new(mock_get_tid as *const () as usize);
+        assert_eq!(resolve_title_tid(u32::MAX, || 0, TLS_TID_OFFSET, &thunk), 0x1234);
+        let calls_after_fallback = THUNK_CALLS.load(Ordering::Relaxed);
+        assert!(calls_after_fallback >= 1);
+
+        let mut fake_block = [0u8; TLS_TID_OFFSET + 8];
+        fake_block[TLS_TID_OFFSET..TLS_TID_OFFSET + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let tls_slots = [fake_block.as_mut_ptr() as usize];
+        // First call populates TLS slot from thunk; second reads cache without calling thunk.
+        assert_eq!(
+            resolve_title_tid(0, || tls_slots.as_ptr() as usize, TLS_TID_OFFSET, &thunk),
+            0x1234
+        );
+        let calls_after_init = THUNK_CALLS.load(Ordering::Relaxed);
+        assert_eq!(calls_after_init, calls_after_fallback + 1);
+        assert_eq!(
+            resolve_title_tid(0, || tls_slots.as_ptr() as usize, TLS_TID_OFFSET, &thunk),
+            0x1234
+        );
+        assert_eq!(THUNK_CALLS.load(Ordering::Relaxed), calls_after_init);
+
+        // 4. Spin cap parser bounds check.
+        assert_eq!(resolve_cs_ttas_spin_cap(None), CS_TTAS_SPIN_CAP_DEFAULT);
+        assert_eq!(resolve_cs_ttas_spin_cap(Some("256")), 256);
+        assert_eq!(resolve_cs_ttas_spin_cap(Some("999999")), CS_TTAS_SPIN_CAP_DEFAULT);
+    }
+
+    #[test]
+    fn mpmc_pop_pause_handles_empty_pop_and_wraparound() {
+        #[repr(align(16))]
+        struct Ring([u8; 0x6008]);
+        let mut ring = Box::new(Ring([0u8; 0x6008]));
+        let base = ring.0.as_mut_ptr();
+        unsafe {
+            // Empty at u32::MAX (seq = u32::MAX, expected = 0 -> diff = -1).
+            let slot = (u32::MAX & MPMC_RING_MASK) as usize;
+            base.add(4).cast::<u32>().write(u32::MAX);
+            base.add(8 + slot * 4).cast::<u32>().write(u32::MAX);
+            assert_eq!(hook_mpmc_pop_pause(base as usize), 0);
+
+            // Ready at wraparound: seq = 0 == u32::MAX.wrapping_add(1).
+            base.add(8 + slot * 4).cast::<u32>().write(0);
+            base.add(0x2008 + slot * 8).cast::<u64>().write(0xCAFE_BABE_1234_5678);
+            assert_eq!(hook_mpmc_pop_pause(base as usize), 0xCAFE_BABE_1234_5678);
+            assert_eq!(base.add(4).cast::<u32>().read(), 0);
+            assert_eq!(
+                base.add(8 + slot * 4).cast::<u32>().read(),
+                u32::MAX.wrapping_add(MPMC_RING_STRIDE)
+            );
+        }
     }
 }

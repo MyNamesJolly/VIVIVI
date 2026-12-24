@@ -3,6 +3,36 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 21] – 2026-12-24
+
+Lossless CPU, ray-tracing, descriptor/barrier, shader-compiler, and stability release combining Wave 21A/B/C with all 6 verified `_re` reverse-engineering leads (`re-leads-perf`) plus `VIVIVI_OPT_REUSE_FAST` and `VIVIVI_OPT_BARRIER_STACK` (zero loss of visual or audio fidelity; **16/16 consecutive City runs clean**, `0` errors).
+
+### Added / Changed
+- **Wave 21A (`mvfg.rs`, `mvfg.hlsl`, `present_queue.rs`, `dlssfg.rs`):** 8-pass SM 5.1 motion-vector + depth frame generation (`2x–6x`, HDR10 + HUD-less UI composite; opt-in via `VIVIVI_FG_BACKEND=mvfg` + `VIVIVI_FG=2x`) and dedicated DIRECT swapchain present queue (`present_queue`).
+- **Wave 21B (`d2.rs`, `d2/`, `reuse.rs`, `uniform_analysis.rs`, `uniformity.rs`, `store_provenance.rs`, `opt.rs`, `emit/mod.rs`):** cross-block descriptor & raw-SRV reuse, store provenance, uniformity analysis, and D2 shader optimization passes; fixed `opt.rs` `drop_unused_functions`/`drop_unused_tables` OOB renumbering panic on repeated `drop_dead()` (+ unit test) and `deschoist_loops` `Term::Ret` / wave-uniform handle safety; defaulted `VIVIVI_SHADER_D2` OFF (opt-in) after isolating frame-1 `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`).
+- **Wave 21C (`title_opt.rs`, `hooks.rs`):** `VIVIVI_OPT_FENCE_WAIT` (`0x4fb0ad0` 64-iter spin + `WaitOnAddress` fixing QPC-into-`mwaitx` bug), `VIVIVI_RT_COLLECTOR_PREFETCH` (`0x3262703` 96B `prefetcht0` lookahead), and `VIVIVI_TTAS_SPINFIX` (`0x4b40` inline TLS TTAS + `0x4d9da60` PAUSE MPMC pop; verified 3/3 City A/B pairs: `p95 -0.83 ms`, `p99 -1.37 ms`).
+- **Ported `re-leads-perf` wins (all 6 verified lossless leads, each individually env-toggleable):**
+  - `VIVIVI_OPT_RT_BATCH_READ` (`crates/vivivi-gpu/src/rt.rs`, `rt/opt.rs`): batched ray-tracing instance/geometry reads.
+  - `VIVIVI_RT_COLLECTOR_ENTITY_PREFETCH` (`apps/vivivi/src/rt_collector.rs`, `title_opt.rs`): entity-pointer prefetch in Phase 78 RT collector (`0x3261fd0`).
+  - `VIVIVI_SHADER_PACK_MEM` (`apps/vivivi/src/shader_pack_mem.rs`, `crates/vivivi-loader/src/detour.rs`): serve shader pack bytes from memory during pipeline creation.
+  - `VIVIVI_OPT_OWNED_DIFF` (`crates/vivivi-gpu/src/shadow.rs`, `safecopy.rs`, `host.rs`, `perf_flags.rs`): owned-buffer dirty-span diffing to avoid redundant full-range shadow copies.
+  - `VIVIVI_CONSTRAINED_NOTIFY` (`crates/vivivi-hle/src/modules/lifecycle.rs`): `RegisterAppConstrainedChangeNotification` lifecycle support.
+  - Live `When::Now` settings accuracy (`crates/vivivi-game/src/settings.rs`): fixed inaccurate `When::Now` labels and annotated verified live readers.
+- **New lossless GPU-layer CPU & stability wins (`perf_flags.rs`, `host.rs`, `draw.rs`, `list/thin.rs`):**
+  - `VIVIVI_OPT_REUSE_FAST`: skips empty `HashMap`/`HashSet` table memsets in `list::recycle_all` and `TableCache::forget`.
+  - `VIVIVI_OPT_BARRIER_STACK`: stack-backed zero-alloc fast path for `<= 8` barrier groups on both record and replay (eliminating 5 heap allocs/frees per `Barrier` call).
+  - Together, these eliminated the intermittent Wave 21 `dynamic descriptor slots: no free run (n=64) -> 0x887A0007` GPU reset (**0/16 crashes** across 16 consecutive City runs).
+
+### Verified Numbers (3× 60s each, `1920x1080`, default flags, warm Wave 21 cache)
+- **City (Baseline → Final):** median **`26.71 → 22.95 ms`** (`43.6 fps`, **`-3.76 ms` / `-14.1%`**), p95 **`33.74 → 27.77 ms`** (`-5.97 ms`), p99 **`40.63 → 30.00 ms`** (`-10.63 ms`), frames `>35 ms` **`54 → 3`** (`-94.4%`), `>50 ms` **`11 → 1`**, card `21.15 → 20.02 ms`, **0/3 crashes (`0` errors)** (baseline hit `0x887A0007` in 1/3 runs).
+- **Porch (Baseline → Final):** median **`23.96 → 23.78 ms`**, p95 **`29.58 → 28.64 ms`**, p99 **`38.13 → 31.79 ms`** (`-6.34 ms`), frames `>35 ms` **`39 → 12`** (`-69.2%`), `>50 ms` **`5 → 1`**, card `22.43 → 21.68 ms`, `0` errors.
+- **Unit tests:** `vivivi-shader` `177/177`, `vivivi-gpu` (`find_dirty_spans`, `list::thin`), `vivivi` (`title_opt`) — all passing.
+
+## [Waves 18–20] – 2026-12-20 → 2026-12-23
+- **Wave 20:** anti-crackle audio overhaul (MMCSS Pro Audio, 60 ms XMA lookahead, 2 XMA workers, audio lock, affinity fix), `load_vec` + `phi_forwarders` + `half_lanes`, Tier 2 VRS groundwork, `mv_flicker`, `hdrauto`.
+- **Wave 19:** `copyslab`, `list/v2_bind`, `rt/opt`, `bounded_loops`, `structural`, 4 shadow classifiers, 4-way phase=1 lighting split, `CPreScanGraph` occlusion.
+- **Wave 18:** `d16_bias`, FSR alias/gap/fallback, `cullfirst`, shader fixes, dynamic LPT pop + RT boost, `title_opt`, crash guards.
+
 ## [Wave 17.1] – 2026-12-20
 
 Correctness hotfix for Wave 17 lighting/shadow glitches and corrupted indirect buffers caught during live driving (`0` errors, `58/58` heapcheck `0` diffs, `0` indirect-execution drops, `0` dynamic slot warnings, `12/12` Wave 17D hooks active).

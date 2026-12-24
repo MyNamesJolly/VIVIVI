@@ -7,10 +7,14 @@
 
 use std::collections::HashMap;
 
+mod d2;
 mod load_vec;
 pub mod opt;
 mod pairs;
+mod reuse;
 mod structural;
+mod uniform_analysis;
+mod uniformity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -61,7 +65,7 @@ enum Const {
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -233,9 +237,97 @@ pub(crate) struct Module {
     pub(crate) pixel: bool,
     /// True when byte-bounded mesh-count loops may strip `LOOP_LIMIT` guards (`bounded_loops`).
     pub(crate) allow_byte_loop: bool,
+    /// Cached unified group/wave uniformity solutions invalidated on module mutation.
+    uniform_solutions: uniform_analysis::UniformityCache,
+    /// Store provenance attached to individual UAV handles during lowering.
+    store_handles: HashMap<V, super::StoreProvenance>,
 }
 
 impl Module {
+    pub(super) fn note_store_handle(&mut self, handle: V, stores: super::StoreProvenance) {
+        let entry = self
+            .store_handles
+            .entry(handle)
+            .or_insert_with(super::StoreProvenance::no_stores);
+        if *entry != stores {
+            entry.merge(&stores);
+        }
+    }
+
+    /// Computes an upper bound on the GPU memory writes in the assembled module,
+    /// including host-injected and optimizer-generated writes.
+    pub(super) fn store_provenance(&self) -> super::StoreProvenance {
+        use super::{StoreKind, StoreProvenance as Stores};
+        let mut out = Stores::no_stores();
+        for &i in self.blocks.iter().flat_map(|block| &block.body) {
+            let (handle, kind, atomic) = match &self.insts[i as usize].op {
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let base = name.strip_prefix("dx.op.").unwrap_or(name);
+                    let class = base.split('.').next().unwrap_or(base);
+                    let handle = args.get(1).copied();
+                    let (kind, atomic) = match class {
+                        "annotateHandle"
+                        | "createHandle"
+                        | "createHandleFromBinding"
+                        | "createHandleFromHeap"
+                        | "createHandleForLib" => {
+                            out.accesses_resources = true;
+                            continue;
+                        }
+                        "rawBufferStore"
+                        | "rawBufferVectorStore"
+                        | "bufferStore"
+                        | "bufferUpdateCounter" => {
+                            (Some(StoreKind::Buffer), class == "bufferUpdateCounter")
+                        }
+                        "textureStore" | "textureStoreSample" => (Some(StoreKind::Image), false),
+                        "atomicBinOp" | "atomicCompareExchange" => (None, true),
+                        class if super::store_provenance::known_no_store(class) => continue,
+                        _ => {
+                            out.merge(&Stores::unknown());
+                            continue;
+                        }
+                    };
+                    (handle, kind, atomic)
+                }
+                Op::Store(ptr, _) | Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _)
+                    if !self.is_lds_ptr(*ptr) =>
+                {
+                    out.merge(&Stores::unknown());
+                    continue;
+                }
+                _ => continue,
+            };
+            out.accesses_resources = true;
+            if atomic {
+                out.store_flags |= Stores::HAS_ATOMICS;
+            }
+            if let Some(stores) = handle.and_then(|h| self.store_handles.get(&h)) {
+                out.merge(stores);
+                continue;
+            }
+            let kind = kind.or_else(|| {
+                let (props, _) = self.handle_annotation(handle?)?;
+                match props & 0xff {
+                    1..=9 | 17..=19 => Some(StoreKind::Image),
+                    10..=12 => Some(StoreKind::Buffer),
+                    _ => None,
+                }
+            });
+            if let Some(kind) = kind {
+                out.note_dynamic(kind);
+                if kind == StoreKind::Buffer {
+                    out.store_flags |= Stores::STORES_ROOT_UAV | Stores::STORES_RAW_MEMORY_ADDR;
+                }
+            } else {
+                out.merge(&Stores::unknown());
+            }
+        }
+        out.written_table_uavs.sort_unstable();
+        out.written_table_uavs.dedup();
+        out
+    }
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

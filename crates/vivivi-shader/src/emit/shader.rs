@@ -336,6 +336,8 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Title-allocated LDS dwords before internal split-wave exchange slots.
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -425,6 +427,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
@@ -648,6 +651,18 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        let store_flags = if slot == SLOT_FAULTS {
+            super::StoreProvenance::STORES_FAULT_RING
+        } else {
+            super::StoreProvenance::STORES_ROOT_UAV
+        };
+        self.m.note_store_handle(
+            h,
+            super::StoreProvenance {
+                store_flags,
+                ..super::StoreProvenance::no_stores()
+            },
+        );
         h
     }
 
@@ -826,9 +841,17 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        let mut stores = super::StoreProvenance::no_stores();
+        self.finish_with_stores(&mut stores)
+    }
+
+    /// The finished container, recording an upper bound on GPU memory writes
+    /// observed before and after module optimization.
+    pub fn finish_with_stores(mut self, stores: &mut super::StoreProvenance) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        *stores = self.m.store_provenance();
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -837,7 +860,24 @@ impl Shader {
             passes |= super::bitcode::opt::LANES;
         }
         if passes != 0 {
-            self.m.optimise(passes);
+            passes |= super::shader_d2_mask();
+            let title_lds = if self.title_lds_dwords > 0 {
+                self.title_lds_dwords.min(self.lds_dwords)
+            } else {
+                self.lds_dwords
+            };
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute: self.threads.is_some()
+                    && self.mesh.is_none()
+                    && self.geometry.is_none(),
+                is_mesh: self.mesh.is_some(),
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: title_lds,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with(passes, &ctx);
             if super::bounded_loops_on()
                 && passes & (super::bitcode::opt::FOLD | super::bitcode::opt::DEAD)
                     == (super::bitcode::opt::FOLD | super::bitcode::opt::DEAD)
@@ -847,7 +887,7 @@ impl Shader {
                 let stripped = self.m.strip_bounded_loop_guards();
                 self.m.allow_byte_loop = false;
                 if stripped {
-                    self.m.optimise(passes);
+                    self.m.optimise_with(passes, &ctx);
                 }
             }
             if super::shader_structural_on() {
@@ -884,6 +924,9 @@ impl Shader {
                 }
             }
         }
+        stores.merge(&self.m.store_provenance());
+        stores.written_table_uavs.sort_unstable();
+        stores.written_table_uavs.dedup();
         if super::limit_leaves() && !super::LIMIT_KEPT.contains(&super::by_hash::current_hash()) {
             self.m.limit_leaves(None);
         } else if !self.m.never_taken.is_empty() {

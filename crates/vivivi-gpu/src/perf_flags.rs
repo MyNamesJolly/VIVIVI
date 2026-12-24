@@ -134,3 +134,43 @@ pub(crate) fn merge_pre_lists() -> bool {
         "coalesce pre-submission upload lists into submission ExecuteCommandLists",
     )
 }
+
+/// `VIVIVI_OPT_OWNED_DIFF=0`: always re-upload entire CPU-written buffer objects
+/// (`bufobj`) on every write-lock close and open-lock submission (default ON:
+/// AVX2 dirty-span diff against a per-object CPU mirror uploads only modified
+/// 64 B-aligned spans via `CopyBufferRegion` and skips unchanged submissions).
+#[inline]
+pub(crate) fn opt_owned_diff() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VIVIVI_OPT_OWNED_DIFF",
+        "dirty-span AVX2 diff for CPU-written buffer object uploads",
+    )
+}
+
+/// `VIVIVI_OPT_REUSE_FAST=0`: always call `clear()` on reused maps/sets even
+/// when already empty (default ON: skip empty-table `clear()` memsets during
+/// `list::recycle_all` / `State::clear_batched`).
+#[inline]
+pub(crate) fn opt_reuse_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VIVIVI_OPT_REUSE_FAST",
+        "skip empty HashMap/HashSet clears in list recycling",
+    )
+}
+
+/// `VIVIVI_OPT_BARRIER_STACK=0`: allocate heap `Vec`s per `barrier_groups`
+/// record/replay call in `list::thin` (default ON: use stack arrays for `<= 8`
+/// barrier groups to eliminate 5 heap allocs/frees per `Barrier` call).
+#[inline]
+pub(crate) fn opt_barrier_stack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VIVIVI_OPT_BARRIER_STACK",
+        "stack-backed zero-alloc barrier_groups record and replay",
+    )
+}

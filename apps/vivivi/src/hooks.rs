@@ -22,6 +22,12 @@ extern "system" fn fence_waited(fence: *const std::ffi::c_void, target: u64, fla
 /// `Fence::value`, saving CPU time on the render thread and eliminating
 /// `Sleep(1)` wake-up jitter. Disable with `VIVIVI_FENCE_WAIT_ON_ADDR=0`.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if crate::title_opt::opt_fence_wait_active() {
+        tracing::debug!(
+            "hook: rdev_fence_wait_q (0x4fb0a90) skipped (superseded by VIVIVI_OPT_FENCE_WAIT on 0x4fb0ad0)"
+        );
+        return;
+    }
     if std::env::var("VIVIVI_FENCE_WAIT_ON_ADDR")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
     {
