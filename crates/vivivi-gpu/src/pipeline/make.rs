@@ -3261,6 +3261,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            full_hash: [0u8; 32],
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -3323,6 +3324,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            full_hash: [0u8; 32],
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

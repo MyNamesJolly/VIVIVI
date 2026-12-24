@@ -12342,6 +12342,762 @@ pub fn wave17(blake3_hex: &str, base: usize) {
     wave17_hooks::install(blake3_hex, base);
 }
 
+/// Wave 22 lossless native CPU detours for build 1.0.2.1 (`VIVIVI_W22_HOOKS`, default ON):
+/// - `NeedsTransition` (`0x4dbe690`, `VIVIVI_W22_NEEDS_TRANSITION`): eliminates 11 per-call
+///   MSVC thread-safe static-local TLS guards (`gs:[0x58]`) on render worker critical paths.
+/// - `NavMesh_IsPointInPolygon2D` (`0x4f0dea0`, `VIVIVI_W22_NAVMESH_PIP`): #1 steady-state
+///   city game function; eliminates 9-XMM save/restore, hoists border/scale/origin, uses single
+///   32-bit loads for compressed XY and exact `_mm_rsqrt_ss`.
+pub fn wave22(blake3_hex: &str, base: usize) {
+    wave22_hooks::install(blake3_hex, base);
+}
+
+mod wave22_hooks {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    // 1. engine:NeedsTransition (0x4dbe690)
+    // Verified 16-byte position-independent prologue:
+    //   push rsi; push rdi; push rbp; push rbx; sub rsp, 0x28; mov esi, r9d; mov eax, 0x21c
+    const RVA_NEEDS_TRANSITION: usize = 0x4db_e690;
+    const RVA_NEEDS_TRANSITION_TABLE: usize = 0x61e_0760;
+    const PROLOGUE_NEEDS_TRANSITION: [u8; 16] = [
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
+        0x44, 0x89, 0xce, 0xb8, 0x1c, 0x02, 0x00, 0x00,
+    ];
+    static ORIG_NEEDS_TRANSITION: AtomicUsize = AtomicUsize::new(0);
+    static NEEDS_TRANSITION_TABLE: AtomicUsize = AtomicUsize::new(0);
+
+    // 2. NavMesh_IsPointInPolygon2D (0x4f0dea0)
+    // Verified 19-byte position-independent prologue:
+    //   push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x98
+    const RVA_NAVMESH_PIP: usize = 0x4f0_dea0;
+    const PROLOGUE_NAVMESH_PIP: [u8; 19] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x98,
+        0x00, 0x00, 0x00,
+    ];
+    static ORIG_NAVMESH_PIP: AtomicUsize = AtomicUsize::new(0);
+
+    fn env_on(name: &str) -> bool {
+        !std::env::var(name).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn needs_transition_core(
+        p1: u8,
+        p2: i32,
+        p3: u32,
+        p4: u32,
+        table: *const u32,
+    ) -> u8 {
+        let top = (p3 >> 28) & 3;
+        // Early-return true conditions verified from 0x4dbe6a0..0x4dbe6f8 and 0x4dbe97b..0x4dbe9b4:
+        //  - (p3 & 0x1000_0000) != 0 && (p4 & 0x40) != 0
+        //  - (p4 & 0x100) != 0 && (top == 0 || top == 3)
+        //  - (p4 & 0x80) != 0 && top != 3
+        if ((p3 & 0x1000_0000) != 0 && (p4 & 0x40) != 0)
+            || ((p4 & 0x100) != 0 && (top == 0 || top == 3))
+            || ((p4 & 0x80) != 0 && top != 3)
+        {
+            return 1;
+        }
+        let u = p3 & 0xcfff_ffff;
+        let kind = p4 & 0x3f;
+        let is_1_or_2 = p1.wrapping_sub(1) <= 1;
+        let no_transition = match kind {
+            3 => {
+                if is_1_or_2 {
+                    matches!(u, 1 | 0xa | 0xb | 0x13)
+                        || (p2 == 1 && u == 0x14)
+                        || (p2 == 2 && u == 0x15)
+                } else {
+                    matches!(u, 1 | 2 | 0xa | 0xb)
+                }
+            }
+            4 => {
+                if is_1_or_2 {
+                    matches!(u, 1 | 2 | 0xa | 0xb | 0x13)
+                        || (p2 == 1 && u == 0x14)
+                        || (p2 == 2 && u == 0x15)
+                } else {
+                    matches!(u, 1 | 2 | 0xa | 0xb)
+                }
+            }
+            0xc => u == 8 || u == 0xa,
+            0xd => u == 9 || u == 0xb,
+            0x1f => u == 0x1f || u == 5,
+            _ => {
+                // In .rdata at 0x61e0760, entries 0..=34 are identity (table[k] == k).
+                // For any out-of-range kind (35..=63), read the exact game table word.
+                let expected = if kind <= 34 {
+                    kind
+                } else {
+                    unsafe { *table.add(kind as usize) }
+                };
+                u == expected
+            }
+        };
+        u8::from(!no_transition)
+    }
+
+    unsafe extern "system" fn needs_transition_detour(p1: u8, p2: i32, p3: u32, p4: u32) -> u8 {
+        let table = NEEDS_TRANSITION_TABLE.load(Relaxed) as *const u32;
+        unsafe { needs_transition_core(p1, p2, p3, p4, table) }
+    }
+
+    #[inline(always)]
+    fn rsqrt_approx_f32(x: f32) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
+            _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            1.0 / x.sqrt()
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_nav_vertex_xy(
+        v_idx: u32,
+        compressed: bool,
+        v_chunks: *const *const u8,
+        uncompressed_verts: *const [f32; 4],
+        scale_x: f32,
+        scale_y: f32,
+        origin_x: f32,
+        origin_y: f32,
+    ) -> (f32, f32) {
+        if compressed {
+            let block = (((v_idx >> 1).wrapping_mul(0xc00d)) >> 26) as usize;
+            let ptr = unsafe { *v_chunks.add(block << 1) };
+            if !ptr.is_null() {
+                let local = v_idx.wrapping_add((block as u32).wrapping_mul(0xffff_f556)) as usize;
+                let xy = unsafe { ptr.add(local * 6).cast::<u32>().read_unaligned() };
+                let x = ((xy & 0xffff) as f32).mul_add(scale_x, origin_x);
+                let y = ((xy >> 16) as f32).mul_add(scale_y, origin_y);
+                return (x, y);
+            }
+        }
+        let v = unsafe { *uncompressed_verts.add(v_idx as usize) };
+        (v[0], v[1])
+    }
+
+    #[inline(always)]
+    fn snap_border_xy(
+        mut vx: f32,
+        mut vy: f32,
+        has_border: bool,
+        bx0: f32,
+        bx1: f32,
+        by0: f32,
+        by1: f32,
+    ) -> (f32, f32) {
+        const SNAP_EPS: f32 = 0.1;
+        if has_border {
+            if (vx - bx0).abs() <= SNAP_EPS {
+                vx = bx0;
+            } else if (vx - bx1).abs() <= SNAP_EPS {
+                vx = bx1;
+            }
+            if (vy - by0).abs() <= SNAP_EPS {
+                vy = by0;
+            } else if (vy - by1).abs() <= SNAP_EPS {
+                vy = by1;
+            }
+        }
+        (vx, vy)
+    }
+
+    #[inline(always)]
+    unsafe fn navmesh_is_point_in_polygon_2d_core(
+        nav_mesh: *const u8,
+        point: *const [f32; 4],
+        poly_edge_word: u32,
+        tolerance: f32,
+    ) -> u8 {
+        const INV_65536: f32 = 1.0 / 65536.0;
+        const LEN2_EPS: f32 = 1e-6;
+
+        let count = poly_edge_word & 0xf;
+        if count == 0 {
+            return 1;
+        }
+        let first_edge = (poly_edge_word >> 4) & 0xf_ffff;
+
+        let edge_pool = unsafe { *nav_mesh.add(0x80).cast::<*const u8>() };
+        // Each chunk slot is 16 bytes (`shl edi, 4` -> `*const *const u16` indexed by `(idx >> 13) * 2`).
+        let edge_chunks = unsafe { *edge_pool.add(0x10).cast::<*const *const u16>() };
+
+        let flags = unsafe { *nav_mesh.add(0x10).cast::<u32>() };
+        let compressed = (flags & 1) != 0;
+
+        let (v_chunks, scale_x, scale_y, origin_x, origin_y) = if compressed {
+            let v_pool = unsafe { *nav_mesh.add(0x70).cast::<*const u8>() };
+            let v_chunks = unsafe { *v_pool.add(0x10).cast::<*const *const u8>() };
+            let scale = unsafe { *nav_mesh.add(0x60).cast::<[f32; 4]>() };
+            let origin_ptr = unsafe { *nav_mesh.add(0xe0).cast::<*const [f32; 4]>() };
+            let (ox, oy) = if !origin_ptr.is_null() {
+                let o = unsafe { *origin_ptr };
+                (o[0], o[1])
+            } else {
+                (0.0, 0.0)
+            };
+            (v_chunks, scale[0] * INV_65536, scale[1] * INV_65536, ox, oy)
+        } else {
+            (std::ptr::null(), 0.0, 0.0, 0.0, 0.0)
+        };
+        let uncompressed_verts = unsafe { *nav_mesh.add(0x78).cast::<*const [f32; 4]>() };
+
+        let border_ptr = unsafe { *nav_mesh.add(0xa0).cast::<*const f32>() };
+        let (has_border, bx0, bx1, by0, by1) = if !border_ptr.is_null() {
+            unsafe {
+                (
+                    true,
+                    *border_ptr,
+                    *border_ptr.add(4),
+                    *border_ptr.add(1),
+                    *border_ptr.add(5),
+                )
+            }
+        } else {
+            (false, 0.0, 0.0, 0.0, 0.0)
+        };
+
+        let pt = unsafe { *point };
+        let pt_x = pt[0];
+        let pt_y = pt[1];
+
+        // Load closing vertex (edge index `first_edge + count - 1`).
+        let last_idx = first_edge.wrapping_add(count).wrapping_sub(1);
+        let last_chunk = unsafe { *edge_chunks.add(((last_idx >> 13) as usize) << 1) };
+        let last_v = unsafe { *last_chunk.add((last_idx & 0x1fff) as usize) } as u32;
+        let (mut prev_x, mut prev_y) = unsafe {
+            load_nav_vertex_xy(
+                last_v,
+                compressed,
+                v_chunks,
+                uncompressed_verts,
+                scale_x,
+                scale_y,
+                origin_x,
+                origin_y,
+            )
+        };
+        (prev_x, prev_y) = snap_border_xy(prev_x, prev_y, has_border, bx0, bx1, by0, by1);
+
+        let zero_tol = tolerance == 0.0;
+        let neg_tol = -tolerance;
+
+        for i in 0..count {
+            let idx = first_edge.wrapping_add(i);
+            let chunk = unsafe { *edge_chunks.add(((idx >> 13) as usize) << 1) };
+            let v_idx = unsafe { *chunk.add((idx & 0x1fff) as usize) } as u32;
+            let (raw_x, raw_y) = unsafe {
+                load_nav_vertex_xy(
+                    v_idx,
+                    compressed,
+                    v_chunks,
+                    uncompressed_verts,
+                    scale_x,
+                    scale_y,
+                    origin_x,
+                    origin_y,
+                )
+            };
+            let (curr_x, curr_y) = snap_border_xy(raw_x, raw_y, has_border, bx0, bx1, by0, by1);
+
+            let ex = curr_x - prev_x;
+            let ey = curr_y - prev_y;
+
+            if zero_tol {
+                // Exact match to 0x4f0e2b1..0x4f0e2d5:
+                // lane0 = (pt_y - prev_y) * ex, lane1 = (pt_x - prev_x) * ey; fail if lane1 > lane0.
+                let lhs = (pt_x - prev_x) * ey;
+                let rhs = (pt_y - prev_y) * ex;
+                if lhs > rhs {
+                    return 0;
+                }
+            } else {
+                // Exact match to 0x4f0e1c9..0x4f0e234:
+                // normal = (-ey, ex), len2 = (-ey)^2 + ex^2, inv = rsqrt_approx(len2),
+                // dist = (nx*pt_x + ny*pt_y) - (nx*curr_x + ny*curr_y); fail if -tol > dist.
+                let nx0 = -ey;
+                let ny0 = ex;
+                let len2 = nx0 * nx0 + ny0 * ny0;
+                if len2 > LEN2_EPS {
+                    let inv = rsqrt_approx_f32(len2);
+                    let nx = nx0 * inv;
+                    let ny = ny0 * inv;
+                    let d_pt = nx * pt_x + ny * pt_y;
+                    let d_curr = nx * curr_x + ny * curr_y;
+                    let dist = d_pt - d_curr;
+                    if neg_tol > dist {
+                        return 0;
+                    }
+                }
+            }
+
+            prev_x = curr_x;
+            prev_y = curr_y;
+        }
+        1
+    }
+
+    unsafe extern "system" fn navmesh_pip_detour(
+        nav_mesh: *const u8,
+        point: *const [f32; 4],
+        poly_edge_word: u32,
+        tolerance: f32,
+    ) -> u8 {
+        unsafe { navmesh_is_point_in_polygon_2d_core(nav_mesh, point, poly_edge_word, tolerance) }
+    }
+
+    pub(super) fn install(blake3_hex: &str, base: usize) {
+        if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+            return;
+        }
+        if !env_on("VIVIVI_OPT_GAME_HOOKS") || !env_on("VIVIVI_W22_HOOKS") {
+            tracing::info!("wave22: disabled via VIVIVI_OPT_GAME_HOOKS / VIVIVI_W22_HOOKS");
+            return;
+        }
+
+        let mut placed = 0u32;
+
+        if env_on("VIVIVI_W22_NEEDS_TRANSITION") {
+            NEEDS_TRANSITION_TABLE.store(base + RVA_NEEDS_TRANSITION_TABLE, Relaxed);
+            let target = base + RVA_NEEDS_TRANSITION;
+            match unsafe {
+                vivivi_loader::detour(
+                    target,
+                    &PROLOGUE_NEEDS_TRANSITION,
+                    &[],
+                    needs_transition_detour as *const () as usize,
+                    &ORIG_NEEDS_TRANSITION,
+                )
+            } {
+                Ok(()) => {
+                    placed += 1;
+                    tracing::info!(
+                        "wave22: NeedsTransition detour active at title+{RVA_NEEDS_TRANSITION:#x} (VIVIVI_W22_NEEDS_TRANSITION)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "wave22: NeedsTransition at title+{RVA_NEEDS_TRANSITION:#x} not placed: {e}"
+                    );
+                }
+            }
+        }
+
+        if env_on("VIVIVI_W22_NAVMESH_PIP") {
+            let target = base + RVA_NAVMESH_PIP;
+            match unsafe {
+                vivivi_loader::detour(
+                    target,
+                    &PROLOGUE_NAVMESH_PIP,
+                    &[],
+                    navmesh_pip_detour as *const () as usize,
+                    &ORIG_NAVMESH_PIP,
+                )
+            } {
+                Ok(()) => {
+                    placed += 1;
+                    tracing::info!(
+                        "wave22: NavMesh_IsPointInPolygon2D detour active at title+{RVA_NAVMESH_PIP:#x} (VIVIVI_W22_NAVMESH_PIP)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "wave22: NavMesh_IsPointInPolygon2D at title+{RVA_NAVMESH_PIP:#x} not placed: {e}"
+                    );
+                }
+            }
+        }
+
+        if placed > 0 {
+            tracing::info!(placed, "wave22: lossless native CPU detours installed");
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Literal instruction-by-instruction reference translation of `NeedsTransition` (0x4dbe690).
+        fn ref_needs_transition(p1: u8, p2: i32, p3: u32, p4: u32, table: &[u32; 64]) -> u8 {
+            let esi = p4;
+            let mut r8d = p3;
+            let r9d = (r8d >> 28) & 3;
+            let al_6 = u8::from((esi & 0x40) == 0);
+            let r11d = r9d.wrapping_sub(1);
+            let r10b = u8::from((r8d & 0x1000_0000) == 0) | al_6;
+            let al_8 = u8::from((esi & 0x100) == 0);
+            let bl = u8::from(r11d < 2) | al_8;
+            let al_7 = u8::from((esi as i8) >= 0);
+            let r11b = u8::from(r9d == 3);
+            if bl != 1 || (al_7 | r11b) == 0 {
+                // 0x4dbe97b
+                if r10b == 0 {
+                    return 1;
+                }
+                let r10b2 = (esi >> 8) as u8;
+                let r11b2 = u8::from(r9d.wrapping_sub(3) < 0xffff_fffe);
+                if (r10b2 & r11b2) != 0 {
+                    return 1;
+                }
+                let r10b3 = u8::from((esi as i8) < 0);
+                let r9b3 = u8::from(r9d != 3);
+                if (r10b3 & r9b3) != 0 {
+                    return 1;
+                }
+            } else if r10b == 0 {
+                return 1;
+            }
+            let kind = esi & 0x3f;
+            r8d &= 0xcfff_ffff;
+            let cl = p1.wrapping_sub(1);
+            match kind {
+                3 => {
+                    if cl <= 1 {
+                        if r8d == 1 || r8d == 0xa || r8d == 0xb || r8d == 0x13 {
+                            return 0;
+                        }
+                        if p2 == 1 && r8d == 0x14 {
+                            return 0;
+                        }
+                        u8::from(((r8d ^ 0x15) | ((p2 as u32) ^ 2)) != 0)
+                    } else {
+                        if r8d == 1 || r8d == 2 || r8d == 0xa {
+                            return 0;
+                        }
+                        u8::from(r8d != 0xb)
+                    }
+                }
+                4 => {
+                    let hit = (r8d == 1) || (r8d == 2) || (r8d == 0xa);
+                    if cl <= 1 {
+                        if hit || r8d == 0xb || r8d == 0x13 {
+                            return 0;
+                        }
+                        if p2 == 1 && r8d == 0x14 {
+                            return 0;
+                        }
+                        u8::from(((r8d ^ 0x15) | ((p2 as u32) ^ 2)) != 0)
+                    } else {
+                        if hit {
+                            return 0;
+                        }
+                        u8::from(r8d != 0xb)
+                    }
+                }
+                0xc => u8::from(r8d != 8 && r8d != 0xa),
+                0xd => u8::from(r8d != 9 && r8d != 0xb),
+                0x1f => u8::from(r8d != 0x1f && r8d != 5),
+                _ => u8::from(r8d != table[kind as usize]),
+            }
+        }
+
+        #[test]
+        fn needs_transition_matches_disassembly_reference() {
+            let mut table = [0u32; 64];
+            for i in 0..=34 {
+                table[i] = i as u32;
+            }
+            table[35] = 0;
+            for i in 36..64 {
+                table[i] = 0x4200_0000 + (i as u32) * 17;
+            }
+            let u_vals = [
+                0u32, 1, 2, 3, 4, 5, 8, 9, 0xa, 0xb, 0xc, 0xd, 0x13, 0x14, 0x15, 0x1f, 0x22,
+                0x23, 0x4200_0000 + 36 * 17, 0x1234_5678,
+            ];
+            let p4_flags = [0u32, 0x40, 0x80, 0x100, 0xc0, 0x140, 0x180, 0x1c0, 0x200];
+            for p1 in 0u8..=4 {
+                for p2 in 0i32..=3 {
+                    for top in 0u32..4 {
+                        for &u in &u_vals {
+                            let p3 = u | (top << 28);
+                            for &fl in &p4_flags {
+                                for kind in [0u32, 1, 3, 4, 5, 0xc, 0xd, 0x1e, 0x1f, 0x22, 0x23, 0x24, 0x3f] {
+                                    let p4 = fl | kind;
+                                    let expected = ref_needs_transition(p1, p2, p3, p4, &table);
+                                    let actual = unsafe {
+                                        needs_transition_core(p1, p2, p3, p4, table.as_ptr())
+                                    };
+                                    assert_eq!(
+                                        actual, expected,
+                                        "mismatch p1={p1} p2={p2} p3={p3:#x} p4={p4:#x}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Literal reference translation of `NavMesh_IsPointInPolygon2D` (0x4f0dea0).
+        fn ref_navmesh_pip(
+            verts_uncomp: &[[f32; 4]],
+            verts_comp: Option<(&[Option<Vec<[u16; 3]>>], [f32; 4], [f32; 4])>,
+            edges: &[u16],
+            border: Option<[f32; 8]>,
+            first_edge: u32,
+            count: u32,
+            pt: [f32; 4],
+            tolerance: f32,
+        ) -> u8 {
+            let load_v = |v_idx: u32| -> [f32; 4] {
+                let mut v = if let Some((blocks, scale, origin)) = verts_comp {
+                    let block = (((v_idx >> 1).wrapping_mul(0xc00d)) >> 26) as usize;
+                    if let Some(Some(b)) = blocks.get(block) {
+                        let local = v_idx.wrapping_add((block as u32).wrapping_mul(0xffff_f556)) as usize;
+                        let raw = b[local];
+                        let k = 1.0f32 / 65536.0f32;
+                        [
+                            (raw[0] as f32).mul_add(scale[0] * k, origin[0]),
+                            (raw[1] as f32).mul_add(scale[1] * k, origin[1]),
+                            (raw[2] as f32).mul_add(scale[2] * k, origin[2]),
+                            (raw[0] as f32).mul_add(scale[3] * k, origin[3]),
+                        ]
+                    } else {
+                        verts_uncomp[v_idx as usize]
+                    }
+                } else {
+                    verts_uncomp[v_idx as usize]
+                };
+                if let Some(b) = border {
+                    let d0 = v[0] - b[0];
+                    let a0 = if (-d0) > d0 { -d0 } else { d0 };
+                    if 0.1f32 >= a0 {
+                        v[0] = b[0];
+                    } else {
+                        let d1 = v[0] - b[4];
+                        let a1 = if (-d1) > d1 { -d1 } else { d1 };
+                        if 0.1f32 >= a1 {
+                            v[0] = b[4];
+                        }
+                    }
+                    let dy0 = v[1] - b[1];
+                    let ay0 = if (-dy0) > dy0 { -dy0 } else { dy0 };
+                    if 0.1f32 >= ay0 {
+                        v[1] = b[1];
+                    } else {
+                        let dy1 = v[1] - b[5];
+                        let ay1 = if (-dy1) > dy1 { -dy1 } else { dy1 };
+                        if 0.1f32 >= ay1 {
+                            v[1] = b[5];
+                        }
+                    }
+                }
+                v
+            };
+
+            if count == 0 {
+                return 1;
+            }
+            let mut prev = load_v(edges[(first_edge + count - 1) as usize] as u32);
+            for i in 0..count {
+                let curr = load_v(edges[(first_edge + i) as usize] as u32);
+                let ex = curr[0] - prev[0];
+                let ey = curr[1] - prev[1];
+                if tolerance == 0.0 {
+                    let lane0 = (pt[1] - prev[1]) * ex;
+                    let lane1 = (pt[0] - prev[0]) * ey;
+                    if lane1 > lane0 {
+                        return 0;
+                    }
+                } else {
+                    let nx = -ey;
+                    let ny = ex;
+                    let len2 = nx * nx + ny * ny;
+                    if len2 > 1e-6f32 {
+                        let inv = rsqrt_approx_f32(len2);
+                        let nnx = nx * inv;
+                        let nny = ny * inv;
+                        let d_curr = nnx * curr[0] + nny * curr[1];
+                        let d_pt = nnx * pt[0] + nny * pt[1];
+                        let dist = d_pt - d_curr;
+                        if (-tolerance) > dist {
+                            return 0;
+                        }
+                    }
+                }
+                prev = curr;
+            }
+            1
+        }
+
+        #[test]
+        fn navmesh_pip_matches_disassembly_reference() {
+            struct Rng(u64);
+            impl Rng {
+                fn next_u32(&mut self) -> u32 {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    (self.0 >> 16) as u32
+                }
+                fn next_f32(&mut self, lo: f32, hi: f32) -> f32 {
+                    let t = (self.next_u32() as f32) / (u32::MAX as f32);
+                    lo + t * (hi - lo)
+                }
+            }
+            let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+
+            // Build uncompressed + multi-block compressed vertex tables (including > 2730 index and null block fallback).
+            let mut uncomp = vec![[0.0f32; 4]; 3000];
+            for v in &mut uncomp {
+                *v = [rng.next_f32(-50.0, 50.0), rng.next_f32(-50.0, 50.0), rng.next_f32(-5.0, 5.0), 1.0];
+            }
+            let scale = [100.0f32, 100.0, 20.0, 1.0];
+            let origin = [-50.0f32, -50.0, -5.0, 0.0];
+            let mut block0 = vec![[0u16; 3]; 2730];
+            let mut block1 = vec![[0u16; 3]; 270];
+            for b in block0.iter_mut().chain(block1.iter_mut()) {
+                *b = [
+                    (rng.next_u32() & 0xffff) as u16,
+                    (rng.next_u32() & 0xffff) as u16,
+                    (rng.next_u32() & 0xffff) as u16,
+                ];
+            }
+            // Add a degenerate duplicate vertex pair for zero-length edge coverage.
+            uncomp[2735] = uncomp[2734];
+            block1[5] = block1[4];
+
+            // Build chunk tables with 16-byte stride (ptr + 8B pad).
+            let mut edge_buf: Vec<u16> = Vec::with_capacity(9000);
+            for i in 0..9000u32 {
+                edge_buf.push((i % 2990) as u16);
+            }
+            let edge_chunk_ptrs: [*const u16; 4] = [
+                edge_buf.as_ptr(),
+                std::ptr::null(),
+                unsafe { edge_buf.as_ptr().add(8192) },
+                std::ptr::null(),
+            ];
+            let mut edge_pool = [0u8; 0x20];
+            unsafe {
+                edge_pool
+                    .as_mut_ptr()
+                    .add(0x10)
+                    .cast::<*const *const u16>()
+                    .write(edge_chunk_ptrs.as_ptr());
+            }
+
+            // Compressed vertex chunks: block 0 valid, block 1 valid, block 2 null (tests fallback).
+            let v_chunk_ptrs: [*const u8; 6] = [
+                block0.as_ptr().cast(),
+                std::ptr::null(),
+                block1.as_ptr().cast(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ];
+            let mut v_pool = [0u8; 0x20];
+            unsafe {
+                v_pool
+                    .as_mut_ptr()
+                    .add(0x10)
+                    .cast::<*const *const u8>()
+                    .write(v_chunk_ptrs.as_ptr());
+            }
+
+            let border = [-48.0f32, -48.0, 0.0, 0.0, 48.0, 48.0, 0.0, 0.0];
+            // Also force a few vertices right next to border edges (within 0.05 and outside 0.15).
+            uncomp[10] = [-48.05, -47.95, 0.0, 1.0];
+            uncomp[11] = [47.92, -48.08, 0.0, 1.0];
+            uncomp[12] = [48.05, 48.09, 0.0, 1.0];
+            uncomp[13] = [-47.91, 47.91, 0.0, 1.0];
+            edge_buf[0] = 10;
+            edge_buf[1] = 11;
+            edge_buf[2] = 12;
+            edge_buf[3] = 13;
+            // Polygon crossing edge chunk boundary (8190..8194) and using compressed block 1 (>= 2730).
+            edge_buf[8190] = 2732;
+            edge_buf[8191] = 2734;
+            edge_buf[8192] = 2735; // duplicate of 2734 -> zero-length edge
+            edge_buf[8193] = 2740;
+
+            let blocks_ref = vec![Some(block0.clone()), Some(block1.clone()), None];
+
+            for &compressed in &[false, true] {
+                for &use_border in &[false, true] {
+                    let mut nav_mesh = vec![0u8; 0x100];
+                    unsafe {
+                        nav_mesh.as_mut_ptr().add(0x10).cast::<u32>().write(u32::from(compressed));
+                        nav_mesh.as_mut_ptr().add(0x60).cast::<[f32; 4]>().write(scale);
+                        nav_mesh.as_mut_ptr().add(0x70).cast::<*const u8>().write(v_pool.as_ptr());
+                        nav_mesh.as_mut_ptr().add(0x78).cast::<*const [f32; 4]>().write(uncomp.as_ptr());
+                        nav_mesh.as_mut_ptr().add(0x80).cast::<*const u8>().write(edge_pool.as_ptr());
+                        nav_mesh.as_mut_ptr().add(0xa0).cast::<*const f32>().write(if use_border {
+                            border.as_ptr()
+                        } else {
+                            std::ptr::null()
+                        });
+                        nav_mesh.as_mut_ptr().add(0xe0).cast::<*const [f32; 4]>().write(&origin);
+                    }
+
+                    // count == 0 always returns 1.
+                    let pt0 = [0.0f32, 0.0, 0.0, 1.0];
+                    assert_eq!(
+                        unsafe { navmesh_is_point_in_polygon_2d_core(nav_mesh.as_ptr(), &pt0, 0, 0.0) },
+                        1
+                    );
+
+                    let tols = [0.0f32, -0.0, 0.25, -0.25, 1.5, f32::NAN];
+                    let test_polys = [
+                        (0u32, 4u32),
+                        (8190, 4),
+                        (5, 3),
+                        (20, 6),
+                        (100, 8),
+                    ];
+                    for &(fe, cnt) in &test_polys {
+                        let word = (fe << 4) | cnt;
+                        for &tol in &tols {
+                            for _ in 0..40 {
+                                let pt = [rng.next_f32(-55.0, 55.0), rng.next_f32(-55.0, 55.0), 0.0, 1.0];
+                                let expected = ref_navmesh_pip(
+                                    &uncomp,
+                                    compressed.then_some((&blocks_ref, scale, origin)),
+                                    &edge_buf,
+                                    use_border.then_some(border),
+                                    fe,
+                                    cnt,
+                                    pt,
+                                    tol,
+                                );
+                                let actual = unsafe {
+                                    navmesh_is_point_in_polygon_2d_core(
+                                        nav_mesh.as_ptr(),
+                                        &pt,
+                                        word,
+                                        tol,
+                                    )
+                                };
+                                assert_eq!(
+                                    actual, expected,
+                                    "mismatch comp={compressed} border={use_border} fe={fe} cnt={cnt} tol={tol} pt={pt:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Mirror the title's own crash report (`CrashReport_WriteSections`, `0x2228290`, build 1.0.2.1)
 /// into `vivivi` logs whenever the title generates one (`VIVIVI_CRASH_REPORT_LOG`, default ON;
 /// `=0`/`off` disables). Zero runtime cost during normal gameplay.

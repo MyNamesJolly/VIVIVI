@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Full BLAKE3 digest of `container` (used for metadata cache lookups without re-hashing).
+    full_hash: [u8; 32],
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -109,6 +111,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                full_hash: *full.as_bytes(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -147,7 +150,7 @@ impl Shader {
             false,
             || {
                 let zone = vivivi_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, self.full_hash, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -281,7 +284,7 @@ impl Shader {
                     return None;
                 }
                 let zone = vivivi_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, self.full_hash, true);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -396,6 +399,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        full_hash: [0u8; 32],
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
@@ -417,16 +421,36 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`vivivi_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], full_hash: [u8; 32], quad_masked: bool) -> Result<Translated, String> {
     use vivivi_shader::{Container, FourCC};
     let _timed = crate::slowframes::time(crate::slowframes::Part::Translate);
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    if let Some(meta) = meta_cache::get(&full_hash) {
+        let host = crate::heap::translating(|| {
+            if quad_masked {
+                crate::shader_cache::host_shader_quad_masked(container)
+            } else {
+                crate::shader_cache::host_shader(container)
+            }
+        })?;
+        return Ok(Translated {
+            host: crate::heap::kept(host),
+            used: meta.used,
+            stores: meta.stores,
+            stores_by_address: meta.stores_by_address,
+            stores_images: meta.stores_images,
+            threads: meta.threads,
+            replaced: false,
+        });
+    }
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => vivivi_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
+    let meta = native_meta_of(programs);
+    meta_cache::insert(full_hash, meta.clone());
     // With `VIVIVI_MIMALLOC=translate` the translation's blocks come from mimalloc
     // (`crate::heap`); what is kept of it is copied out to the system's heap.
     let host = crate::heap::translating(|| {
@@ -436,12 +460,20 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
             crate::shader_cache::host_shader(container)
         }
     })?;
-    Ok(native_half(crate::heap::kept(host), programs))
+    Ok(Translated {
+        host: crate::heap::kept(host),
+        used: meta.used,
+        stores: meta.stores,
+        stores_by_address: meta.stores_by_address,
+        stores_images: meta.stores_images,
+        threads: meta.threads,
+        replaced: false,
+    })
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: vivivi_shader::emit::HostShader, programs: Vec<vivivi_shader::NativeProgram>) -> Translated {
+fn native_meta_of(programs: Vec<vivivi_shader::NativeProgram>) -> meta_cache::NativeMeta {
     use vivivi_shader::HwStage;
+    let is_builder = programs.iter().any(vivivi_shader::spill::is_spilled);
     let (stores, stores_by_address, stores_images) = if programs.is_empty() {
         (true, true, true)
     } else {
@@ -473,7 +505,28 @@ fn native_half(host: vivivi_shader::emit::HostShader, programs: Vec<vivivi_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    meta_cache::NativeMeta {
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        is_builder,
+    }
+}
+
+/// [`Translated`] of `host` and the console programs of its container.
+fn native_half(host: vivivi_shader::emit::HostShader, programs: Vec<vivivi_shader::NativeProgram>) -> Translated {
+    let meta = native_meta_of(programs);
+    Translated {
+        host,
+        used: meta.used,
+        stores: meta.stores,
+        stores_by_address: meta.stores_by_address,
+        stores_images: meta.stores_images,
+        threads: meta.threads,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -487,6 +540,9 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     let [shader] = shaders else { return false };
     if shader.stage != "compute" {
         return false;
+    }
+    if let Some(is_b) = meta_cache::is_builder(&shader.full_hash) {
+        return is_b;
     }
     let Ok(c) = Container::parse(&shader.container) else {
         return false;
@@ -1055,6 +1111,7 @@ mod created;
 pub(crate) mod host;
 mod index;
 mod make;
+mod meta_cache;
 pub(crate) use make::Pending;
 mod translate;
 
@@ -1062,6 +1119,7 @@ mod translate;
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
     blobs::save_soon();
+    meta_cache::flush_soon();
 }
 
 /// The pipelines' part of the report when the host device is removed
@@ -1081,6 +1139,7 @@ pub fn stacks_at_stall(dump: fn()) {
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+    meta_cache::load();
 }
 
 /// The title's watchdog heartbeat is at `at` (`vivivi_loader::watchdog_heartbeat`):
@@ -1112,6 +1171,7 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    meta_cache::flush();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

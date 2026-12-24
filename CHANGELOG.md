@@ -3,6 +3,21 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 22] – 2026-12-24
+
+Lossless shader-metadata caching and verified native CPU detours targeting the top steady-state CPU hotspots from the Round 13 201k-symbol folded profiles, with zero shader-cache invalidation (`translated=0`) and zero visual/audio quality loss.
+
+### Added
+- **Persistent + in-memory console shader native metadata cache (`crates/vivivi-gpu/src/pipeline/meta_cache.rs`, `pipeline.rs`, `VIVIVI_OPT_SHADER_META_CACHE`, default ON):** caches `NativeMeta` (`used`, `stores`, `stores_by_address`, `stores_images`, `threads`, `is_builder`) keyed strictly by console container BLAKE3 hash in `pipelines/native-meta-v1.bin` (with BLAKE3 integrity checksum, atomic write-rename flush on exit and periodic sweep). Eliminates redundant `Container::parse`, `zlib_rs::inflate` (`native_programs`), and `gfx10::decode` (`program_stores`) on every shader cache hit and `quad_translated` variant while leaving `vivivi-shader` and `shader_cache.rs` untouched (0 shader-cache invalidation).
+- **Native Rust detour for `engine:NeedsTransition` (`0x4dbe690`, `apps/vivivi/src/hooks.rs`, `run.rs`, `VIVIVI_W22_HOOKS` / `VIVIVI_W22_NEEDS_TRANSITION`, default ON):** replaces the game's 3,373-byte function that executed 11 MSVC thread-safe static-local TLS guards (`gs:[0x58]`) on every call along render worker critical paths with constant-folded exact bit-for-bit logic (verified 16-byte prologue, exact `.rdata` fallback table at `0x61e0760`).
+- **Native Rust detour for `NavMesh_IsPointInPolygon2D` (`0x4f0dea0`, `apps/vivivi/src/hooks.rs`, `run.rs`, `VIVIVI_W22_HOOKS` / `VIVIVI_W22_NAVMESH_PIP`, default ON):** #1 steady-state City game CPU hotspot; eliminates 9-XMM save/restore overhead, hoists border/scale/origin/point/tolerance outside the edge loop, uses single 32-bit unaligned loads for compressed XY coordinates, and preserves exact `_mm_rsqrt_ss` math and NaN/degenerate-edge semantics (verified 19-byte prologue).
+
+### Verified
+- **Unit tests (`--target x86_64-pc-windows-msvc`):** `vivivi-gpu` (`meta_cache::tests::roundtrip_all_variants_and_reject_corrupt` `1/1`), `vivivi` (`wave22_hooks::tests` `2/2` covering ~150k exhaustive `NeedsTransition` vectors and compressed/uncompressed/border-snap/multi-chunk/NaN/degenerate-edge `NavMesh_IsPointInPolygon2D` equivalence against disassembly reference models) — all passing.
+- **Interleaved A/B benchmarks (`1920x1080`, FSR `4.1.2`, `release-max` Fat-LTO `x86-64-v3`, `native-meta-v1.bin` `19,078` entries loaded in `14 ms`, `0` errors across all 11 runs, `translated=0`):**
+  - **City (3× 50s interleaved OFF → ON):** background shader fetch (`15,245` shaders) **`9,064 → 6,309 ms`** (**`-2,755 ms` / `-30.4%`**), first-hold load **`900 → 701 ms`**, steady median **`23.99 → 23.90 ms`** (`41.68 → 41.84 fps`), mean **`24.52 → 24.38 ms`**, p95 **`29.19 → 28.85 ms`**, frames `>35 ms` **`5.3 → 4.7`**; side-by-side captures visually identical.
+  - **Porch (2× 50s interleaved OFF → ON):** first-hold shader load (`~5,000` shaders) **`1,235 → 669 ms`** (**`-45.8%`**), background fetch (`~15,500` shaders) **`9,346 → 6,385 ms`** (**`-2,961 ms` / `-31.7%`**), p95 **`29.32 → 28.23 ms`** (**`-1.09 ms`**), p99 **`32.06 → 30.52 ms`** (**`-1.54 ms`**), frames `>35 ms` **`5.5 → 5.0`**.
+
 ## [Wave 21.2] – 2026-12-24
 
 Round 13 RE hardening, water volumetric `precise` restoration, crash-report mirroring, and Round 13 201k-symbol folded profiling on top of Wave 21.1 (`0b117f06`).
