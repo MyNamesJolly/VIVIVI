@@ -221,6 +221,7 @@ pub fn run(
     crate::hooks::wave13_helpers(&hash, image.base());
     crate::hooks::wave16(&hash, image.base());
     crate::hooks::wave17(&hash, image.base());
+    crate::hooks::crash_report_log(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());

@@ -3,6 +3,23 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 21.2] – 2026-12-24
+
+Round 13 RE hardening, water volumetric `precise` restoration, crash-report mirroring, and Round 13 201k-symbol folded profiling on top of Wave 21.1 (`0b117f06`).
+
+### Added / Fixed
+- **Restored `#define P precise` on 3 water transmission volumetrics HLSL replacements** (`shaders/replace/6871d6e4b3ac9a10.compute.hlsl` `CS_TransmissionVolumetrics`, `a10179ab7eda0dc3.compute.hlsl` `VolumePortalsOnly`, `926c46bab3b86bd6.compute.hlsl` `Submerged`) whose macro had remained stripped since Wave 3.
+- **Hardened `TARGETS_AT` for shared-address targets (`crates/vivivi-gpu/src/resource.rs`):** upgraded `TARGETS_AT` from `BTreeMap<u64, usize>` to `BTreeMap<u64, Vec<usize>>` (matching `ADDRESSED`), scanning aliased targets in reverse registration order in `alias_of`/`cast_at` and removing only `self` on release so shared-address targets outside `poolheap` never clobber one another (+ unit test).
+- **Title crash-report mirroring (`apps/vivivi/src/hooks.rs`, `run.rs`):** hooked `CrashReport_WriteSections` (`0x2228290`, build 1.0.2.1, verified 16-byte prologue, env toggle `VIVIVI_CRASH_REPORT_LOG` default ON) to mirror the game's full crash sections (`MISC INFO`, `SCRIPT`, `PLAYER`, `POOLS`, queues) into `vivivi` logs with zero normal-gameplay overhead (+ unit test).
+- **Play launcher (`play.cmd`):** unlocked `F10 → Upscaler` so upscaler choice (`off` / `fsr`) can be toggled live in-game and persisted in `settings.ini`.
+
+### Verified
+- **Unit tests:** `vivivi-gpu` (`readback_rows_tests` incl. `targets_at_preserves_multiple_aliased_targets_at_one_address` `5/5`), `vivivi-hle` (`water_order::tests`), `vivivi` (`crash_report_hook::tests` `1/1`) — all passing.
+- **Live sampled profiles (`1920x1080`, FSR `4.1.2`, `release-max` Fat-LTO `x86-64-v3`, `usable=86 refused=0`):**
+  - **City (`w21_2_city_r13`, 50s, `7,250` avg draws):** `0` errors, `0` warnings, `med=27.05 ms` (`37.0 fps`), `p95=32.56 ms`, `p99=36.34 ms`, `>35ms=32`, `>50ms=4`, Phase 78 `9.36 ms`.
+  - **Porch (`w21_2_porch_r13`, 50s, `7,189` avg draws):** `0` errors, `0` warnings, `med=27.87 ms` (`35.9 fps`), `p95=33.80 ms`, `p99=37.15 ms`, `>35ms=50`, `>50ms=2`, Phase 78 `9.22 ms`.
+  - Confirmed `crash report mirror active at title+0x2228290`, `water order: on`, `photo layout pitch correction on`.
+
 ## [Wave 21.1] – 2026-12-24
 
 Visual fidelity, indoor reflection, long-session lighting/memory, and phone readback fix wave on top of Wave 21 (`89d760a`).

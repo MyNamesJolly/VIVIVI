@@ -1426,10 +1426,29 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
-/// title places in that memory in another format shows ([`alias_of`]). A
-/// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+/// title places in that memory in another format shows ([`alias_of`]).
+/// Multiple textures may share an address (for instance aliased shadow
+/// maps); each leaves the table before it is freed.
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn targets_at_insert(map: &mut std::collections::BTreeMap<u64, Vec<usize>>, at: u64, ptr: usize) {
+    let list = map.entry(at).or_default();
+    if !list.contains(&ptr) {
+        list.push(ptr);
+    }
+}
+
+fn targets_at_remove(map: &mut std::collections::BTreeMap<u64, Vec<usize>>, at: u64, ptr: usize) -> bool {
+    let Some(list) = map.get_mut(&at) else { return false };
+    let before = list.len();
+    list.retain(|&p| p != ptr);
+    let removed = list.len() != before;
+    if list.is_empty() {
+        map.remove(&at);
+    }
+    removed
+}
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1463,8 +1482,12 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    targets
+        .get(&(r.data() as u64))?
+        .iter()
+        .rev()
+        .map(|&p| p as This)
+        .find(|&other| same_shape(&resource(other).desc, &r.desc))
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -1521,15 +1544,28 @@ pub(crate) fn cast_at(
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)? as This;
-        let w = &resource(written).desc;
-        if !crate::formatviews::pair(w.format, format) {
+        let list = targets.get(&address)?;
+        let mut saw_pair = false;
+        let mut matched = None;
+        for &p in list.iter().rev() {
+            let candidate = p as This;
+            let w = &resource(candidate).desc;
+            if !crate::formatviews::pair(w.format, format) {
+                continue;
+            }
+            saw_pair = true;
+            if fills(&read) && one_texture(&read) && same_shape(w, &read) {
+                matched = Some(candidate);
+                break;
+            }
+        }
+        if !saw_pair {
             return None;
         }
-        if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
-            return Some(Err(Left::Shape));
+        match matched {
+            Some(w) => w,
+            None => return Some(Err(Left::Shape)),
         }
-        written
     };
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
@@ -2577,10 +2613,9 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            targets_at_insert(&mut targets, resource.data() as u64, at);
+            drop(targets);
             object_changed(resource.data() as u64);
         }
     }
@@ -2636,8 +2671,8 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                if targets_at_remove(&mut targets, at, std::ptr::from_ref::<Resource>(self) as usize) {
+                    drop(targets);
                     object_changed(at);
                 }
             }
@@ -3639,5 +3674,27 @@ mod readback_rows_tests {
         let rows = ReadbackRows::from([300, 3, 320]);
         assert_eq!(rows.offsets().collect::<Vec<_>>(), [(0, 0), (512, 320), (1024, 640)]);
         assert_eq!(rows.span(), 940);
+    }
+
+    #[test]
+    fn targets_at_preserves_multiple_aliased_targets_at_one_address() {
+        let mut map = std::collections::BTreeMap::new();
+        targets_at_insert(&mut map, 0x1000, 11);
+        targets_at_insert(&mut map, 0x1000, 22);
+        targets_at_insert(&mut map, 0x1000, 33);
+        targets_at_insert(&mut map, 0x1000, 22); // no duplicate
+        assert_eq!(map.get(&0x1000).map(Vec::as_slice), Some(&[11, 22, 33][..]));
+
+        // Releasing the newest target keeps the earlier ones intact.
+        assert!(targets_at_remove(&mut map, 0x1000, 33));
+        assert_eq!(map.get(&0x1000).map(Vec::as_slice), Some(&[11, 22][..]));
+        assert!(!targets_at_remove(&mut map, 0x1000, 99));
+
+        assert!(targets_at_remove(&mut map, 0x1000, 11));
+        assert_eq!(map.get(&0x1000).map(Vec::as_slice), Some(&[22][..]));
+
+        // Key disappears only once the final target leaves.
+        assert!(targets_at_remove(&mut map, 0x1000, 22));
+        assert!(!map.contains_key(&0x1000));
     }
 }

@@ -12341,3 +12341,112 @@ mod wave17_hooks {
 pub fn wave17(blake3_hex: &str, base: usize) {
     wave17_hooks::install(blake3_hex, base);
 }
+
+/// Mirror the title's own crash report (`CrashReport_WriteSections`, `0x2228290`, build 1.0.2.1)
+/// into `vivivi` logs whenever the title generates one (`VIVIVI_CRASH_REPORT_LOG`, default ON;
+/// `=0`/`off` disables). Zero runtime cost during normal gameplay.
+pub fn crash_report_log(blake3_hex: &str, base: usize) {
+    crash_report_hook::install(blake3_hex, base);
+}
+
+mod crash_report_hook {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const RVA_WRITE_SECTIONS: usize = 0x222_8290;
+    // Verified 16-byte position-independent prologue of CrashReport_WriteSections (0x2228290):
+    //   push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x68
+    const PROLOGUE: [u8; 16] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x68,
+    ];
+    const MAX_LOG_BYTES: usize = 128 * 1024;
+
+    static ORIG: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct TextWriter {
+        buf: *const u8,
+        cap: usize,
+        pos: usize,
+    }
+
+    fn extract_appended_bytes<'a>(
+        buf: *const u8,
+        cap: usize,
+        before: usize,
+        after: usize,
+    ) -> Option<&'a [u8]> {
+        if buf.is_null() || after <= before || after > cap || cap > 4 * 1024 * 1024 {
+            return None;
+        }
+        let len = (after - before).min(MAX_LOG_BYTES);
+        Some(unsafe { std::slice::from_raw_parts(buf.add(before), len) })
+    }
+
+    unsafe extern "system" fn detour(writer: *const TextWriter) {
+        let orig = ORIG.load(Relaxed);
+        if orig == 0 {
+            return;
+        }
+        let before = if !writer.is_null() {
+            unsafe { (*writer).pos }
+        } else {
+            0
+        };
+        let f: unsafe extern "system" fn(*const TextWriter) = unsafe { std::mem::transmute(orig) };
+        unsafe { f(writer) };
+        if writer.is_null() {
+            return;
+        }
+        let w = unsafe { &*writer };
+        if let Some(bytes) = extract_appended_bytes(w.buf, w.cap, before, w.pos) {
+            let text = String::from_utf8_lossy(bytes);
+            tracing::error!(
+                bytes = bytes.len(),
+                "title crash report (CrashReport_WriteSections 0x2228290):\n{text}"
+            );
+        }
+    }
+
+    pub(super) fn install(blake3_hex: &str, base: usize) {
+        let on = !std::env::var("VIVIVI_CRASH_REPORT_LOG")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on || !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+            return;
+        }
+        let target = base + RVA_WRITE_SECTIONS;
+        match unsafe {
+            vivivi_loader::detour(target, &PROLOGUE, &[], detour as *const () as usize, &ORIG)
+        } {
+            Ok(()) => {
+                tracing::info!(
+                    "hook: title crash report mirror active at title+{RVA_WRITE_SECTIONS:#x} (VIVIVI_CRASH_REPORT_LOG)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "hook: crash_report_log at title+{RVA_WRITE_SECTIONS:#x} not placed: {e}"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn extract_appended_bytes_handles_valid_and_invalid_bounds() {
+            let data = b"HEADER\nMISC INFO: ok\nSCRIPT: none\n";
+            assert_eq!(
+                extract_appended_bytes(data.as_ptr(), data.len(), 7, data.len()),
+                Some(&b"MISC INFO: ok\nSCRIPT: none\n"[..])
+            );
+            assert!(extract_appended_bytes(std::ptr::null(), 64, 0, 10).is_none());
+            assert!(extract_appended_bytes(data.as_ptr(), data.len(), 10, 10).is_none());
+            assert!(extract_appended_bytes(data.as_ptr(), data.len(), 12, 8).is_none());
+            assert!(extract_appended_bytes(data.as_ptr(), data.len(), 0, data.len() + 1).is_none());
+        }
+    }
+}
