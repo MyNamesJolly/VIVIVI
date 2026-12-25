@@ -10,7 +10,7 @@
 
 use super::{MdDef, Module, Op, Term, Tree, V, dominates, for_each_operand};
 
-fn natural_loops(tree: &Tree) -> Vec<Vec<bool>> {
+pub(super) fn natural_loops(tree: &Tree) -> Vec<Vec<bool>> {
     let mut loops = Vec::new();
     for &header in &tree.order {
         let mut work: Vec<_> = tree.preds[header]

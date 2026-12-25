@@ -537,6 +537,10 @@ impl Module {
                     any = true;
                 }
             }
+            // Lazily compute natural loops on the current CFG only when `more`
+            // (`CARRIED`) encounters an empty phi-carrying candidate whose target
+            // has other predecessors.
+            let mut loops: Option<Vec<Vec<bool>>> = None;
             for e in 1..n {
                 if !reached[e] || gone[e] {
                     continue;
@@ -558,11 +562,33 @@ impl Module {
                 {
                     continue;
                 }
+                // Preserve dedicated loop-exit phi blocks (`e` outside a natural loop
+                // with a predecessor inside it) when `t` also has a predecessor outside
+                // that loop: folding `e` into `t` destroys LoopSimplify/LCSSA dedicated
+                // exit form, which causes AMD's RDNA2 D3D12 compiler (`gfx1030`) to
+                // miscompile multi-exit loops (e.g. `CSComputeSkinningPedVelocity`,
+                // `dd24ff46af3ae6ee`) down to a no-op `s_endpgm`.
+                if joins && preds[t].len() > 1 {
+                    let loops_ref = loops.get_or_insert_with(|| {
+                        let tree = self.dominator_tree();
+                        phi_forwarders::natural_loops(&tree)
+                    });
+                    if loops_ref.iter().any(|body| {
+                        !body[e]
+                            && ways.iter().any(|&p| body[p])
+                            && preds[t].iter().any(|&q| q != e && !body[q])
+                    }) {
+                        continue;
+                    }
+                }
                 // Its joins are read by the joins of `t` alone, as what `e`
                 // brings.
                 if joins && !self.only_carried(e, t, &repl, &reached, &gone) {
                     continue;
                 }
+                // If we mutate the CFG below, invalidate cached natural loops for
+                // subsequent candidates in this pass.
+                loops = None;
                 let ways = std::mem::take(&mut preds[e]);
                 for &p in &ways {
                     self.blocks[p].term = match self.blocks[p].term {
@@ -2828,6 +2854,47 @@ mod tests {
         assert!(m.join(true));
         assert_eq!(reached_blocks(&m), vec![a, l, r, e]);
         assert_eq!(m.blocks[e].phis.len(), 1);
+        well_formed(&m);
+    }
+
+    #[test]
+    fn dedicated_loop_exit_phi_block_stays_when_post_loop_join_has_outside_pred() {
+        // Preheader `entry` skips the loop directly to `join` when `c0` holds;
+        // otherwise enters loop `hdr -> latch -> hdr`, with both `hdr` and `latch`
+        // exiting to dedicated loop-exit phi block `exit -> join`.
+        // `CARRIED` must preserve `exit` so `join` does not become a non-dedicated
+        // loop exit (AMD RDNA2 D3D12 miscompile on `dd24ff46af3ae6ee`).
+        let (mut m, used) = module();
+        let (entry, hdr, latch, exit, join) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (zero, one, neg1) = (m.i32(0), m.i32(1), m.i32(-1i32 as u32));
+        let i32t = m.int(32);
+
+        let c0 = m.cmp(entry, 32, zero, one);
+        m.terminate(entry, Term::CondBr(c0, join, hdr));
+
+        let iv = m.phi(hdr, i32t);
+        m.call(hdr, used, vec![iv]);
+        let found = m.cmp(hdr, 32, iv, one);
+        m.terminate(hdr, Term::CondBr(found, exit, latch));
+
+        let next = m.bin(latch, Bin::Add, iv, one);
+        m.set_phi(iv, vec![(zero, entry), (next, latch)]);
+        let done = m.cmp(latch, 32, next, one);
+        m.terminate(latch, Term::CondBr(done, exit, hdr));
+
+        let loop_res = m.phi(exit, i32t);
+        m.set_phi(loop_res, vec![(iv, hdr), (neg1, latch)]);
+        m.terminate(exit, Term::Br(join));
+
+        let final_res = m.phi(join, i32t);
+        m.set_phi(final_res, vec![(neg1, entry), (loop_res, exit)]);
+        m.call(join, used, vec![final_res]);
+        m.terminate(join, Term::Ret);
+
+        assert!(!m.join(true));
+        assert!(reached_blocks(&m).contains(&exit));
+        assert_eq!(m.blocks[exit].phis.len(), 1);
         well_formed(&m);
     }
 

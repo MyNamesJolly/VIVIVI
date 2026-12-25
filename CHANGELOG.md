@@ -3,6 +3,18 @@
 Changes of this fork (`MyNamesJolly/VIVIVI`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) / `larp-amd`.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Wave 22.1] – 2026-12-24
+
+Fixed giant dark fish silhouettes in water ray-traced reflections on AMD RDNA2 (`RX 6800 XT`) by fixing a CFG loop-exit optimization bug in `vivivi-shader`, with zero loss of visual or audio fidelity.
+
+### Fixed
+- **Preserve dedicated loop-exit phi blocks in `CARRIED` (`crates/vivivi-shader/src/emit/bitcode/opt.rs`, `opt/phi_forwarders.rs`):** `Module::join(true)` (`CARRIED`) previously folded empty phi-carrying loop-exit blocks into post-loop joins that also received outside-the-loop (preheader skip) edges, breaking LLVM LoopSimplify/LCSSA dedicated-exit form. On AMD's RDNA2 (`gfx1030`) D3D12 compiler, this caused `CSComputeSkinningPedVelocity` (`dd24ff46af3ae6ee`, the sole skinning shader with two back-to-back job-search loops at entry) to miscompile its entire 11,360-line body down to a 150-line `s_endpgm` no-op — writing 0 bytes into the RT skinning vertex buffer (`g84207c0`) so underwater fish RT BLASes inherited stale multi-meter boat/ped vertices from earlier dispatches and cast giant fish-textured shadows onto the water surface. Reusing `phi_forwarders::natural_loops`, `CARRIED` now skips folding an empty phi block `e -> t` when `e` exits a natural loop and `t` has another predecessor outside that loop, while continuing to fold all non-loop diamond joins unchanged.
+
+### Verified
+- **Unit tests (`--target x86_64-pc-windows-msvc`):** `vivivi-shader` (`bitcode::opt` `36/36`, including new `dedicated_loop_exit_phi_block_stays_when_post_loop_join_has_outside_pred`) — all passing.
+- **Standalone RX 6800 XT vs WARP & AMD RGA (`gfx1030`):** `dd24ff46af3ae6ee` compiled from `150` lines (`s_endpgm`, `0/5553` output dwords on RX 6800 XT) to full `11,360+` RDNA2 ISA lines, writing `5553/5553` dwords bit-for-bit identical to WARP across default, `play.cmd` (`VIVIVI_F16_SHORT=1`, `VIVIVI_SHADER_SEM=1`, `VIVIVI_SHADER_SATMUL=1`, `VIVIVI_F16_HALF_OPS=1`), and legacy `VIVIVI_SHADER_V2=0` configurations.
+- **Live GTA VI water verification (`RX 6800 XT`, `1920x1080`):** GPU pre/post-dispatch readback of `g84207c0` confirmed `PRE vs POST changed_verts=1762/1762` (previously `0/1851`), fish BLAS AABB `[-0.151..0.160, -0.224..0.127, -0.094..0.150]` (`1762/1762` verts `< 0.5 m`), and giant dark fish silhouettes completely eliminated on water while underwater fish and water RT reflections remain 100% intact.
+
 ## [Wave 22] – 2026-12-24
 
 Lossless shader-metadata caching and verified native CPU detours targeting the top steady-state CPU hotspots from the Round 13 201k-symbol folded profiles, with zero shader-cache invalidation (`translated=0`) and zero visual/audio quality loss.
